@@ -40,3 +40,10 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# generated third-party workspace sources
+/packages/liquid-glass/src/
+/packages/aceternity-ui/src/
+
+# local runtime data (encrypted SSH hosts config, etc.)
+/data/

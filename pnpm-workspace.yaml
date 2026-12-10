@@ -2,7 +2,9 @@ packages:
   - "packages/*"
 
 allowBuilds:
+  cpu-features: false
   sharp: false
+  ssh2: false
   unrs-resolver: false
 catalog:
   vite: npm:@voidzero-dev/vite-plus-core@8.4.2000

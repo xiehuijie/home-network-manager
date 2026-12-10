@@ -2,9 +2,15 @@ import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
   /* config options here */
-  transpilePackages: ["@home-network/liquid-glass"],
+  serverExternalPackages: ["ssh2", "cpu-features"],
+  transpilePackages: ["@home-network/liquid-glass", "@home-network/aceternity-ui"],
   experimental: {
     agentFeedback: true,
+    optimizePackageImports: [
+      "@home-network/liquid-glass",
+      "@home-network/aceternity-ui",
+      "@tabler/icons-react",
+    ],
   },
   reactCompiler: true,
   turbopack: {

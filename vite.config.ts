@@ -5,10 +5,18 @@ export default defineConfig({
     "*": "vp check --fix",
   },
   fmt: {
-    ignorePatterns: ["packages/liquid-glass/src/**", "**/node_modules/**"],
+    ignorePatterns: [
+      "packages/liquid-glass/src/**",
+      "packages/aceternity-ui/src/**",
+      "**/node_modules/**",
+    ],
   },
   lint: {
-    ignorePatterns: ["packages/liquid-glass/src/**", "**/node_modules/**"],
+    ignorePatterns: [
+      "packages/liquid-glass/src/**",
+      "packages/aceternity-ui/src/**",
+      "**/node_modules/**",
+    ],
     jsPlugins: [{ name: "vite-plus", specifier: "vite-plus/oxlint-plugin" }],
     rules: { "vite-plus/prefer-vite-plus-imports": "error" },
     options: { typeAware: true, typeCheck: true },
