@@ -164,16 +164,6 @@ export function HostCard({
         <div className="flex shrink-0 items-center gap-2">
           <GlassButton
             size="sm"
-            material="tinted"
-            className="bg-sky-600 text-white"
-            disabled={openingTerminal}
-            onClick={() => onOpenTerminal(host)}
-          >
-            {openingTerminal ? "连接中…" : "打开终端"}
-          </GlassButton>
-
-          <GlassButton
-            size="sm"
             aria-label={`刷新 ${host.name} 状态`}
             title={refreshing ? "正在刷新该主机…" : "刷新该主机状态"}
             disabled={refreshing}
@@ -191,11 +181,15 @@ export function HostCard({
               <MoreIcon />
             </GlassDropdownMenuTrigger>
             <GlassDropdownMenuContent align="end">
+              <GlassDropdownMenuItem
+                disabled={openingTerminal}
+                className="font-medium text-sky-600 dark:text-sky-400"
+                onSelect={() => onOpenTerminal(host)}
+              >
+                {openingTerminal ? "正在打开终端…" : "打开终端"}
+              </GlassDropdownMenuItem>
               <GlassDropdownMenuItem onSelect={() => onEdit(host)}>
                 编辑主机配置
-              </GlassDropdownMenuItem>
-              <GlassDropdownMenuItem disabled={refreshing} onSelect={() => onRefresh(host.id)}>
-                重新采集系统信息
               </GlassDropdownMenuItem>
               <GlassDropdownMenuSeparator />
               <GlassDropdownMenuItem
