@@ -107,7 +107,10 @@ type MonitorEntry = {
 
 const POLL_INTERVAL_MS = 60_000;
 
+const MONITOR_VERSION = 2;
+
 class SshHostMonitor {
+  readonly version = MONITOR_VERSION;
   private readonly entries = new Map<string, MonitorEntry>();
   private readonly pollTimer: ReturnType<typeof setInterval>;
   private started = false;
@@ -117,6 +120,14 @@ class SshHostMonitor {
       void this.refreshAllHosts();
     }, POLL_INTERVAL_MS);
     this.pollTimer.unref?.();
+  }
+
+  dispose(): void {
+    clearInterval(this.pollTimer);
+    for (const entry of Array.from(this.entries.values())) {
+      this.closeEntryClient(entry);
+    }
+    this.entries.clear();
   }
 
   /**
@@ -348,5 +359,17 @@ declare global {
   var __hncSshHostMonitor: SshHostMonitor | undefined;
 }
 
-export const sshHostMonitor: SshHostMonitor =
-  globalThis.__hncSshHostMonitor ?? (globalThis.__hncSshHostMonitor = new SshHostMonitor());
+function getOrCreateMonitor(): SshHostMonitor {
+  const existing = globalThis.__hncSshHostMonitor;
+  if (existing && existing.version === MONITOR_VERSION) {
+    return existing;
+  }
+  if (existing && typeof existing.dispose === "function") {
+    existing.dispose();
+  }
+  const fresh = new SshHostMonitor();
+  globalThis.__hncSshHostMonitor = fresh;
+  return fresh;
+}
+
+export const sshHostMonitor: SshHostMonitor = getOrCreateMonitor();
