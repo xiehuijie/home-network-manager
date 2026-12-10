@@ -1,0 +1,43 @@
+{
+  "name": "@home-network/liquid-glass",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./*": "./src/*.tsx",
+    "./glass-input": "./src/glass-input.tsx",
+    "./glass-card": "./src/glass-card.tsx",
+    "./glass-button": "./src/glass-button.tsx",
+    "./glass-action-button": "./src/glass-action-button.tsx",
+    "./glass-badge": "./src/glass-badge.tsx",
+    "./glass-layer": "./src/glass-layer.tsx",
+    "./glass-dialog": "./src/glass-dialog.tsx",
+    "./glass-tabs": "./src/glass-tabs.tsx",
+    "./glass-toast": "./src/glass-toast.tsx",
+    "./glass-select": "./src/glass-select.tsx",
+    "./glass-search": "./src/glass-search.tsx",
+    "./glass-popover": "./src/glass-popover.tsx",
+    "./glass-menu": "./src/glass-menu.tsx",
+    "./glass-dropdown-menu": "./src/glass-dropdown-menu.tsx",
+    "./glass-accordion": "./src/glass-accordion.tsx",
+    "./glass-date-reel": "./src/glass-date-reel.tsx",
+    "./glass-slide-to-confirm": "./src/glass-slide-to-confirm.tsx",
+    "./glass-button-group": "./src/glass-button-group.tsx",
+    "./controls/*": "./src/controls/*.tsx"
+  },
+  "scripts": {
+    "sync": "node ./scripts/sync.mjs",
+    "upgrade": "node ./scripts/sync.mjs --force"
+  },
+  "dependencies": {
+    "@ui-sdk/core": "0.1.0-beta.13",
+    "@ui-sdk/react": "0.1.0-beta.13"
+  },
+  "peerDependencies": {
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  }
+}
