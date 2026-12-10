@@ -1,16 +1,11 @@
-import { Suspense } from "react";
 import { redirect } from "next/navigation";
 
 import { sanitizeRedirectPath } from "@/lib/auth";
 import { getServerSession } from "@/lib/session";
 
-import { LoginForm } from "./login-form";
+import { LoginClient } from "./login-client";
 
-async function LoginGate({
-  searchParams,
-}: {
-  searchParams: Promise<{ next?: string | string[] }>;
-}) {
+export default async function LoginPage({ searchParams }: PageProps<"/login">) {
   const session = await getServerSession();
   if (session) {
     redirect("/dashboard");
@@ -20,10 +15,6 @@ async function LoginGate({
   const rawNext = Array.isArray(resolvedParams.next) ? resolvedParams.next[0] : resolvedParams.next;
   const nextPath = sanitizeRedirectPath(rawNext);
 
-  return <LoginForm nextPath={nextPath} />;
-}
-
-export default function LoginPage({ searchParams }: PageProps<"/login">) {
   return (
     <main className="relative flex min-h-dvh flex-1 items-center justify-center overflow-hidden bg-slate-100 px-4 py-12 dark:bg-slate-950">
       {/* 液态玻璃折射背景色块：为 WebGL2 玻璃边缘折射与磨砂提供层次丰富的色彩底纹 */}
@@ -41,13 +32,7 @@ export default function LoginPage({ searchParams }: PageProps<"/login">) {
       </div>
 
       <div className="relative z-10 flex w-full justify-center">
-        <Suspense
-          fallback={
-            <div className="h-80 w-full max-w-md animate-pulse rounded-[28px] bg-white/50 backdrop-blur-md dark:bg-white/10" />
-          }
-        >
-          <LoginGate searchParams={searchParams} />
-        </Suspense>
+        <LoginClient nextPath={nextPath} />
       </div>
     </main>
   );

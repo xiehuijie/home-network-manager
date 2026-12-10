@@ -78,7 +78,7 @@ export function createSessionToken(nowMs: number = Date.now()): string {
  */
 export function verifySessionToken(
   token: string | undefined | null,
-  nowMs: number = Date.now(),
+  nowMs?: number,
 ): SessionPayload | null {
   if (!token) {
     return null;
@@ -112,7 +112,7 @@ export function verifySessionToken(
   try {
     const raw = Buffer.from(encodedPayload, "base64url").toString("utf8");
     const parsed = JSON.parse(raw) as Partial<SessionPayload>;
-    const nowSec = Math.floor(nowMs / 1000);
+    const nowSec = Math.floor((nowMs ?? Date.now()) / 1000);
 
     if (
       parsed.role !== "admin" ||

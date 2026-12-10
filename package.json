@@ -6,9 +6,15 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
+    "postinstall": "node ./packages/liquid-glass/scripts/sync.mjs",
+    "liquid-glass:sync": "node ./packages/liquid-glass/scripts/sync.mjs",
+    "liquid-glass:upgrade": "node ./packages/liquid-glass/scripts/sync.mjs --force",
     "prepare": "vp config"
   },
   "dependencies": {
+    "@home-network/liquid-glass": "workspace:*",
+    "@ui-sdk/core": "0.1.0-beta.13",
+    "@ui-sdk/react": "0.1.0-beta.13",
     "next": "16.5.1",
     "react": "19.3.1",
     "react-dom": "19.3.1"
