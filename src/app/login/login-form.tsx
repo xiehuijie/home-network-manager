@@ -2,7 +2,7 @@
 
 import { Field, FieldLabel } from "@ui-sdk/react/field";
 import { useRouter } from "next/navigation";
-import { useState, type FormEvent } from "react";
+import { useRef, useState, type FormEvent } from "react";
 
 import { GlassActionButton, GlassBadge, GlassCard } from "@home-network/liquid-glass";
 import { GlassInput } from "@home-network/liquid-glass/glass-input";
@@ -10,6 +10,14 @@ import { GlassInput } from "@home-network/liquid-glass/glass-input";
 type LoginFormProps = {
   nextPath: string;
 };
+
+const MIN_PENDING_MS = 850;
+// 蓝色液态波纹色板：深蓝 -> 亮蓝 -> 天蓝 -> 浅蓝
+const SWEEP_BLUE = ["#0b3fb8", "#0a6cff", "#5aa9ff", "#d6e9ff"] as const;
+
+function sleep(ms: number) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 function LockIcon() {
   return (
@@ -32,6 +40,8 @@ export function LoginForm({ nextPath }: LoginFormProps) {
   const [password, setPassword] = useState("");
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [resetKey, setResetKey] = useState(0);
+  const actionWrapRef = useRef<HTMLDivElement | null>(null);
+  const targetRouteRef = useRef<string>(nextPath || "/dashboard");
 
   async function submitLogin(): Promise<string> {
     if (!password) {
@@ -41,6 +51,7 @@ export function LoginForm({ nextPath }: LoginFormProps) {
     }
 
     setErrorMessage(null);
+    const startedAt = performance.now();
 
     const response = await fetch("/api/auth/login", {
       method: "POST",
@@ -59,6 +70,12 @@ export function LoginForm({ nextPath }: LoginFormProps) {
       error?: string;
     } | null;
 
+    // 确保加载状态持续足够时间，输错密码时不会瞬间闪退报错
+    const elapsed = performance.now() - startedAt;
+    if (elapsed < MIN_PENDING_MS) {
+      await sleep(MIN_PENDING_MS - elapsed);
+    }
+
     if (!response.ok || !data?.ok) {
       const msg = data?.error ?? "登录验证失败，请检查管理员密码。";
       setErrorMessage(msg);
@@ -66,16 +83,14 @@ export function LoginForm({ nextPath }: LoginFormProps) {
     }
 
     const target = data.redirectTo ?? "/dashboard";
-    router.replace(target);
-    router.refresh();
+    targetRouteRef.current = target;
+    router.prefetch(target);
     return target;
   }
 
   function handleFormSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    void submitLogin().catch(() => {
-      setResetKey((prev) => prev + 1);
-    });
+    actionWrapRef.current?.querySelector("button")?.click();
   }
 
   return (
@@ -89,9 +104,7 @@ export function LoginForm({ nextPath }: LoginFormProps) {
             <span className="font-mono text-xs tracking-wider opacity-60">HOME NET · SSH</span>
           </div>
           <h1 className="text-2xl font-semibold tracking-tight">家庭网络控制中心</h1>
-          <p className="text-sm leading-relaxed opacity-75">
-            受保护的私有网络配置与运行状态面板。请输入环境变量预设的管理员密码以解锁会话。
-          </p>
+          <p className="text-sm leading-relaxed opacity-75">请输入管理员密码以解锁控制台。</p>
         </div>
 
         <form onSubmit={handleFormSubmit} className="flex flex-col gap-5">
@@ -115,6 +128,7 @@ export function LoginForm({ nextPath }: LoginFormProps) {
                 setPassword(val);
                 if (errorMessage) {
                   setErrorMessage(null);
+                  setResetKey((prev) => prev + 1);
                 }
               }}
             />
@@ -129,15 +143,26 @@ export function LoginForm({ nextPath }: LoginFormProps) {
             </div>
           ) : null}
 
-          <div className="pt-1 flex justify-end">
+          <div ref={actionWrapRef} className="flex justify-end pt-1">
             <GlassActionButton
+              size="lg"
               material="tinted"
-              className="bg-sky-600 text-white"
+              className="bg-[#0a6cff] text-white"
               pendingLabel="验证中"
               successLabel="已解锁"
               errorLabel="重新验证"
               resetKey={resetKey}
               onAction={submitLogin}
+              sweep={{
+                from: "center",
+                colors: SWEEP_BLUE,
+                change: async () => {
+                  router.replace(targetRouteRef.current);
+                  router.refresh();
+                  // 给 Next.js 路由渲染与 View Transition 留出短暂衔接窗口
+                  await sleep(120);
+                },
+              }}
             >
               解锁进入
             </GlassActionButton>
