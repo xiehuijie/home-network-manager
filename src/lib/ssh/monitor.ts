@@ -1,0 +1,352 @@
+import type { Client } from "ssh2";
+
+import { connectSshHost, execSshCommand } from "./client";
+import { getSshHostRecord, listSshHostRecords, saveSshHostTelemetry } from "./store";
+import type { SshHostRecord, SshHostRuntimeStatus, SshHostTelemetry } from "./types";
+
+/**
+ * 兼容标准 Linux（Debian/Ubuntu/CentOS/PVE/Synology）与精简 BusyBox/OpenWrt 的单次采集脚本。
+ * 输出采用固定 `KEY=VALUE` 行格式，单次 exec 即可拿到所有核心指标。
+ */
+const TELEMETRY_PROBE_SCRIPT = [
+  'OS=$(. /etc/os-release 2>/dev/null && printf "%s" "$PRETTY_NAME")',
+  String.raw`[ -z "$OS" ] && OS=$(cat /etc/openwrt_release 2>/dev/null | sed -n "s/^DISTRIB_DESCRIPTION=['\"]\?\([^\"']*\)['\"]\?$/\1/p" | head -n1)`,
+  '[ -z "$OS" ] && OS=$(uname -sr 2>/dev/null)',
+  "KERNEL=$(uname -srm 2>/dev/null)",
+  "UPTIME=$(cut -d. -f1 /proc/uptime 2>/dev/null)",
+  'LOAD=$(cut -d" " -f1 /proc/loadavg 2>/dev/null)',
+  'MEM_TOTAL=$(awk "/^MemTotal:/ {print \\$2}" /proc/meminfo 2>/dev/null)',
+  'MEM_AVAIL=$(awk "/^MemAvailable:/ {print \\$2}" /proc/meminfo 2>/dev/null)',
+  'if [ -z "$MEM_AVAIL" ]; then MEM_AVAIL=$(awk "/^(MemFree|Buffers|Cached):/ {s+=\\$2} END {print s}" /proc/meminfo 2>/dev/null); fi',
+  'DISK=$(df -kP / 2>/dev/null | awk "NR==2 {print \\$2\\" \\"\\$3}")',
+  'IPS=$(ip -o -4 addr show scope global 2>/dev/null | awk "{print \\$4}" | cut -d/ -f1 | tr "\\n" "," || hostname -I 2>/dev/null | tr " " ",")',
+  'NICS=$(ls -1 /sys/class/net 2>/dev/null | grep -vx "lo" | wc -l | tr -d " ")',
+  'printf "OS=%s\\nKERNEL=%s\\nUPTIME=%s\\nLOAD=%s\\nMEM_TOTAL=%s\\nMEM_AVAIL=%s\\nDISK=%s\\nIPS=%s\\nNICS=%s\\n" "$OS" "$KERNEL" "$UPTIME" "$LOAD" "$MEM_TOTAL" "$MEM_AVAIL" "$DISK" "$IPS" "$NICS"',
+].join("; ");
+
+export function parseTelemetryOutput(raw: string, collectedAt: string): SshHostTelemetry {
+  const map = new Map<string, string>();
+  for (const line of raw.split(/\r?\n/)) {
+    const idx = line.indexOf("=");
+    if (idx <= 0) continue;
+    const key = line.slice(0, idx).trim();
+    const value = line.slice(idx + 1).trim();
+    map.set(key, value);
+  }
+
+  const osVersion = map.get("OS") || undefined;
+  const kernel = map.get("KERNEL") || undefined;
+
+  const uptimeRaw = Number(map.get("UPTIME"));
+  const uptimeSeconds =
+    Number.isFinite(uptimeRaw) && uptimeRaw >= 0 ? Math.floor(uptimeRaw) : undefined;
+
+  const loadAvg1m = map.get("LOAD") || undefined;
+
+  const memTotalKb = Number(map.get("MEM_TOTAL"));
+  const memAvailKb = Number(map.get("MEM_AVAIL"));
+  let memoryTotalMb: number | undefined;
+  let memoryUsedMb: number | undefined;
+  if (Number.isFinite(memTotalKb) && memTotalKb > 0) {
+    memoryTotalMb = Math.round(memTotalKb / 1024);
+    if (Number.isFinite(memAvailKb) && memAvailKb >= 0) {
+      memoryUsedMb = Math.max(0, Math.round((memTotalKb - memAvailKb) / 1024));
+    }
+  }
+
+  const diskParts = (map.get("DISK") ?? "").split(/\s+/).filter(Boolean);
+  let diskTotalGb: number | undefined;
+  let diskUsedGb: number | undefined;
+  if (diskParts.length >= 2) {
+    const totalKb = Number(diskParts[0]);
+    const usedKb = Number(diskParts[1]);
+    if (Number.isFinite(totalKb) && totalKb > 0) {
+      diskTotalGb = Number((totalKb / 1024 / 1024).toFixed(1));
+      if (Number.isFinite(usedKb) && usedKb >= 0) {
+        diskUsedGb = Number((usedKb / 1024 / 1024).toFixed(1));
+      }
+    }
+  }
+
+  const ipAddresses = Array.from(
+    new Set(
+      (map.get("IPS") ?? "")
+        .split(/[,\s]+/)
+        .map((ip) => ip.trim())
+        .filter((ip) => ip.length > 0 && ip !== "127.0.0.1"),
+    ),
+  );
+
+  const nicsRaw = Number(map.get("NICS"));
+  const nicCount = Number.isFinite(nicsRaw) && nicsRaw >= 0 ? Math.floor(nicsRaw) : undefined;
+
+  return {
+    osVersion,
+    kernel,
+    uptimeSeconds,
+    ipAddresses,
+    nicCount,
+    memoryTotalMb,
+    memoryUsedMb,
+    diskTotalGb,
+    diskUsedGb,
+    loadAvg1m,
+    collectedAt,
+  };
+}
+
+type MonitorEntry = {
+  hostId: string;
+  client: Client | null;
+  status: SshHostRuntimeStatus["status"];
+  lastCheckedAt?: string;
+  error?: string;
+  telemetry?: SshHostTelemetry;
+  inflight: Promise<SshHostRuntimeStatus> | null;
+};
+
+const POLL_INTERVAL_MS = 60_000;
+
+class SshHostMonitor {
+  private readonly entries = new Map<string, MonitorEntry>();
+  private readonly pollTimer: ReturnType<typeof setInterval>;
+  private started = false;
+
+  constructor() {
+    this.pollTimer = setInterval(() => {
+      void this.refreshAllHosts();
+    }, POLL_INTERVAL_MS);
+    this.pollTimer.unref?.();
+  }
+
+  /**
+   * 确保后台巡检已启动：首次访问接口时立即异步唤醒对所有已配置主机的连接与采集。
+   */
+  ensureStarted(): void {
+    if (this.started) return;
+    this.started = true;
+    void this.refreshAllHosts();
+  }
+
+  private getOrCreateEntry(record: SshHostRecord): MonitorEntry {
+    let entry = this.entries.get(record.id);
+    if (!entry) {
+      entry = {
+        hostId: record.id,
+        client: null,
+        status: "offline",
+        telemetry: record.lastTelemetry,
+        inflight: null,
+      };
+      this.entries.set(record.id, entry);
+    } else if (!entry.telemetry && record.lastTelemetry) {
+      entry.telemetry = record.lastTelemetry;
+    }
+    return entry;
+  }
+
+  private toRuntimeStatus(entry: MonitorEntry): SshHostRuntimeStatus {
+    return {
+      hostId: entry.hostId,
+      status: entry.status,
+      lastCheckedAt: entry.lastCheckedAt,
+      error: entry.error,
+      telemetry: entry.telemetry,
+    };
+  }
+
+  private attachClientLifecycle(entry: MonitorEntry, client: Client): void {
+    const onDisconnect = () => {
+      if (entry.client === client) {
+        entry.client = null;
+        entry.status = "offline";
+      }
+    };
+    client.on("close", onDisconnect);
+    client.on("end", onDisconnect);
+    client.on("error", (err) => {
+      if (entry.client === client) {
+        entry.client = null;
+        entry.status = "offline";
+        entry.error = err.message || "SSH 保活连接断开";
+      }
+    });
+  }
+
+  private closeEntryClient(entry: MonitorEntry): void {
+    if (entry.client) {
+      const client = entry.client;
+      entry.client = null;
+      try {
+        client.end();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  /**
+   * 立即返回当前内存/历史状态快照（不阻塞 HTTP GET）。
+   */
+  getStatusesSnapshot(): Record<string, SshHostRuntimeStatus> {
+    this.ensureStarted();
+    const records = listSshHostRecords();
+    const activeIds = new Set(records.map((r) => r.id));
+
+    // 清理已删除主机的残留保活连接
+    for (const [id, entry] of Array.from(this.entries.entries())) {
+      if (!activeIds.has(id)) {
+        this.closeEntryClient(entry);
+        this.entries.delete(id);
+      }
+    }
+
+    const result: Record<string, SshHostRuntimeStatus> = {};
+    for (const record of records) {
+      const entry = this.getOrCreateEntry(record);
+      result[record.id] = this.toRuntimeStatus(entry);
+    }
+    return result;
+  }
+
+  /**
+   * 采集单台主机：若已有存活的 SSH 长连接则直接复用执行 exec；否则自动重连并保持连接。
+   */
+  async refreshHost(hostId: string, forceReconnect = false): Promise<SshHostRuntimeStatus | null> {
+    const record = getSshHostRecord(hostId);
+    if (!record) {
+      const existing = this.entries.get(hostId);
+      if (existing) {
+        this.closeEntryClient(existing);
+        this.entries.delete(hostId);
+      }
+      return null;
+    }
+
+    const entry = this.getOrCreateEntry(record);
+    if (entry.inflight) {
+      return entry.inflight;
+    }
+
+    const task = (async (): Promise<SshHostRuntimeStatus> => {
+      if (forceReconnect) {
+        this.closeEntryClient(entry);
+      }
+
+      if (!entry.client) {
+        entry.status = "connecting";
+      }
+
+      const checkedAt = new Date().toISOString();
+      entry.lastCheckedAt = checkedAt;
+
+      try {
+        if (!entry.client) {
+          const established = await connectSshHost(record, {
+            allowUntrustedForProbe: false,
+            timeoutMs: 8_000,
+          });
+          entry.client = established.client;
+          this.attachClientLifecycle(entry, established.client);
+        }
+
+        const execResult = await execSshCommand(entry.client, TELEMETRY_PROBE_SCRIPT);
+        const collectedAt = new Date().toISOString();
+        const telemetry = parseTelemetryOutput(execResult.stdout, collectedAt);
+        const hasAnyMetric = Boolean(
+          telemetry.osVersion ||
+          telemetry.kernel ||
+          telemetry.uptimeSeconds !== undefined ||
+          telemetry.memoryTotalMb !== undefined ||
+          telemetry.diskTotalGb !== undefined ||
+          telemetry.ipAddresses.length > 0,
+        );
+
+        entry.status = "online";
+        entry.error = undefined;
+        // 若本次 exec 意外返回空输出，保留上一次有效历史快照，避免覆盖成空对象
+        if (hasAnyMetric) {
+          entry.telemetry = telemetry;
+          saveSshHostTelemetry(record.id, telemetry);
+        }
+        entry.lastCheckedAt = collectedAt;
+      } catch (err) {
+        this.closeEntryClient(entry);
+        entry.status = "offline";
+        entry.error = err instanceof Error ? err.message : "无法连接到主机";
+        entry.lastCheckedAt = new Date().toISOString();
+      }
+
+      return this.toRuntimeStatus(entry);
+    })();
+
+    entry.inflight = task;
+    try {
+      return await task;
+    } finally {
+      if (entry.inflight === task) {
+        entry.inflight = null;
+      }
+    }
+  }
+
+  /**
+   * 并发刷新全部已配置主机，返回最新状态映射表。
+   */
+  async refreshAllHosts(forceReconnect = false): Promise<Record<string, SshHostRuntimeStatus>> {
+    this.started = true;
+    const records = listSshHostRecords();
+    const activeIds = new Set(records.map((r) => r.id));
+
+    for (const [id, entry] of Array.from(this.entries.entries())) {
+      if (!activeIds.has(id)) {
+        this.closeEntryClient(entry);
+        this.entries.delete(id);
+      }
+    }
+
+    const settled = await Promise.all(
+      records.map(async (record) => {
+        const status = await this.refreshHost(record.id, forceReconnect);
+        return [record.id, status] as const;
+      }),
+    );
+
+    const result: Record<string, SshHostRuntimeStatus> = {};
+    for (const [id, status] of settled) {
+      if (status) {
+        result[id] = status;
+      }
+    }
+    return result;
+  }
+
+  /**
+   * 主机配置变更（如修改 IP/端口/密码/指纹）时断开旧连接并立即后台重连一次。
+   */
+  handleHostConfigChanged(hostId: string): void {
+    const entry = this.entries.get(hostId);
+    if (entry) {
+      this.closeEntryClient(entry);
+    }
+    void this.refreshHost(hostId, true);
+  }
+
+  /**
+   * 主机删除时立即释放其后台长连接。
+   */
+  handleHostDeleted(hostId: string): void {
+    const entry = this.entries.get(hostId);
+    if (entry) {
+      this.closeEntryClient(entry);
+      this.entries.delete(hostId);
+    }
+  }
+}
+
+declare global {
+  var __hncSshHostMonitor: SshHostMonitor | undefined;
+}
+
+export const sshHostMonitor: SshHostMonitor =
+  globalThis.__hncSshHostMonitor ?? (globalThis.__hncSshHostMonitor = new SshHostMonitor());
