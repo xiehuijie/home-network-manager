@@ -1,0 +1,759 @@
+"use client";
+
+import { GlassBadge, GlassButton, GlassCard, GlassTabs } from "@home-network/liquid-glass";
+import {
+  GlassDropdownMenu,
+  GlassDropdownMenuContent,
+  GlassDropdownMenuItem,
+  GlassDropdownMenuSeparator,
+  GlassDropdownMenuTrigger,
+} from "@home-network/liquid-glass/glass-dropdown-menu";
+import { GlassInput } from "@home-network/liquid-glass/glass-input";
+import { GlassSelect } from "@home-network/liquid-glass/glass-select";
+import { BorderBeam } from "@home-network/magic-ui/border-beam";
+import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+
+import { DraggableGlassDialog } from "../components/draggable-glass-dialog";
+
+import {
+  AI_PROVIDER_PRESETS,
+  type AiAssistantProfile,
+  type AiProviderKind,
+  type AiSettingsConfig,
+} from "@/lib/ai/types";
+import { applyThemePreference, getStoredThemePreference, type ThemePreference } from "@/lib/theme";
+
+type SettingsSection = "appearance" | "ai";
+
+function MoreIcon() {
+  return (
+    <svg aria-hidden="true" viewBox="0 0 20 20" fill="currentColor" className="size-4">
+      <circle cx="4.5" cy="10" r="1.4" />
+      <circle cx="10" cy="10" r="1.4" />
+      <circle cx="15.5" cy="10" r="1.4" />
+    </svg>
+  );
+}
+
+export function SettingsView() {
+  const [section, setSection] = useState<SettingsSection>("appearance");
+  const [themePref, setThemePref] = useState<ThemePreference>(() => getStoredThemePreference());
+
+  const [settings, setSettings] = useState<AiSettingsConfig | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [globalPrompt, setGlobalPrompt] = useState("");
+  const [savingGlobal, setSavingGlobal] = useState(false);
+  const [globalSavedHint, setGlobalSavedHint] = useState(false);
+
+  const [dialogOpen, setDialogOpen] = useState(false);
+  const [editingProfile, setEditingProfile] = useState<AiAssistantProfile | null>(null);
+
+  // AI 弹窗表单状态
+  const [name, setName] = useState("");
+  const [provider, setProvider] = useState<AiProviderKind>("openai");
+  const [baseUrl, setBaseUrl] = useState("");
+  const [apiKey, setApiKey] = useState("");
+  const [model, setModel] = useState("");
+  const [temperature, setTemperature] = useState("0.3");
+  const [systemPrompt, setSystemPrompt] = useState("");
+  const [setAsDefault, setSetAsDefault] = useState(false);
+
+  const [testing, setTesting] = useState(false);
+  const [testResult, setTestResult] = useState<{
+    ok: boolean;
+    latencyMs: number;
+    reply?: string;
+    error?: string;
+  } | null>(null);
+  const [savingProfile, setSavingProfile] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
+
+  const [cardTestMap, setCardTestMap] = useState<
+    Record<string, { loading: boolean; ok?: boolean; latencyMs?: number; message?: string }>
+  >({});
+
+  const fetchSettings = useCallback(async () => {
+    setLoading(true);
+    try {
+      const res = await fetch("/api/settings/ai");
+      const data = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        settings?: AiSettingsConfig;
+      } | null;
+      if (data?.ok && data.settings) {
+        setSettings(data.settings);
+        setGlobalPrompt(data.settings.globalSystemPrompt);
+      }
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void fetchSettings();
+  }, [fetchSettings]);
+
+  const currentPreset =
+    AI_PROVIDER_PRESETS.find((p) => p.kind === provider) ?? AI_PROVIDER_PRESETS[0];
+
+  const providerOptions = useMemo(
+    () =>
+      AI_PROVIDER_PRESETS.map((preset) => ({
+        value: preset.kind,
+        label: preset.label,
+      })),
+    [],
+  );
+
+  function handleThemeChange(nextTheme: ThemePreference) {
+    setThemePref(nextTheme);
+    applyThemePreference(nextTheme);
+  }
+
+  function openCreateDialog() {
+    const first = AI_PROVIDER_PRESETS[0];
+    setEditingProfile(null);
+    setName("");
+    setProvider(first.kind);
+    setBaseUrl(first.defaultBaseUrl ?? "");
+    setApiKey("");
+    setModel(first.suggestedModels[0] ?? "");
+    setTemperature("0.3");
+    setSystemPrompt("");
+    setSetAsDefault((settings?.profiles.length ?? 0) === 0);
+    setTestResult(null);
+    setFormError(null);
+    setDialogOpen(true);
+  }
+
+  function openEditDialog(profile: AiAssistantProfile) {
+    const preset = AI_PROVIDER_PRESETS.find((p) => p.kind === profile.provider);
+    setEditingProfile(profile);
+    setName(profile.name);
+    setProvider(profile.provider);
+    setBaseUrl(profile.baseUrl ?? preset?.defaultBaseUrl ?? "");
+    setApiKey(profile.apiKey ?? "");
+    setModel(profile.model);
+    setTemperature(String(profile.temperature ?? 0.3));
+    setSystemPrompt(profile.systemPrompt ?? "");
+    setSetAsDefault(settings?.defaultProfileId === profile.id);
+    setTestResult(null);
+    setFormError(null);
+    setDialogOpen(true);
+  }
+
+  function handleProviderChange(nextKind: AiProviderKind) {
+    const preset = AI_PROVIDER_PRESETS.find((p) => p.kind === nextKind);
+    setProvider(nextKind);
+    setBaseUrl(preset?.defaultBaseUrl ?? "");
+    if (!editingProfile && preset?.suggestedModels[0]) {
+      setModel(preset.suggestedModels[0]);
+    }
+    setTestResult(null);
+  }
+
+  async function handleSaveGlobal(patch?: Partial<AiSettingsConfig>) {
+    setSavingGlobal(true);
+    setGlobalSavedHint(false);
+    try {
+      const res = await fetch("/api/settings/ai", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          enabled: patch?.enabled ?? settings?.enabled ?? true,
+          defaultProfileId:
+            patch?.defaultProfileId !== undefined
+              ? patch.defaultProfileId
+              : settings?.defaultProfileId,
+          globalSystemPrompt:
+            patch?.globalSystemPrompt !== undefined ? patch.globalSystemPrompt : globalPrompt,
+        }),
+      });
+      const data = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        settings?: AiSettingsConfig;
+      } | null;
+      if (data?.ok && data.settings) {
+        setSettings(data.settings);
+        setGlobalPrompt(data.settings.globalSystemPrompt);
+        setGlobalSavedHint(true);
+        setTimeout(() => setGlobalSavedHint(false), 2000);
+      }
+    } finally {
+      setSavingGlobal(false);
+    }
+  }
+
+  async function handleInlineTest() {
+    if (testing) return;
+    if (!model.trim()) {
+      setFormError("请先填写或选择模型名称。");
+      return;
+    }
+    setTesting(true);
+    setFormError(null);
+    setTestResult(null);
+    try {
+      const res = await fetch("/api/settings/ai/test", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name,
+          provider,
+          baseUrl: baseUrl.trim(),
+          apiKey: apiKey.trim(),
+          model: model.trim(),
+          temperature: Number(temperature) || 0,
+        }),
+      });
+      const data = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        result?: { ok: boolean; latencyMs: number; reply?: string; error?: string };
+        error?: string;
+      } | null;
+      if (!res.ok || !data?.ok || !data.result) {
+        setFormError(data?.error ?? "测试请求失败。");
+        return;
+      }
+      setTestResult(data.result);
+    } finally {
+      setTesting(false);
+    }
+  }
+
+  async function handleTestSavedCard(profileId: string) {
+    setCardTestMap((prev) => ({ ...prev, [profileId]: { loading: true } }));
+    try {
+      const res = await fetch("/api/settings/ai/test", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ profileId }),
+      });
+      const data = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        result?: { ok: boolean; latencyMs: number; reply?: string; error?: string };
+      } | null;
+      if (data?.ok && data.result) {
+        setCardTestMap((prev) => ({
+          ...prev,
+          [profileId]: {
+            loading: false,
+            ok: data.result!.ok,
+            latencyMs: data.result!.latencyMs,
+            message: data.result!.ok ? data.result!.reply : data.result!.error,
+          },
+        }));
+      } else {
+        setCardTestMap((prev) => ({
+          ...prev,
+          [profileId]: { loading: false, ok: false, message: "测试请求失败" },
+        }));
+      }
+    } catch {
+      setCardTestMap((prev) => ({
+        ...prev,
+        [profileId]: { loading: false, ok: false, message: "网络异常" },
+      }));
+    }
+  }
+
+  async function handleSubmitProfile(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (savingProfile) return;
+    setSavingProfile(true);
+    setFormError(null);
+    try {
+      const res = await fetch("/api/settings/ai", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          id: editingProfile?.id,
+          name: name.trim(),
+          provider,
+          baseUrl: baseUrl.trim(),
+          apiKey: apiKey.trim(),
+          model: model.trim(),
+          temperature: Number(temperature) || 0.3,
+          systemPrompt: systemPrompt.trim(),
+          enabled: editingProfile?.enabled ?? true,
+          setAsDefault,
+        }),
+      });
+      const data = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        settings?: AiSettingsConfig;
+        error?: string;
+      } | null;
+      if (!res.ok || !data?.ok || !data.settings) {
+        setFormError(data?.error ?? "保存失败。");
+        return;
+      }
+      setSettings(data.settings);
+      setDialogOpen(false);
+    } finally {
+      setSavingProfile(false);
+    }
+  }
+
+  async function handleDeleteProfile(profile: AiAssistantProfile) {
+    if (!window.confirm(`确定删除 AI 助手配置「${profile.name}」吗？`)) return;
+    const res = await fetch(`/api/settings/ai?id=${encodeURIComponent(profile.id)}`, {
+      method: "DELETE",
+    });
+    const data = (await res.json().catch(() => null)) as {
+      ok?: boolean;
+      settings?: AiSettingsConfig;
+    } | null;
+    if (data?.ok && data.settings) {
+      setSettings(data.settings);
+    }
+  }
+
+  return (
+    <div className="flex flex-col gap-6">
+      <div>
+        <h1 className="text-xl font-semibold tracking-tight">系统设置</h1>
+        <p className="text-xs opacity-65">管理控制台外观主题、AI 助手服务商以及系统偏好。</p>
+      </div>
+
+      {/* 左侧分组导航 + 右侧配置内容区（可横向自然扩展至安全、通知、备份等模块） */}
+      <div className="grid grid-cols-1 items-start gap-6 md:grid-cols-12">
+        <GlassCard className="flex flex-col gap-1.5 p-3 md:col-span-3">
+          {(
+            [
+              { id: "appearance", title: "外观与主题", desc: "浅色 / 深色 / 跟随系统" },
+              { id: "ai", title: "AI 助手", desc: "服务商、密钥与模型网关" },
+            ] as const
+          ).map((item) => {
+            const active = section === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setSection(item.id)}
+                className={`flex flex-col rounded-2xl px-3.5 py-2.5 text-left transition ${
+                  active
+                    ? "bg-sky-500/14 text-sky-800 dark:text-sky-200"
+                    : "opacity-75 hover:bg-black/[0.04] hover:opacity-100 dark:hover:bg-white/[0.06]"
+                }`}
+              >
+                <span className="text-xs font-semibold">{item.title}</span>
+                <span className="mt-0.5 text-[11px] opacity-65">{item.desc}</span>
+              </button>
+            );
+          })}
+        </GlassCard>
+
+        <div className="flex flex-col gap-5 md:col-span-9">
+          {section === "appearance" ? (
+            <GlassCard className="flex flex-col gap-4 p-5">
+              <div>
+                <h2 className="text-base font-semibold tracking-tight">外观与主题</h2>
+                <p className="mt-0.5 text-xs opacity-65">
+                  切换控制台的明暗外观；「跟随系统」会自动响应操作系统的深浅色模式。
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl bg-black/[0.03] p-4 dark:bg-white/[0.04]">
+                <div>
+                  <div className="text-xs font-medium">界面色彩模式</div>
+                  <div className="mt-0.5 text-[11px] opacity-60">
+                    当前选择：
+                    {themePref === "system"
+                      ? "跟随系统"
+                      : themePref === "dark"
+                        ? "深色模式"
+                        : "浅色模式"}
+                  </div>
+                </div>
+
+                <GlassTabs
+                  aria-label="界面色彩模式"
+                  size="sm"
+                  value={themePref}
+                  onValueChange={(v) => handleThemeChange(v as ThemePreference)}
+                  options={[
+                    { value: "system", label: "跟随系统" },
+                    { value: "light", label: "浅色" },
+                    { value: "dark", label: "深色" },
+                  ]}
+                />
+              </div>
+            </GlassCard>
+          ) : (
+            <>
+              {/* AI 助手局部顶部操作 */}
+              <GlassCard className="flex flex-wrap items-center justify-between gap-4 p-5">
+                <div>
+                  <h2 className="text-base font-semibold tracking-tight">AI 助手配置</h2>
+                  <p className="mt-0.5 text-xs opacity-65">
+                    配置模型服务商、API Key 与默认模型，供各运维模块按需调用。
+                  </p>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  {settings ? (
+                    <GlassButton
+                      size="sm"
+                      onClick={() => void handleSaveGlobal({ enabled: !settings.enabled })}
+                    >
+                      {settings.enabled ? "已启用" : "已停用"}
+                    </GlassButton>
+                  ) : null}
+                  <GlassButton
+                    size="sm"
+                    material="tinted"
+                    className="bg-sky-600 text-white"
+                    onClick={openCreateDialog}
+                  >
+                    + 添加模型服务
+                  </GlassButton>
+                </div>
+              </GlassCard>
+
+              {loading ? (
+                <div className="h-44 animate-pulse rounded-[28px] bg-white/50 dark:bg-white/10" />
+              ) : !settings || settings.profiles.length === 0 ? (
+                <GlassCard className="flex flex-col items-center justify-center gap-3 p-8 text-center">
+                  <span className="font-mono text-xs tracking-widest uppercase opacity-50">
+                    AI Gateway
+                  </span>
+                  <h3 className="text-sm font-medium">尚未配置任何 AI 模型</h3>
+                  <p className="max-w-md text-xs leading-relaxed opacity-70">
+                    支持 OpenAI、Anthropic Claude、Google
+                    Gemini、DeepSeek、硅基流动、OpenRouter、本地 Ollama 或任意 OpenAI 兼容服务。
+                  </p>
+                </GlassCard>
+              ) : (
+                <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+                  {settings.profiles.map((profile) => {
+                    const isDefault = settings.defaultProfileId === profile.id;
+                    const preset = AI_PROVIDER_PRESETS.find((p) => p.kind === profile.provider);
+                    const testInfo = cardTestMap[profile.id];
+
+                    return (
+                      <div key={profile.id} className="relative overflow-hidden rounded-[28px]">
+                        <GlassCard className="relative flex h-full flex-col gap-3 p-5">
+                          {isDefault ? (
+                            <BorderBeam
+                              size={160}
+                              duration={9}
+                              colorFrom="#38bdf8"
+                              colorTo="#818cf8"
+                            />
+                          ) : null}
+
+                          <div className="flex items-start justify-between gap-3">
+                            <div className="min-w-0 flex-1">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <h3 className="truncate text-sm font-semibold">{profile.name}</h3>
+                                {isDefault ? (
+                                  <GlassBadge tint={0.78} className="bg-sky-500 text-white">
+                                    DEFAULT
+                                  </GlassBadge>
+                                ) : null}
+                              </div>
+                              <p className="mt-1 truncate font-mono text-[11px] opacity-70">
+                                {preset?.label ?? profile.provider} · {profile.model}
+                              </p>
+                            </div>
+
+                            <div className="flex shrink-0 items-center gap-1.5">
+                              <GlassButton
+                                size="sm"
+                                disabled={testInfo?.loading}
+                                onClick={() => void handleTestSavedCard(profile.id)}
+                              >
+                                {testInfo?.loading ? "测试中…" : "测试"}
+                              </GlassButton>
+
+                              <GlassDropdownMenu>
+                                <GlassDropdownMenuTrigger
+                                  aria-label={`${profile.name} 操作`}
+                                  className="h-8 w-8 px-0 text-xs"
+                                >
+                                  <MoreIcon />
+                                </GlassDropdownMenuTrigger>
+                                <GlassDropdownMenuContent align="end">
+                                  {!isDefault ? (
+                                    <GlassDropdownMenuItem
+                                      className="font-medium text-sky-600 dark:text-sky-400"
+                                      onSelect={() =>
+                                        void handleSaveGlobal({ defaultProfileId: profile.id })
+                                      }
+                                    >
+                                      设为默认 AI 助手
+                                    </GlassDropdownMenuItem>
+                                  ) : null}
+                                  <GlassDropdownMenuItem onSelect={() => openEditDialog(profile)}>
+                                    编辑配置
+                                  </GlassDropdownMenuItem>
+                                  <GlassDropdownMenuSeparator />
+                                  <GlassDropdownMenuItem
+                                    className="text-rose-600 dark:text-rose-400"
+                                    onSelect={() => void handleDeleteProfile(profile)}
+                                  >
+                                    删除配置
+                                  </GlassDropdownMenuItem>
+                                </GlassDropdownMenuContent>
+                              </GlassDropdownMenu>
+                            </div>
+                          </div>
+
+                          <div className="truncate rounded-xl bg-black/[0.03] px-3 py-2 font-mono text-[11px] opacity-70 dark:bg-white/[0.04]">
+                            {profile.baseUrl || preset?.defaultBaseUrl || "官方默认端点"} ·{" "}
+                            {profile.apiKey ? "已设密钥" : "免密钥"}
+                          </div>
+
+                          {testInfo && !testInfo.loading ? (
+                            <div
+                              className={`rounded-xl border px-3 py-1.5 text-xs ${
+                                testInfo.ok
+                                  ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-900 dark:text-emerald-100"
+                                  : "border-rose-500/30 bg-rose-500/10 text-rose-800 dark:text-rose-200"
+                              }`}
+                            >
+                              {testInfo.ok
+                                ? `响应正常 (${testInfo.latencyMs}ms)：${testInfo.message}`
+                                : `连接失败：${testInfo.message}`}
+                            </div>
+                          ) : null}
+                        </GlassCard>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {/* 全局系统提示词 */}
+              <GlassCard className="flex flex-col gap-3 p-5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-sm font-semibold">全局系统提示词 (System Prompt)</h3>
+                    <p className="text-[11px] opacity-65">
+                      后续接入的日志审计、软件包排障、终端辅助模块均会自动继承此设定。
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    {globalSavedHint ? (
+                      <span className="text-xs font-medium text-emerald-600 dark:text-emerald-400">
+                        已保存
+                      </span>
+                    ) : null}
+                    <GlassButton
+                      size="sm"
+                      material="tinted"
+                      className="bg-sky-600 text-white"
+                      disabled={savingGlobal}
+                      onClick={() => void handleSaveGlobal()}
+                    >
+                      {savingGlobal ? "保存中…" : "保存"}
+                    </GlassButton>
+                  </div>
+                </div>
+
+                <textarea
+                  rows={3}
+                  value={globalPrompt}
+                  onChange={(e) => setGlobalPrompt(e.target.value)}
+                  className="block w-full resize-none rounded-2xl border border-black/10 bg-white/60 px-3.5 py-2.5 text-xs leading-relaxed outline-none focus:border-sky-500/60 dark:border-white/12 dark:bg-black/35"
+                />
+              </GlassCard>
+            </>
+          )}
+        </div>
+      </div>
+
+      {/* 新增/编辑 AI 服务商弹窗（使用全站共通可拖动弹窗） */}
+      <DraggableGlassDialog
+        open={dialogOpen}
+        onOpenChange={(next) => {
+          if (!next) setDialogOpen(false);
+        }}
+        title={editingProfile ? `编辑 AI 助手 · ${editingProfile.name}` : "添加 AI 助手服务"}
+        widthClassName="w-[min(38rem,calc(100vw-2rem))]"
+        maxHeightClassName="max-h-[88dvh]"
+        bodyClassName="px-5 py-3.5 overflow-x-hidden"
+        footer={
+          <div className="flex items-center justify-end gap-2.5">
+            <GlassButton type="button" onClick={() => setDialogOpen(false)}>
+              取消
+            </GlassButton>
+            <GlassButton
+              type="submit"
+              form="ai-profile-form"
+              material="tinted"
+              className="bg-sky-600 text-white"
+              disabled={savingProfile}
+            >
+              {savingProfile ? "保存中…" : "保存配置"}
+            </GlassButton>
+          </div>
+        }
+      >
+        <form
+          id="ai-profile-form"
+          onSubmit={(e) => void handleSubmitProfile(e)}
+          className="flex min-w-0 flex-col gap-3.5"
+        >
+          <div className="grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-2">
+            <label className="flex min-w-0 flex-col gap-1.5">
+              <span className="text-xs font-medium opacity-75">配置名称 *</span>
+              <GlassInput
+                className="w-full min-w-0"
+                placeholder="例如：主力 DeepSeek / 本地 Ollama"
+                value={name}
+                onValueChange={setName}
+                required
+              />
+            </label>
+
+            <GlassSelect
+              label="服务运营商 *"
+              placeholder="选择服务商"
+              className="w-full"
+              value={provider}
+              options={providerOptions}
+              onValueChange={(val) => {
+                if (val) handleProviderChange(val as AiProviderKind);
+              }}
+            />
+          </div>
+
+          <p className="-mt-1 text-[11px] opacity-60">{currentPreset.description}</p>
+
+          <div className="grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-12">
+            <label className="flex min-w-0 flex-col gap-1.5 sm:col-span-8">
+              <span className="text-xs font-medium opacity-75">
+                API Base URL {currentPreset.requiresBaseUrl ? "*" : "（可自定义反代网关）"}
+              </span>
+              <GlassInput
+                className="w-full min-w-0 font-mono"
+                placeholder={currentPreset.defaultBaseUrl || "https://your-gateway.example.com/v1"}
+                value={baseUrl}
+                onValueChange={setBaseUrl}
+                required={currentPreset.requiresBaseUrl}
+              />
+            </label>
+
+            <label className="flex min-w-0 flex-col gap-1.5 sm:col-span-4">
+              <span className="text-xs font-medium opacity-75">采样温度 (0~2)</span>
+              <GlassInput
+                type="number"
+                step="0.1"
+                min={0}
+                max={2}
+                className="w-full min-w-0"
+                value={temperature}
+                onValueChange={setTemperature}
+                clearable={false}
+              />
+            </label>
+          </div>
+
+          <label className="flex min-w-0 flex-col gap-1.5">
+            <span className="text-xs font-medium opacity-75">
+              API Key {currentPreset.requiresApiKey ? "*" : "（本地免鉴权可留空）"}
+            </span>
+            <GlassInput
+              type="password"
+              className="w-full min-w-0 font-mono"
+              placeholder="sk-..."
+              value={apiKey}
+              onValueChange={setApiKey}
+              required={currentPreset.requiresApiKey}
+            />
+          </label>
+
+          <div className="flex min-w-0 flex-col gap-2 rounded-2xl bg-black/[0.03] p-3 dark:bg-white/[0.04]">
+            <div className="flex min-w-0 flex-col gap-2 sm:flex-row sm:items-end">
+              <label className="flex min-w-0 flex-1 flex-col gap-1.5">
+                <span className="text-xs font-medium opacity-75">模型 ID (Model) *</span>
+                <GlassInput
+                  className="w-full min-w-0 font-mono"
+                  placeholder="输入或点击下方常用模型名称"
+                  value={model}
+                  onValueChange={setModel}
+                  clearable={false}
+                  required
+                />
+              </label>
+              <GlassButton
+                type="button"
+                size="md"
+                className="shrink-0"
+                disabled={testing}
+                onClick={() => void handleInlineTest()}
+              >
+                {testing ? "调用测试中…" : "测试模型响应"}
+              </GlassButton>
+            </div>
+
+            {currentPreset.suggestedModels.length > 0 ? (
+              <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                <span className="text-[11px] opacity-55">常用推荐：</span>
+                {currentPreset.suggestedModels.map((m) => (
+                  <button
+                    key={m}
+                    type="button"
+                    onClick={() => setModel(m)}
+                    className={`rounded-full px-2.5 py-0.5 font-mono text-[11px] transition ${
+                      model === m
+                        ? "bg-sky-500/20 font-medium text-sky-700 dark:text-sky-300"
+                        : "bg-black/[0.05] opacity-75 hover:opacity-100 dark:bg-white/[0.08]"
+                    }`}
+                  >
+                    {m}
+                  </button>
+                ))}
+              </div>
+            ) : null}
+
+            {testResult ? (
+              <div
+                className={`mt-1 rounded-xl border px-3 py-2 text-xs ${
+                  testResult.ok
+                    ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-900 dark:text-emerald-100"
+                    : "border-rose-500/30 bg-rose-500/10 text-rose-800 dark:text-rose-200"
+                }`}
+              >
+                {testResult.ok
+                  ? `测试通过 (${testResult.latencyMs}ms) · 模型回复：${testResult.reply}`
+                  : `调用失败 (${testResult.latencyMs}ms)：${testResult.error}`}
+              </div>
+            ) : null}
+          </div>
+
+          <label className="flex min-w-0 flex-col gap-1.5">
+            <span className="text-xs font-medium opacity-75">附加角色提示词（可选）</span>
+            <GlassInput
+              className="w-full min-w-0"
+              placeholder="仅对该模型生效的额外指令补充"
+              value={systemPrompt}
+              onValueChange={setSystemPrompt}
+            />
+          </label>
+
+          <label className="inline-flex cursor-pointer items-center gap-2 text-xs">
+            <input
+              type="checkbox"
+              checked={setAsDefault}
+              onChange={(e) => setSetAsDefault(e.target.checked)}
+              className="size-4 rounded accent-sky-600"
+            />
+            <span>设为全站默认 AI 助手</span>
+          </label>
+
+          {formError ? (
+            <div
+              role="alert"
+              className="rounded-2xl border border-rose-500/30 bg-rose-500/12 px-3.5 py-2 text-xs text-rose-700 dark:text-rose-200"
+            >
+              {formError}
+            </div>
+          ) : null}
+        </form>
+      </DraggableGlassDialog>
+    </div>
+  );
+}
