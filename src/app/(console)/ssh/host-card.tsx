@@ -19,6 +19,7 @@ type HostCardProps = {
   refreshing: boolean;
   openingTerminal: boolean;
   onRefresh: (hostId: string) => void;
+  onViewLogs: (hostId: string) => void;
   onEdit: (host: SshHostPublic) => void;
   onDeleted: (hostId: string) => void;
   onOpenTerminal: (host: SshHostPublic) => void;
@@ -100,6 +101,7 @@ export function HostCard({
   refreshing,
   openingTerminal,
   onRefresh,
+  onViewLogs,
   onEdit,
   onDeleted,
   onOpenTerminal,
@@ -167,7 +169,7 @@ export function HostCard({
             aria-label={`刷新 ${host.name} 状态`}
             title={refreshing ? "正在刷新该主机…" : "刷新该主机状态"}
             disabled={refreshing}
-            className="w-8 px-0"
+            className="h-8! w-8! px-0!"
             onClick={() => onRefresh(host.id)}
           >
             <RefreshIcon spinning={refreshing} />
@@ -176,7 +178,7 @@ export function HostCard({
           <GlassDropdownMenu>
             <GlassDropdownMenuTrigger
               aria-label={`${host.name} 更多操作`}
-              className="h-8 w-8 px-0 text-xs"
+              className="h-8! w-8! px-0! text-xs"
             >
               <MoreIcon />
             </GlassDropdownMenuTrigger>
@@ -187,6 +189,9 @@ export function HostCard({
                 onSelect={() => onOpenTerminal(host)}
               >
                 {openingTerminal ? "正在打开终端…" : "打开终端"}
+              </GlassDropdownMenuItem>
+              <GlassDropdownMenuItem onSelect={() => onViewLogs(host.id)}>
+                查看 SSH 登录日志
               </GlassDropdownMenuItem>
               <GlassDropdownMenuItem onSelect={() => onEdit(host)}>
                 编辑主机配置

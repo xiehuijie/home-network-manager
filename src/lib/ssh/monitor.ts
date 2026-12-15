@@ -1,4 +1,4 @@
-import type { Client } from "ssh2";
+import type { Client, ClientChannel } from "ssh2";
 
 import { connectSshHost, execSshCommand } from "./client";
 import { getSshHostRecord, listSshHostRecords, saveSshHostTelemetry } from "./store";
@@ -107,7 +107,7 @@ type MonitorEntry = {
 
 const POLL_INTERVAL_MS = 60_000;
 
-const MONITOR_VERSION = 2;
+const MONITOR_VERSION = 5;
 
 class SshHostMonitor {
   readonly version = MONITOR_VERSION;
@@ -302,6 +302,164 @@ class SshHostMonitor {
   }
 
   /**
+   * 在指定主机的保活 SSH 连接上执行单条远程命令（若尚未建连则自动建立并纳入保活池）。
+   * 供 SSH 日志分析、软件包管理器等所有业务模块直接复用，避免每次操作都重新握手。
+   */
+  async runCommandOnHost(
+    hostId: string,
+    command: string,
+  ): Promise<{ stdout: string; stderr: string; code: number | null }> {
+    const record = getSshHostRecord(hostId);
+    if (!record) {
+      throw new Error("未找到指定的主机配置。");
+    }
+
+    const entry = this.getOrCreateEntry(record);
+    if (!entry.client) {
+      const established = await connectSshHost(record, {
+        allowUntrustedForProbe: false,
+        timeoutMs: 10_000,
+      });
+      entry.client = established.client;
+      entry.status = "online";
+      this.attachClientLifecycle(entry, established.client);
+    }
+
+    try {
+      return await execSshCommand(entry.client, command);
+    } catch {
+      // 若长连接刚好闪断，清理后重试一次重连
+      this.closeEntryClient(entry);
+      const established = await connectSshHost(record, {
+        allowUntrustedForProbe: false,
+        timeoutMs: 10_000,
+      });
+      entry.client = established.client;
+      entry.status = "online";
+      this.attachClientLifecycle(entry, established.client);
+      return execSshCommand(entry.client, command);
+    }
+  }
+
+  /**
+   * 通过指定主机的保活 SSH 连接打开一条指向远端目标地址的 TCP 转发通道（`forwardOut`）。
+   * 供通用服务预览代理直接访问远端主机 `127.0.0.1:<port>` 或内网服务，无需暴露公网端口。
+   */
+  async openTcpStreamOnHost(
+    hostId: string,
+    dstHost: string,
+    dstPort: number,
+  ): Promise<ClientChannel> {
+    const record = getSshHostRecord(hostId);
+    if (!record) {
+      throw new Error("未找到指定的主机配置。");
+    }
+
+    const entry = this.getOrCreateEntry(record);
+    const ensureConnected = async (): Promise<Client> => {
+      if (entry.client) return entry.client;
+      const established = await connectSshHost(record, {
+        allowUntrustedForProbe: false,
+        timeoutMs: 10_000,
+      });
+      entry.client = established.client;
+      entry.status = "online";
+      this.attachClientLifecycle(entry, established.client);
+      return established.client;
+    };
+
+    const forwardOnce = (client: Client) =>
+      new Promise<ClientChannel>((resolve, reject) => {
+        client.forwardOut("127.0.0.1", 0, dstHost, dstPort, (err, stream) => {
+          if (err) {
+            reject(err);
+            return;
+          }
+          resolve(stream);
+        });
+      });
+
+    const client = await ensureConnected();
+    try {
+      return await forwardOnce(client);
+    } catch {
+      this.closeEntryClient(entry);
+      const freshClient = await ensureConnected();
+      return forwardOnce(freshClient);
+    }
+  }
+
+  /**
+   * 以流式方式在指定主机的保活 SSH 连接上执行单条远程命令，实时回调输出片段。
+   */
+  async runCommandStreamOnHost(
+    hostId: string,
+    command: string,
+    onChunk: (chunk: string) => void,
+    signal?: AbortSignal,
+  ): Promise<{ code: number | null }> {
+    const record = getSshHostRecord(hostId);
+    if (!record) {
+      throw new Error("未找到指定的主机配置。");
+    }
+
+    const entry = this.getOrCreateEntry(record);
+    if (!entry.client) {
+      const established = await connectSshHost(record, {
+        allowUntrustedForProbe: false,
+        timeoutMs: 10_000,
+      });
+      entry.client = established.client;
+      entry.status = "online";
+      this.attachClientLifecycle(entry, established.client);
+    }
+
+    const execOnce = (client: Client) =>
+      new Promise<{ code: number | null }>((resolve, reject) => {
+        client.exec(command, (err, stream) => {
+          if (err) {
+            reject(err);
+            return;
+          }
+
+          const onAbort = () => {
+            try {
+              stream.close();
+            } catch {
+              // ignore
+            }
+          };
+          signal?.addEventListener("abort", onAbort, { once: true });
+
+          stream.on("data", (data: Buffer) => {
+            onChunk(data.toString("utf8"));
+          });
+          stream.stderr.on("data", (data: Buffer) => {
+            onChunk(data.toString("utf8"));
+          });
+          stream.on("close", (code: number | null) => {
+            signal?.removeEventListener("abort", onAbort);
+            resolve({ code });
+          });
+        });
+      });
+
+    try {
+      return await execOnce(entry.client);
+    } catch {
+      this.closeEntryClient(entry);
+      const established = await connectSshHost(record, {
+        allowUntrustedForProbe: false,
+        timeoutMs: 10_000,
+      });
+      entry.client = established.client;
+      entry.status = "online";
+      this.attachClientLifecycle(entry, established.client);
+      return execOnce(entry.client);
+    }
+  }
+
+  /**
    * 并发刷新全部已配置主机，返回最新状态映射表。
    */
   async refreshAllHosts(forceReconnect = false): Promise<Record<string, SshHostRuntimeStatus>> {
@@ -361,7 +519,13 @@ declare global {
 
 function getOrCreateMonitor(): SshHostMonitor {
   const existing = globalThis.__hncSshHostMonitor;
-  if (existing && existing.version === MONITOR_VERSION) {
+  if (
+    existing &&
+    existing.version === MONITOR_VERSION &&
+    typeof existing.runCommandOnHost === "function" &&
+    typeof existing.runCommandStreamOnHost === "function" &&
+    typeof existing.openTcpStreamOnHost === "function"
+  ) {
     return existing;
   }
   if (existing && typeof existing.dispose === "function") {

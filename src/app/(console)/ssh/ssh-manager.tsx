@@ -1,6 +1,6 @@
 "use client";
 
-import { GlassButton, GlassCard } from "@home-network/liquid-glass";
+import { GlassButton, GlassCard, GlassTabs } from "@home-network/liquid-glass";
 import { useCallback, useEffect, useState } from "react";
 
 import type { SshHostPublic, SshHostRuntimeStatus } from "@/lib/ssh/types";
@@ -8,6 +8,7 @@ import type { SshHostPublic, SshHostRuntimeStatus } from "@/lib/ssh/types";
 import { useTerminalDesktop } from "../terminal-desktop-context";
 import { HostCard } from "./host-card";
 import { HostFormModal } from "./host-form-modal";
+import { SshLogAuditPanel } from "./ssh-log-audit-panel";
 
 function SpinnerIcon({ spinning }: { spinning: boolean }) {
   return (
@@ -37,6 +38,8 @@ export function SshManager() {
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [modalOpen, setModalOpen] = useState(false);
   const [editingHost, setEditingHost] = useState<SshHostPublic | null>(null);
+  const [viewTab, setViewTab] = useState<"hosts" | "logs">("hosts");
+  const [auditHostId, setAuditHostId] = useState<string>("");
 
   const {
     openingHostId,
@@ -216,34 +219,49 @@ export function SshManager() {
 
   return (
     <div className="flex flex-col gap-6">
-      <div className="flex flex-wrap items-center justify-between gap-4">
+      <div className="flex flex-col gap-4">
         <div>
           <h1 className="text-xl font-semibold tracking-tight">SSH 主机管理</h1>
           <p className="text-xs opacity-65">
-            后台自动保活每台主机的 SSH 状态连接并采集系统信息，随时可打开多路悬浮终端。
+            后台自动保活每台主机的 SSH 状态连接、审计登录与拦截日志，并随时打开多路悬浮终端。
           </p>
         </div>
 
-        <div className="flex items-center gap-2.5">
-          <GlassButton
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <GlassTabs
+            aria-label="SSH 管理视图切换"
             size="sm"
-            disabled={isGlobalRefreshing}
-            onClick={() => void handleRefreshAll()}
-          >
-            <SpinnerIcon spinning={isGlobalRefreshing} />
-            {isGlobalRefreshing ? "刷新中…" : "刷新全部"}
-          </GlassButton>
-          <GlassButton
-            size="sm"
-            material="tinted"
-            className="bg-sky-600 text-white"
-            onClick={() => {
-              setEditingHost(null);
-              setModalOpen(true);
-            }}
-          >
-            + 添加主机
-          </GlassButton>
+            value={viewTab}
+            onValueChange={(v) => setViewTab(v as "hosts" | "logs")}
+            options={[
+              { value: "hosts", label: "主机列表" },
+              { value: "logs", label: "SSH 日志审计" },
+            ]}
+          />
+
+          <div className="flex flex-wrap items-center gap-2.5">
+            {viewTab === "hosts" ? (
+              <GlassButton
+                size="sm"
+                disabled={isGlobalRefreshing}
+                onClick={() => void handleRefreshAll()}
+              >
+                <SpinnerIcon spinning={isGlobalRefreshing} />
+                {isGlobalRefreshing ? "刷新中…" : "刷新全部"}
+              </GlassButton>
+            ) : null}
+            <GlassButton
+              size="sm"
+              material="tinted"
+              className="bg-sky-600 text-white"
+              onClick={() => {
+                setEditingHost(null);
+                setModalOpen(true);
+              }}
+            >
+              + 添加主机
+            </GlassButton>
+          </div>
         </div>
       </div>
 
@@ -259,7 +277,13 @@ export function SshManager() {
         </div>
       ) : null}
 
-      {loading ? (
+      {viewTab === "logs" ? (
+        <SshLogAuditPanel
+          hosts={hosts}
+          selectedHostId={auditHostId || hosts[0]?.id || ""}
+          onSelectHostId={setAuditHostId}
+        />
+      ) : loading ? (
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
           <div className="h-44 animate-pulse rounded-[28px] bg-white/50 dark:bg-white/10" />
           <div className="h-44 animate-pulse rounded-[28px] bg-white/50 dark:bg-white/10" />
@@ -297,6 +321,10 @@ export function SshManager() {
               refreshing={refreshingIds.has(host.id)}
               openingTerminal={openingHostId === host.id}
               onRefresh={(id) => void refreshSingleHost(id)}
+              onViewLogs={(id) => {
+                setAuditHostId(id);
+                setViewTab("logs");
+              }}
               onEdit={(target) => {
                 setEditingHost(target);
                 setModalOpen(true);
