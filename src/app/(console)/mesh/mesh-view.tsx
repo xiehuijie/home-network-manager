@@ -1,0 +1,1331 @@
+"use client";
+
+import { GlassButton, GlassCard, GlassTabs } from "@home-network/liquid-glass";
+import { Checkbox as GlassCheckbox } from "@home-network/liquid-glass/controls/Checkbox";
+import { GlassInput } from "@home-network/liquid-glass/glass-input";
+import { useCallback, useEffect, useMemo, useState } from "react";
+
+import type { MeshRoamingHubPreview } from "@/lib/mesh/config-builder";
+import type {
+  MeshClientConfig,
+  MeshClientRouteMode,
+  MeshGlobalConfig,
+  MeshNodeConfig,
+  MeshRoamingConfig,
+  MeshRouterRouteHint,
+  MeshWorkspaceState,
+} from "@/lib/mesh/types";
+import type { SshHostPublic } from "@/lib/ssh/types";
+
+import { DraggableGlassDialog } from "../components/draggable-glass-dialog";
+import { ClientQrDialog } from "./client-qr-dialog";
+import { MeshConnectivityDialog } from "./connectivity-dialog";
+
+function shortKey(pubKey: string): string {
+  if (!pubKey || pubKey.length <= 16) return pubKey;
+  return `${pubKey.slice(0, 10)}…${pubKey.slice(-6)}`;
+}
+
+export function MeshView() {
+  const [hosts, setHosts] = useState<SshHostPublic[]>([]);
+  const [workspace, setWorkspace] = useState<MeshWorkspaceState | null>(null);
+  const [nodeConfigs, setNodeConfigs] = useState<Record<string, string>>({});
+  const [roamingHubConfig, setRoamingHubConfig] = useState<MeshRoamingHubPreview | null>(null);
+  const [routeHints, setRouteHints] = useState<MeshRouterRouteHint[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  // 顶部设备选择与环境检测
+  const [selectedHostIds, setSelectedHostIds] = useState<string[]>([]);
+  const [syncingNodes, setSyncingNodes] = useState(false);
+  const [verifying, setVerifying] = useState(false);
+
+  // 核心配置视图切换：Mesh 组网配置 / 漫游接入配置
+  const [configTab, setConfigTab] = useState<"mesh" | "roaming">("mesh");
+
+  // 核心参数草稿（全局参数 + 漫游服务参数 + 各节点配置）
+  const [draftGlobal, setDraftGlobal] = useState<MeshGlobalConfig | null>(null);
+  const [draftRoaming, setDraftRoaming] = useState<MeshRoamingConfig | null>(null);
+  const [draftNodes, setDraftNodes] = useState<MeshNodeConfig[]>([]);
+  const [dirty, setDirty] = useState(false);
+  const [savingConfig, setSavingConfig] = useState(false);
+  const [rotatingHostId, setRotatingHostId] = useState<string | null>(null);
+
+  // 漫游客户端表单 & 二维码弹窗
+  const [newClientName, setNewClientName] = useState("");
+  const [newClientIp, setNewClientIp] = useState("");
+  const [newClientDns, setNewClientDns] = useState("223.5.5.5");
+  const [newClientRouteMode, setNewClientRouteMode] = useState<MeshClientRouteMode>("lan");
+  const [newClientPsk, setNewClientPsk] = useState(false);
+  const [savingClient, setSavingClient] = useState(false);
+  const [qrClient, setQrClient] = useState<MeshClientConfig | null>(null);
+
+  // 配置预览弹窗、下发与互联测试弹窗
+  const [previewOpen, setPreviewOpen] = useState(false);
+  const [connectivityOpen, setConnectivityOpen] = useState(false);
+  const [previewHostId, setPreviewHostId] = useState<string>("");
+  const [deploying, setDeploying] = useState(false);
+  const [testing, setTesting] = useState(false);
+
+  const applyServerWorkspace = useCallback(
+    (
+      nextState: MeshWorkspaceState,
+      nextNodeConfigs?: Record<string, string>,
+      nextRouteHints?: MeshRouterRouteHint[],
+      preserveDirtyDraft = false,
+      nextRoamingHubConfig?: MeshRoamingHubPreview | null,
+    ) => {
+      setWorkspace(nextState);
+      if (nextNodeConfigs) setNodeConfigs(nextNodeConfigs);
+      if (nextRoamingHubConfig !== undefined) setRoamingHubConfig(nextRoamingHubConfig);
+      if (nextRouteHints) setRouteHints(nextRouteHints);
+      setSelectedHostIds(nextState.nodes.map((n) => n.hostId));
+      if (!preserveDirtyDraft) {
+        setDraftGlobal(nextState.global ?? null);
+        setDraftRoaming(
+          nextState.roaming ?? {
+            enabled: true,
+            interfaceName: "wg-roam",
+            roamingCidr: "10.20.0.0/24",
+            hubAddress: "10.20.0.1",
+            listenPort: 51821,
+            endpoint: "",
+            mtu: 1380,
+            persistentKeepalive: 25,
+            defaultDns: "223.5.5.5",
+          },
+        );
+        setDraftNodes(Array.isArray(nextState.nodes) ? nextState.nodes : []);
+        setDirty(false);
+      }
+      setPreviewHostId((prev) =>
+        prev === "__roaming__" || (prev && nextState.nodes.some((n) => n.hostId === prev))
+          ? prev
+          : (nextState.nodes[0]?.hostId ?? ""),
+      );
+    },
+    [],
+  );
+
+  const loadAll = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const [hostsRes, meshRes] = await Promise.all([fetch("/api/ssh/hosts"), fetch("/api/mesh")]);
+      const hostsJson = (await hostsRes.json().catch(() => null)) as {
+        ok?: boolean;
+        hosts?: SshHostPublic[];
+      } | null;
+      const meshJson = (await meshRes.json().catch(() => null)) as {
+        ok?: boolean;
+        state?: MeshWorkspaceState;
+        nodeConfigs?: Record<string, string>;
+        roamingHubConfig?: MeshRoamingHubPreview | null;
+        routeHints?: MeshRouterRouteHint[];
+        error?: string;
+      } | null;
+
+      if (hostsJson?.ok && Array.isArray(hostsJson.hosts)) {
+        setHosts(hostsJson.hosts);
+      }
+      if (meshJson?.ok && meshJson.state) {
+        applyServerWorkspace(
+          meshJson.state,
+          meshJson.nodeConfigs,
+          meshJson.routeHints,
+          false,
+          meshJson.roamingHubConfig,
+        );
+      } else if (meshJson?.error) {
+        setError(meshJson.error);
+      }
+    } catch {
+      setError("加载组网配置失败，请检查网络连接。");
+    } finally {
+      setLoading(false);
+    }
+  }, [applyServerWorkspace]);
+
+  useEffect(() => {
+    void loadAll();
+  }, [loadAll]);
+
+  const hostsById = useMemo(() => new Map(hosts.map((h) => [h.id, h])), [hosts]);
+
+  const savedNodeIdsKey = useMemo(
+    () =>
+      (workspace?.nodes ?? [])
+        .map((n) => n.hostId)
+        .toSorted()
+        .join(","),
+    [workspace?.nodes],
+  );
+  const selectedIdsKey = useMemo(
+    () => [...selectedHostIds].toSorted().join(","),
+    [selectedHostIds],
+  );
+  const selectionChanged = selectedIdsKey !== savedNodeIdsKey;
+
+  /** 勾选/取消勾选主机 */
+  const toggleHostSelection = (hostId: string) => {
+    setSelectedHostIds((prev) =>
+      prev.includes(hostId) ? prev.filter((id) => id !== hostId) : [...prev, hostId],
+    );
+  };
+
+  /** 同步选定设备，并可选立刻执行环境检测 */
+  const handleApplySelectionAndVerify = async (runVerify: boolean) => {
+    setSyncingNodes(true);
+    setError(null);
+    setNotice(null);
+    try {
+      if (selectionChanged) {
+        const res = await fetch("/api/mesh", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "sync-nodes", hostIds: selectedHostIds }),
+        });
+        const data = (await res.json().catch(() => null)) as {
+          ok?: boolean;
+          state?: MeshWorkspaceState;
+          nodeConfigs?: Record<string, string>;
+          routeHints?: MeshRouterRouteHint[];
+          error?: string;
+        } | null;
+        if (!res.ok || !data?.ok || !data.state) {
+          setError(data?.error ?? "更新组网设备列表失败。");
+          return;
+        }
+        applyServerWorkspace(data.state, data.nodeConfigs, data.routeHints);
+      }
+
+      if (runVerify) {
+        if (selectedHostIds.length === 0) {
+          setError("请至少勾选一台 SSH 主机加入组网。");
+          return;
+        }
+        setVerifying(true);
+        const verifyRes = await fetch("/api/mesh/verify", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ hostIds: selectedHostIds }),
+        });
+        const verifyData = (await verifyRes.json().catch(() => null)) as {
+          ok?: boolean;
+          state?: MeshWorkspaceState;
+          nodeConfigs?: Record<string, string>;
+          routeHints?: MeshRouterRouteHint[];
+          error?: string;
+        } | null;
+        if (!verifyRes.ok || !verifyData?.ok || !verifyData.state) {
+          setError(verifyData?.error ?? "设备能力检测失败。");
+          return;
+        }
+        applyServerWorkspace(verifyData.state, verifyData.nodeConfigs, verifyData.routeHints);
+        setNotice("已完成设备选择与 WireGuard 环境检测，未填写的网卡与网段已自动填充。");
+      } else {
+        setNotice(`已更新组网设备（共 ${selectedHostIds.length} 台）。`);
+      }
+    } catch {
+      setError("操作失败，请检查网络连接。");
+    } finally {
+      setSyncingNodes(false);
+      setVerifying(false);
+    }
+  };
+
+  const updateGlobalField = <K extends keyof MeshGlobalConfig>(
+    key: K,
+    value: MeshGlobalConfig[K],
+  ) => {
+    setDraftGlobal((prev) => (prev ? { ...prev, [key]: value } : prev));
+    setDirty(true);
+  };
+
+  const updateRoamingField = <K extends keyof MeshRoamingConfig>(
+    key: K,
+    value: MeshRoamingConfig[K],
+  ) => {
+    setDraftRoaming((prev) => (prev ? { ...prev, [key]: value } : prev));
+    setDirty(true);
+  };
+
+  const updateNodeField = <K extends keyof MeshNodeConfig>(
+    hostId: string,
+    key: K,
+    value: MeshNodeConfig[K],
+  ) => {
+    setDraftNodes((prev) =>
+      prev.map((node) => {
+        if (key === "isHub" && value === true) {
+          return { ...node, isHub: node.hostId === hostId };
+        }
+        return node.hostId === hostId ? { ...node, [key]: value } : node;
+      }),
+    );
+    setDirty(true);
+  };
+
+  const handleSaveConfig = async (): Promise<boolean> => {
+    if (!draftGlobal) return false;
+    setSavingConfig(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await fetch("/api/mesh", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          global: draftGlobal,
+          roaming: draftRoaming ? { ...draftRoaming, enabled: true } : undefined,
+          nodes: draftNodes,
+        }),
+      });
+      const data = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        state?: MeshWorkspaceState;
+        nodeConfigs?: Record<string, string>;
+        roamingHubConfig?: MeshRoamingHubPreview | null;
+        routeHints?: MeshRouterRouteHint[];
+        error?: string;
+      } | null;
+      if (!res.ok || !data?.ok || !data.state) {
+        setError(data?.error ?? "保存组网配置失败。");
+        return false;
+      }
+      applyServerWorkspace(
+        data.state,
+        data.nodeConfigs,
+        data.routeHints,
+        false,
+        data.roamingHubConfig,
+      );
+      setNotice(`已保存组网配置（版本 v${data.state.version}）。`);
+      return true;
+    } catch {
+      setError("保存组网配置时发生网络错误。");
+      return false;
+    } finally {
+      setSavingConfig(false);
+    }
+  };
+
+  const handleRotateNodeKey = async (hostId: string) => {
+    setRotatingHostId(hostId);
+    setError(null);
+    try {
+      const res = await fetch("/api/mesh", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "rotate-node-key", hostId }),
+      });
+      const data = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        state?: MeshWorkspaceState;
+        nodeConfigs?: Record<string, string>;
+        routeHints?: MeshRouterRouteHint[];
+        error?: string;
+      } | null;
+      if (!res.ok || !data?.ok || !data.state) {
+        setError(data?.error ?? "轮换节点密钥失败。");
+        return;
+      }
+      applyServerWorkspace(data.state, data.nodeConfigs, data.routeHints);
+      setNotice("已轮换节点 WireGuard 密钥对，点击「下发配置」使其生效。");
+    } finally {
+      setRotatingHostId(null);
+    }
+  };
+
+  const handleAddClient = async () => {
+    if (!newClientName.trim()) {
+      setError("请先填写漫游客户端名称（例如 iPhone / iPad）。");
+      return;
+    }
+    setSavingClient(true);
+    setError(null);
+    try {
+      const res = await fetch("/api/mesh/clients", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: newClientName.trim(),
+          wgAddress: newClientIp.trim() || undefined,
+          dns: newClientDns.trim() || undefined,
+          routeMode: newClientRouteMode,
+          usePresharedKey: newClientPsk,
+        }),
+      });
+      const data = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        client?: MeshClientConfig;
+        state?: MeshWorkspaceState;
+        nodeConfigs?: Record<string, string>;
+        routeHints?: MeshRouterRouteHint[];
+        error?: string;
+      } | null;
+      if (!res.ok || !data?.ok || !data.state) {
+        setError(data?.error ?? "创建漫游客户端失败。");
+        return;
+      }
+      applyServerWorkspace(data.state, data.nodeConfigs, data.routeHints, dirty);
+      setNewClientName("");
+      setNewClientIp("");
+      setNotice(`已添加漫游客户端「${data.client?.name ?? ""}」，可点击二维码扫码接入。`);
+    } finally {
+      setSavingClient(false);
+    }
+  };
+
+  const handleToggleClient = async (client: MeshClientConfig) => {
+    const res = await fetch("/api/mesh/clients", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        id: client.id,
+        name: client.name,
+        enabled: !client.enabled,
+      }),
+    });
+    const data = (await res.json().catch(() => null)) as {
+      ok?: boolean;
+      state?: MeshWorkspaceState;
+      nodeConfigs?: Record<string, string>;
+      routeHints?: MeshRouterRouteHint[];
+    } | null;
+    if (res.ok && data?.ok && data.state) {
+      applyServerWorkspace(data.state, data.nodeConfigs, data.routeHints, dirty);
+    }
+  };
+
+  const handleDeleteClient = async (client: MeshClientConfig) => {
+    if (!window.confirm(`确定删除漫游客户端「${client.name}」吗？`)) return;
+    const res = await fetch(`/api/mesh/clients/${client.id}`, { method: "DELETE" });
+    const data = (await res.json().catch(() => null)) as {
+      ok?: boolean;
+      state?: MeshWorkspaceState;
+      nodeConfigs?: Record<string, string>;
+      routeHints?: MeshRouterRouteHint[];
+    } | null;
+    if (res.ok && data?.ok && data.state) {
+      applyServerWorkspace(data.state, data.nodeConfigs, data.routeHints, dirty);
+    }
+  };
+
+  const handleDeploy = async () => {
+    if (selectionChanged) {
+      await handleApplySelectionAndVerify(false);
+    }
+    if (dirty) {
+      const ok = await handleSaveConfig();
+      if (!ok) return;
+    }
+    setDeploying(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await fetch("/api/mesh/deploy", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      const data = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        state?: MeshWorkspaceState;
+        nodeConfigs?: Record<string, string>;
+        routeHints?: MeshRouterRouteHint[];
+        error?: string;
+      } | null;
+      if (!res.ok || !data?.ok || !data.state) {
+        setError(data?.error ?? "下发组网配置失败。");
+        return;
+      }
+      applyServerWorkspace(data.state, data.nodeConfigs, data.routeHints);
+      setNotice(
+        data.state.lastDeploy?.overallOk
+          ? "已将 WireGuard 配置下发至全部节点并启动隧道。"
+          : "部分节点下发失败，请查看页面底部的下发日志。",
+      );
+    } catch {
+      setError("下发配置时发生网络错误。");
+    } finally {
+      setDeploying(false);
+    }
+  };
+
+  const handleTestConnectivity = async () => {
+    setTesting(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await fetch("/api/mesh/test", { method: "POST" });
+      const data = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        state?: MeshWorkspaceState;
+        error?: string;
+      } | null;
+      if (!res.ok || !data?.ok || !data.state) {
+        setError(data?.error ?? "全网互联测试失败。");
+        return;
+      }
+      applyServerWorkspace(data.state, undefined, undefined, dirty);
+      setNotice(
+        data.state.lastTest?.overallOk
+          ? "全网互联互通测试通过，各节点隧道与局域网均已连通。"
+          : "测试完成，部分链路异常，请查看页面底部测试报告。",
+      );
+    } catch {
+      setError("执行互联测试时发生网络错误。");
+    } finally {
+      setTesting(false);
+    }
+  };
+
+  const configuredNodes = workspace?.nodes ?? [];
+  const capabilities = workspace?.capabilities ?? {};
+  const clients = workspace?.clients ?? [];
+  const busy = syncingNodes || verifying || savingConfig || deploying || testing;
+
+  return (
+    <div className="flex flex-col gap-6">
+      {/* 顶部标题与全局动作栏（保存 / 预览 / 下发 / 测试一触即达） */}
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <h1 className="text-xl font-semibold tracking-tight">WireGuard 组网管理</h1>
+            {workspace ? (
+              <span className="rounded-full bg-slate-900/6 px-2 py-0.5 font-mono text-[11px] opacity-65 dark:bg-white/10">
+                v{workspace.version}
+              </span>
+            ) : null}
+            {dirty ? (
+              <span className="text-xs font-medium text-amber-600 dark:text-amber-300">
+                有未保存更改
+              </span>
+            ) : null}
+          </div>
+          <p className="mt-0.5 text-xs opacity-65">
+            多站点透明互联（保留访问者真实源 IP）与漫游 Hub 客户端接入控制台。
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <GlassButton
+            size="sm"
+            disabled={configuredNodes.length === 0}
+            onClick={() => setPreviewOpen(true)}
+          >
+            预览配置
+          </GlassButton>
+          <GlassButton
+            size="sm"
+            disabled={savingConfig || !dirty}
+            onClick={() => void handleSaveConfig()}
+          >
+            {savingConfig ? "保存中…" : dirty ? "保存配置" : "已保存"}
+          </GlassButton>
+          <GlassButton
+            size="sm"
+            material="tinted"
+            className="bg-sky-600 text-white"
+            disabled={busy || configuredNodes.length === 0}
+            onClick={() => void handleDeploy()}
+          >
+            {deploying ? "下发中…" : "下发配置"}
+          </GlassButton>
+          <GlassButton
+            size="sm"
+            disabled={busy || configuredNodes.length === 0}
+            onClick={() => {
+              setConnectivityOpen(true);
+              void handleTestConnectivity();
+            }}
+          >
+            {testing ? "测试中…" : "互联测试"}
+          </GlassButton>
+        </div>
+      </div>
+
+      {error ? (
+        <div
+          role="alert"
+          className="flex items-center justify-between gap-3 rounded-2xl border border-rose-500/30 bg-rose-500/12 px-4 py-3 text-xs font-medium text-rose-700 dark:text-rose-200"
+        >
+          <span>{error}</span>
+          <button
+            type="button"
+            onClick={() => setError(null)}
+            className="opacity-70 hover:opacity-100"
+          >
+            关闭
+          </button>
+        </div>
+      ) : null}
+
+      {notice ? (
+        <div className="flex items-center justify-between gap-3 rounded-2xl border border-emerald-500/30 bg-emerald-500/12 px-4 py-3 text-xs font-medium text-emerald-800 dark:text-emerald-200">
+          <span>{notice}</span>
+          <button
+            type="button"
+            onClick={() => setNotice(null)}
+            className="opacity-70 hover:opacity-100"
+          >
+            关闭
+          </button>
+        </div>
+      ) : null}
+
+      {loading ? (
+        <div className="h-64 animate-pulse rounded-[28px] bg-white/50 dark:bg-white/10" />
+      ) : (
+        <>
+          {/* 顶部区块：设备选择与 WireGuard 环境检测一体化（不提前混入组网配置项） */}
+          <GlassCard className="flex flex-col gap-4 p-5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-sm font-semibold">
+                  组网设备与环境检测 ({selectedHostIds.length}/{hosts.length})
+                </h2>
+                <p className="mt-0.5 text-xs opacity-60">
+                  勾选参与组网的 SSH 主机并检测 WireGuard
+                  及网络环境；检测结果会自动辅助填充下方节点网卡与网段。
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                {selectionChanged ? (
+                  <GlassButton
+                    size="sm"
+                    disabled={syncingNodes}
+                    onClick={() => void handleApplySelectionAndVerify(false)}
+                  >
+                    {syncingNodes ? "应用中…" : "仅应用设备选择"}
+                  </GlassButton>
+                ) : null}
+                <GlassButton
+                  size="sm"
+                  material={selectionChanged ? "tinted" : "clear"}
+                  className={selectionChanged ? "bg-sky-600 text-white" : undefined}
+                  disabled={syncingNodes || verifying || selectedHostIds.length === 0}
+                  onClick={() => void handleApplySelectionAndVerify(true)}
+                >
+                  {verifying
+                    ? "正在检测…"
+                    : selectionChanged
+                      ? "应用选择并检测环境"
+                      : "检测所选设备"}
+                </GlassButton>
+              </div>
+            </div>
+
+            {hosts.length === 0 ? (
+              <div className="rounded-2xl border border-slate-900/10 bg-white/40 p-6 text-center text-xs opacity-65 dark:border-white/10 dark:bg-white/[0.03]">
+                尚未添加任何 SSH 主机，请先前往「SSH 主机管理」添加主机。
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                {hosts.map((host) => {
+                  const checked = selectedHostIds.includes(host.id);
+                  const cap = capabilities[host.id];
+
+                  return (
+                    <div
+                      key={host.id}
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => toggleHostSelection(host.id)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          toggleHostSelection(host.id);
+                        }
+                      }}
+                      className={`flex cursor-pointer items-start justify-between gap-3 rounded-2xl border p-3.5 text-left transition ${
+                        checked
+                          ? "border-sky-500/60 bg-sky-500/10 shadow-sm dark:border-sky-400/50 dark:bg-sky-500/15"
+                          : "border-slate-900/10 bg-white/50 hover:bg-white/75 dark:border-white/10 dark:bg-white/[0.04] dark:hover:bg-white/[0.08]"
+                      }`}
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-sm font-semibold">{host.name}</span>
+                          {checked && cap ? (
+                            <span
+                              className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
+                                cap.ok
+                                  ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                                  : "bg-rose-500/15 text-rose-700 dark:text-rose-300"
+                              }`}
+                            >
+                              {cap.ok ? "环境就绪" : "存在缺项"}
+                            </span>
+                          ) : checked ? (
+                            <span className="rounded-full bg-slate-900/8 px-2 py-0.5 text-[11px] opacity-60 dark:bg-white/10">
+                              待检测
+                            </span>
+                          ) : null}
+                        </div>
+                        <p className="mt-0.5 truncate font-mono text-xs opacity-65">
+                          {host.username}@{host.host}:{host.port}
+                        </p>
+                        {checked && cap ? (
+                          <p className="mt-1 truncate text-[11px] opacity-70" title={cap.message}>
+                            {cap.message}
+                          </p>
+                        ) : null}
+                      </div>
+
+                      <div
+                        className="mt-0.5 shrink-0"
+                        onClick={(e) => e.stopPropagation()}
+                        onKeyDown={(e) => e.stopPropagation()}
+                      >
+                        <GlassCheckbox
+                          size="sm"
+                          checked={checked}
+                          onChange={() => toggleHostSelection(host.id)}
+                        />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </GlassCard>
+
+          {/* 核心配置区：通过双视图 Tab 分为「Mesh 组网配置」与「漫游接入配置」 */}
+          {configuredNodes.length === 0 ? (
+            <GlassCard className="p-8 text-center text-xs opacity-65">
+              请在上方勾选至少一台主机并点击「应用选择并检测环境」，即可开始配置 Mesh
+              组网与漫游接入参数。
+            </GlassCard>
+          ) : (
+            <>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <GlassTabs
+                  aria-label="组网配置视图切换"
+                  size="sm"
+                  value={configTab}
+                  onValueChange={(v) => setConfigTab(v as "mesh" | "roaming")}
+                  options={[
+                    { value: "mesh", label: `Mesh 组网配置 (${draftNodes.length})` },
+                    { value: "roaming", label: `漫游接入配置 (${clients.length})` },
+                  ]}
+                />
+              </div>
+
+              {configTab === "mesh" ? (
+                <>
+                  {/* Mesh 全局参数 */}
+                  {draftGlobal ? (
+                    <GlassCard className="flex flex-col gap-4 p-5">
+                      <div>
+                        <h2 className="text-sm font-semibold">Mesh 全局参数</h2>
+                        <p className="mt-0.5 text-xs opacity-60">
+                          所有节点共享同一虚拟 Mesh 接口与网段配置。
+                        </p>
+                      </div>
+
+                      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-5">
+                        <div className="flex min-w-0 flex-col gap-1.5">
+                          <span className="text-xs opacity-65">接口名</span>
+                          <GlassInput
+                            clearable={false}
+                            value={draftGlobal.interfaceName}
+                            onValueChange={(v) => updateGlobalField("interfaceName", v)}
+                            placeholder="wg0"
+                          />
+                        </div>
+                        <div className="flex min-w-0 flex-col gap-1.5">
+                          <span className="text-xs opacity-65">Mesh 网段</span>
+                          <GlassInput
+                            clearable={false}
+                            value={draftGlobal.meshCidr}
+                            onValueChange={(v) => updateGlobalField("meshCidr", v)}
+                            placeholder="10.10.0.0/24"
+                          />
+                        </div>
+                        <div className="flex min-w-0 flex-col gap-1.5">
+                          <span className="text-xs opacity-65">监听端口</span>
+                          <GlassInput
+                            clearable={false}
+                            value={String(draftGlobal.listenPort)}
+                            onValueChange={(v) =>
+                              updateGlobalField("listenPort", Number(v) || 51820)
+                            }
+                            placeholder="51820"
+                          />
+                        </div>
+                        <div className="flex min-w-0 flex-col gap-1.5">
+                          <span className="text-xs opacity-65">MTU</span>
+                          <GlassInput
+                            clearable={false}
+                            value={String(draftGlobal.mtu)}
+                            onValueChange={(v) => updateGlobalField("mtu", Number(v) || 1380)}
+                            placeholder="1380"
+                          />
+                        </div>
+                        <div className="flex min-w-0 flex-col gap-1.5">
+                          <span className="text-xs opacity-65">Keepalive (秒)</span>
+                          <GlassInput
+                            clearable={false}
+                            value={String(draftGlobal.persistentKeepalive)}
+                            onValueChange={(v) =>
+                              updateGlobalField("persistentKeepalive", Number(v) || 0)
+                            }
+                            placeholder="25"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-6 pt-1">
+                        <GlassCheckbox
+                          size="sm"
+                          checked={draftGlobal.preserveSourceIp}
+                          onChange={(checked) => updateGlobalField("preserveSourceIp", checked)}
+                          label="保持访问者真实源 IP（透明路由转发，不启用 MASQUERADE NAT）"
+                        />
+                        <GlassCheckbox
+                          size="sm"
+                          checked={draftGlobal.mssClamping}
+                          onChange={(checked) => updateGlobalField("mssClamping", checked)}
+                          label="自动启用 TCP MSS Clamping（防止跨隧道大包分片）"
+                        />
+                      </div>
+                    </GlassCard>
+                  ) : null}
+
+                  {/* 组网节点配置 */}
+                  <GlassCard className="flex flex-col gap-4 p-5">
+                    <div>
+                      <h2 className="text-sm font-semibold">组网节点配置 ({draftNodes.length})</h2>
+                      <p className="mt-0.5 text-xs opacity-60">
+                        配置各站点的公网接入地址、局域网网段、网卡与网关，并指定一台节点作为外部终端回连的「漫游
+                        Hub」。
+                      </p>
+                    </div>
+
+                    <div className="flex flex-col gap-4">
+                      {draftNodes.map((node, index) => {
+                        const host = hostsById.get(node.hostId);
+                        return (
+                          <div
+                            key={node.hostId}
+                            className="flex flex-col gap-4 rounded-2xl border border-slate-900/10 bg-white/55 p-4 dark:border-white/10 dark:bg-white/[0.04]"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-3">
+                              <div className="flex items-center gap-3">
+                                <span className="inline-flex size-7 items-center justify-center rounded-lg bg-slate-900/6 font-mono text-xs font-semibold dark:bg-white/10">
+                                  {String(index + 1).padStart(2, "0")}
+                                </span>
+                                <div>
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <span className="text-sm font-semibold">{node.name}</span>
+                                    {node.isHub ? (
+                                      <span className="rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
+                                        漫游 Hub
+                                      </span>
+                                    ) : null}
+                                  </div>
+                                  <p className="font-mono text-[11px] opacity-55">
+                                    {host
+                                      ? `${host.username}@${host.host}:${host.port}`
+                                      : node.hostId}{" "}
+                                    · 公钥: {shortKey(node.publicKey)}
+                                  </p>
+                                </div>
+                              </div>
+
+                              <div className="flex flex-wrap items-center gap-2">
+                                {!node.isHub ? (
+                                  <GlassButton
+                                    size="sm"
+                                    onClick={() => updateNodeField(node.hostId, "isHub", true)}
+                                  >
+                                    设为漫游 Hub
+                                  </GlassButton>
+                                ) : null}
+                                <GlassButton
+                                  size="sm"
+                                  disabled={rotatingHostId === node.hostId}
+                                  onClick={() => void handleRotateNodeKey(node.hostId)}
+                                >
+                                  {rotatingHostId === node.hostId ? "轮换中…" : "轮换 WG 密钥"}
+                                </GlassButton>
+                              </div>
+                            </div>
+
+                            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                              <div className="flex min-w-0 flex-col gap-1">
+                                <span className="text-xs opacity-65">节点名称</span>
+                                <GlassInput
+                                  clearable={false}
+                                  value={node.name}
+                                  onValueChange={(v) => updateNodeField(node.hostId, "name", v)}
+                                />
+                              </div>
+                              <div className="flex min-w-0 flex-col gap-1">
+                                <span className="text-xs opacity-65">公网接入地址 (Endpoint)</span>
+                                <GlassInput
+                                  clearable={false}
+                                  value={node.endpoint}
+                                  onValueChange={(v) => updateNodeField(node.hostId, "endpoint", v)}
+                                  placeholder="如 ddns-hz.example.com"
+                                />
+                              </div>
+                              <div className="flex min-w-0 flex-col gap-1">
+                                <span className="text-xs opacity-65">远端网卡</span>
+                                <GlassInput
+                                  clearable={false}
+                                  value={node.remoteInterface}
+                                  onValueChange={(v) =>
+                                    updateNodeField(node.hostId, "remoteInterface", v)
+                                  }
+                                  placeholder="ens3 / eth0"
+                                />
+                              </div>
+                              <div className="flex min-w-0 flex-col gap-1">
+                                <span className="text-xs opacity-65">WireGuard 地址</span>
+                                <GlassInput
+                                  clearable={false}
+                                  value={node.wgAddress}
+                                  onValueChange={(v) =>
+                                    updateNodeField(node.hostId, "wgAddress", v)
+                                  }
+                                  placeholder="10.10.0.1"
+                                />
+                              </div>
+                              <div className="flex min-w-0 flex-col gap-1">
+                                <span className="text-xs opacity-65">局域网网段</span>
+                                <GlassInput
+                                  clearable={false}
+                                  value={node.lanCidr}
+                                  onValueChange={(v) => updateNodeField(node.hostId, "lanCidr", v)}
+                                  placeholder="192.168.10.0/24"
+                                />
+                              </div>
+                              <div className="flex min-w-0 flex-col gap-1">
+                                <span className="text-xs opacity-65">路由器网关</span>
+                                <GlassInput
+                                  clearable={false}
+                                  value={node.routerGateway}
+                                  onValueChange={(v) =>
+                                    updateNodeField(node.hostId, "routerGateway", v)
+                                  }
+                                  placeholder="192.168.10.1"
+                                />
+                              </div>
+                              <div className="flex min-w-0 flex-col gap-1">
+                                <span className="text-xs opacity-65">静态地址</span>
+                                <GlassInput
+                                  clearable={false}
+                                  value={node.staticAddress}
+                                  onValueChange={(v) =>
+                                    updateNodeField(node.hostId, "staticAddress", v)
+                                  }
+                                  placeholder="192.168.10.10/24"
+                                />
+                              </div>
+                              <div className="flex min-w-0 flex-col gap-1">
+                                <span className="text-xs opacity-65">系统 DNS (主 / 备)</span>
+                                <div className="grid grid-cols-2 gap-2">
+                                  <GlassInput
+                                    clearable={false}
+                                    value={node.dnsPrimary}
+                                    onValueChange={(v) =>
+                                      updateNodeField(node.hostId, "dnsPrimary", v)
+                                    }
+                                    placeholder="223.5.5.5"
+                                  />
+                                  <GlassInput
+                                    clearable={false}
+                                    value={node.dnsSecondary}
+                                    onValueChange={(v) =>
+                                      updateNodeField(node.hostId, "dnsSecondary", v)
+                                    }
+                                    placeholder="119.29.29.29"
+                                  />
+                                </div>
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </GlassCard>
+                </>
+              ) : (
+                <>
+                  {/* 漫游 Hub 服务参数 */}
+                  {draftRoaming ? (
+                    <GlassCard className="flex flex-col gap-4 p-5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <h2 className="text-sm font-semibold">漫游 Hub 参数配置</h2>
+                          <p className="mt-0.5 text-xs opacity-60">
+                            配置外网手机、平板回连的漫游接口、独立虚拟网段与监听端口；若接口名与
+                            Mesh 接口相同则自动复用同一接口。
+                          </p>
+                        </div>
+                        <span className="text-xs opacity-65">
+                          当前漫游 Hub：
+                          <strong className="font-semibold opacity-100">
+                            {draftNodes.find((n) => n.isHub)?.name ?? "未指定"}
+                          </strong>
+                          （可在「Mesh 组网配置」节点卡片中切换）
+                        </span>
+                      </div>
+
+                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                        <div className="flex min-w-0 flex-col gap-1">
+                          <span className="text-xs opacity-65">漫游接口名</span>
+                          <GlassInput
+                            clearable={false}
+                            value={draftRoaming.interfaceName}
+                            onValueChange={(v) => updateRoamingField("interfaceName", v)}
+                            placeholder="wg-roam"
+                          />
+                        </div>
+                        <div className="flex min-w-0 flex-col gap-1">
+                          <span className="text-xs opacity-65">漫游网段 (CIDR)</span>
+                          <GlassInput
+                            clearable={false}
+                            value={draftRoaming.roamingCidr}
+                            onValueChange={(v) => updateRoamingField("roamingCidr", v)}
+                            placeholder="10.20.0.0/24"
+                          />
+                        </div>
+                        <div className="flex min-w-0 flex-col gap-1">
+                          <span className="text-xs opacity-65">Hub 漫游虚拟地址</span>
+                          <GlassInput
+                            clearable={false}
+                            value={draftRoaming.hubAddress}
+                            onValueChange={(v) => updateRoamingField("hubAddress", v)}
+                            placeholder="10.20.0.1"
+                          />
+                        </div>
+                        <div className="flex min-w-0 flex-col gap-1">
+                          <span className="text-xs opacity-65">漫游监听端口</span>
+                          <GlassInput
+                            clearable={false}
+                            value={String(draftRoaming.listenPort)}
+                            onValueChange={(v) =>
+                              updateRoamingField("listenPort", Number(v) || 51821)
+                            }
+                            placeholder="51821"
+                          />
+                        </div>
+                        <div className="flex min-w-0 flex-col gap-1 sm:col-span-2">
+                          <span className="text-xs opacity-65">
+                            漫游公网接入地址 (Endpoint，留空默认使用 Hub 节点地址)
+                          </span>
+                          <GlassInput
+                            clearable={false}
+                            value={draftRoaming.endpoint}
+                            onValueChange={(v) => updateRoamingField("endpoint", v)}
+                            placeholder={
+                              draftNodes.find((n) => n.isHub)?.endpoint || "如 ddns-hz.example.com"
+                            }
+                          />
+                        </div>
+                        <div className="flex min-w-0 flex-col gap-1">
+                          <span className="text-xs opacity-65">默认 DNS</span>
+                          <GlassInput
+                            clearable={false}
+                            value={draftRoaming.defaultDns}
+                            onValueChange={(v) => updateRoamingField("defaultDns", v)}
+                            placeholder="223.5.5.5"
+                          />
+                        </div>
+                        <div className="flex min-w-0 flex-col gap-1">
+                          <span className="text-xs opacity-65">MTU / Keepalive (秒)</span>
+                          <div className="grid grid-cols-2 gap-2">
+                            <GlassInput
+                              clearable={false}
+                              value={String(draftRoaming.mtu)}
+                              onValueChange={(v) => updateRoamingField("mtu", Number(v) || 1380)}
+                              placeholder="1380"
+                            />
+                            <GlassInput
+                              clearable={false}
+                              value={String(draftRoaming.persistentKeepalive)}
+                              onValueChange={(v) =>
+                                updateRoamingField("persistentKeepalive", Number(v) || 0)
+                              }
+                              placeholder="25"
+                            />
+                          </div>
+                        </div>
+                      </div>
+                    </GlassCard>
+                  ) : null}
+
+                  {/* 漫游客户端管理 */}
+                  <GlassCard className="flex flex-col gap-4 p-5">
+                    <div>
+                      <h2 className="text-sm font-semibold">漫游客户端管理 ({clients.length})</h2>
+                      <p className="mt-0.5 text-xs opacity-60">
+                        为手机、平板、笔记本分配独立虚拟 IP 并生成 WireGuard 扫码二维码。
+                      </p>
+                    </div>
+
+                    <div className="flex flex-col gap-3 rounded-2xl border border-slate-900/10 bg-white/45 p-4 dark:border-white/10 dark:bg-white/[0.03]">
+                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                        <div className="flex min-w-0 flex-col gap-1">
+                          <span className="text-xs opacity-65">客户端名称 *</span>
+                          <GlassInput
+                            clearable={false}
+                            value={newClientName}
+                            onValueChange={setNewClientName}
+                            placeholder="例如 iPhone / MacBook"
+                          />
+                        </div>
+                        <div className="flex min-w-0 flex-col gap-1">
+                          <span className="text-xs opacity-65">隧道 IP (留空自动分配)</span>
+                          <GlassInput
+                            clearable={false}
+                            value={newClientIp}
+                            onValueChange={setNewClientIp}
+                            placeholder="10.10.0.101"
+                          />
+                        </div>
+                        <div className="flex min-w-0 flex-col gap-1">
+                          <span className="text-xs opacity-65">DNS</span>
+                          <GlassInput
+                            clearable={false}
+                            value={newClientDns}
+                            onValueChange={setNewClientDns}
+                            placeholder="223.5.5.5"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                        <div className="flex flex-wrap items-center gap-4">
+                          <div className="flex items-center gap-2">
+                            <span className="text-xs opacity-65">路由模式</span>
+                            <GlassTabs
+                              aria-label="客户端路由模式"
+                              size="sm"
+                              value={newClientRouteMode}
+                              onValueChange={(v) => {
+                                if (v === "lan" || v === "all") setNewClientRouteMode(v);
+                              }}
+                              options={[
+                                { value: "lan", label: "仅回连大内网" },
+                                { value: "all", label: "全局代理" },
+                              ]}
+                            />
+                          </div>
+                          <GlassCheckbox
+                            size="sm"
+                            checked={newClientPsk}
+                            onChange={setNewClientPsk}
+                            label="启用 PSK 预共享密钥"
+                          />
+                        </div>
+
+                        <GlassButton
+                          size="sm"
+                          material="tinted"
+                          className="bg-sky-600 text-white"
+                          disabled={savingClient}
+                          onClick={() => void handleAddClient()}
+                        >
+                          {savingClient ? "添加中…" : "+ 添加客户端"}
+                        </GlassButton>
+                      </div>
+                    </div>
+
+                    {clients.length === 0 ? (
+                      <p className="py-3 text-center text-xs opacity-55">
+                        尚未添加漫游客户端，上方可直接创建并生成扫码二维码。
+                      </p>
+                    ) : (
+                      <div className="divide-y divide-slate-900/8 overflow-hidden rounded-2xl border border-slate-900/10 bg-white/45 dark:divide-white/10 dark:border-white/10 dark:bg-white/[0.03]">
+                        {clients.map((client) => (
+                          <div
+                            key={client.id}
+                            className="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
+                          >
+                            <div className="min-w-0">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="text-sm font-semibold">{client.name}</span>
+                                <span className="rounded-md bg-slate-900/6 px-1.5 py-0.5 font-mono text-[11px] dark:bg-white/10">
+                                  {client.wgAddress}/32
+                                </span>
+                                <span className="text-xs opacity-60">
+                                  {client.routeMode === "all" ? "全局流量" : "仅大内网网段"}
+                                </span>
+                                {!client.enabled ? (
+                                  <span className="rounded-full bg-slate-900/10 px-2 py-0.5 text-[10px] opacity-70 dark:bg-white/10">
+                                    已停用
+                                  </span>
+                                ) : null}
+                              </div>
+                              <p className="mt-0.5 font-mono text-[11px] opacity-55">
+                                公钥: {shortKey(client.publicKey)}
+                                {client.presharedKey ? " · 已启用 PSK" : ""}
+                              </p>
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-2">
+                              <GlassButton
+                                size="sm"
+                                material="tinted"
+                                className="bg-sky-600 text-white"
+                                onClick={() => setQrClient(client)}
+                              >
+                                二维码 / 配置
+                              </GlassButton>
+                              <GlassButton
+                                size="sm"
+                                onClick={() => void handleToggleClient(client)}
+                              >
+                                {client.enabled ? "停用" : "启用"}
+                              </GlassButton>
+                              <GlassButton
+                                size="sm"
+                                className="text-rose-600 dark:text-rose-400"
+                                onClick={() => void handleDeleteClient(client)}
+                              >
+                                删除
+                              </GlassButton>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </GlassCard>
+                </>
+              )}
+
+              {/* 最近下发结果（有记录时自动展示） */}
+              {workspace?.lastDeploy ? (
+                <GlassCard className="flex flex-col gap-3 p-5">
+                  <div className="flex items-center justify-between">
+                    <h3 className="text-sm font-semibold">最近下发结果</h3>
+                    <span className="text-xs opacity-60">
+                      {new Date(workspace.lastDeploy.deployedAt).toLocaleString("zh-CN")}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+                    {workspace.lastDeploy.results.map((r) => (
+                      <div
+                        key={r.hostId}
+                        className="flex flex-col gap-2 rounded-2xl border border-slate-900/10 bg-white/50 p-3.5 dark:border-white/10 dark:bg-white/[0.04]"
+                      >
+                        <div className="flex items-center justify-between">
+                          <span className="text-xs font-semibold">{r.nodeName}</span>
+                          <span
+                            className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
+                              r.ok
+                                ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                                : "bg-rose-500/15 text-rose-700 dark:text-rose-300"
+                            }`}
+                          >
+                            {r.ok ? "下发成功" : (r.error ?? "下发失败")}
+                          </span>
+                        </div>
+                        {r.log ? (
+                          <pre className="max-h-40 overflow-auto rounded-xl bg-slate-950/90 p-2.5 font-mono text-[11px] text-slate-200">
+                            {r.log}
+                          </pre>
+                        ) : null}
+                      </div>
+                    ))}
+                  </div>
+                </GlassCard>
+              ) : null}
+            </>
+          )}
+        </>
+      )}
+
+      {/* 节点 WireGuard 配置与主路由静态路由预览弹窗（使用全站共通可拖动弹窗） */}
+      <DraggableGlassDialog
+        open={previewOpen}
+        onOpenChange={setPreviewOpen}
+        title="WireGuard 配置与静态路由预览"
+        subtitle={`下发时将写入各节点的 /etc/wireguard/${workspace?.global.interfaceName ?? "wg0"}.conf${roamingHubConfig ? ` 及漫游 Hub 的 /etc/wireguard/${roamingHubConfig.interfaceName}.conf` : ""}`}
+        widthClassName="w-[min(92vw,44rem)]"
+        maxHeightClassName="max-h-[85vh]"
+        bodyClassName="space-y-4 px-5 py-4"
+      >
+        {routeHints.length > 0 ? (
+          <div className="space-y-2 rounded-2xl border border-slate-900/10 bg-white/50 p-4 dark:border-white/10 dark:bg-white/[0.04]">
+            <h4 className="text-xs font-semibold opacity-75">
+              主路由器静态路由对照（透明直通保留真实源 IP 必备）
+            </h4>
+            <div className="divide-y divide-slate-900/8 text-xs dark:divide-white/10">
+              {routeHints.map((hint) => (
+                <div
+                  key={hint.nodeName}
+                  className="flex flex-wrap items-center justify-between gap-2 py-2"
+                >
+                  <span className="font-medium">
+                    {hint.nodeName}（主路由 <span className="font-mono">{hint.routerGateway}</span>
+                    ）
+                  </span>
+                  <span className="font-mono text-[11.5px] opacity-80">
+                    目标 {hint.destinationCidrs.join(" , ")} → 下一跳 {hint.nextHopIp}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        ) : null}
+
+        {configuredNodes.length > 0 ? (
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {configuredNodes.map((n) => (
+                <GlassButton
+                  key={n.hostId}
+                  size="sm"
+                  material={previewHostId === n.hostId ? "tinted" : "clear"}
+                  className={previewHostId === n.hostId ? "bg-sky-600 text-white" : undefined}
+                  onClick={() => setPreviewHostId(n.hostId)}
+                >
+                  {n.name} ({workspace?.global.interfaceName ?? "wg0"})
+                </GlassButton>
+              ))}
+              {roamingHubConfig ? (
+                <GlassButton
+                  size="sm"
+                  material={previewHostId === "__roaming__" ? "tinted" : "clear"}
+                  className={
+                    previewHostId === "__roaming__" ? "bg-emerald-600 text-white" : undefined
+                  }
+                  onClick={() => setPreviewHostId("__roaming__")}
+                >
+                  漫游 Hub · {roamingHubConfig.hubNodeName} ({roamingHubConfig.interfaceName})
+                </GlassButton>
+              ) : null}
+            </div>
+            <pre className="max-h-72 overflow-auto rounded-2xl border border-slate-900/10 bg-slate-950/90 p-4 font-mono text-[11.5px] leading-relaxed text-slate-200 dark:border-white/10">
+              {previewHostId === "__roaming__"
+                ? (roamingHubConfig?.config ?? "暂无独立漫游接口配置")
+                : (nodeConfigs[previewHostId] ?? "暂无配置预览")}
+            </pre>
+          </div>
+        ) : null}
+      </DraggableGlassDialog>
+
+      {/* 全网互联互通 GUI 拓扑测试弹窗 */}
+      <MeshConnectivityDialog
+        open={connectivityOpen}
+        onOpenChange={setConnectivityOpen}
+        nodes={configuredNodes}
+        clients={clients}
+        interfaceName={workspace?.global.interfaceName ?? "wg0"}
+        report={workspace?.lastTest ?? null}
+        testing={testing}
+        onRetest={() => void handleTestConnectivity()}
+      />
+
+      {/* 漫游客户端连接配置 & 高清二维码弹窗 */}
+      <ClientQrDialog client={qrClient} onClose={() => setQrClient(null)} />
+    </div>
+  );
+}
