@@ -10,7 +10,11 @@ import { usePathname, useRouter } from "next/navigation";
 import { Fragment, useEffect, useState, type ReactNode } from "react";
 
 import { RouteProgressBar } from "./route-progress-bar";
-import { TerminalDesktopProvider, useTerminalDesktop } from "./terminal-desktop-context";
+import {
+  TerminalDesktopProvider,
+  useTerminalDesktop,
+  type DockWindowEntry,
+} from "./terminal-desktop-context";
 
 function DashboardIcon({ active }: { active: boolean }) {
   return (
@@ -51,45 +55,239 @@ function TerminalNavIcon({ active }: { active: boolean }) {
   );
 }
 
-function WindowDockIcon({
-  status,
-  minimized,
-  focused,
-}: {
-  status: "connecting" | "ready" | "closed" | "error";
-  minimized: boolean;
-  focused: boolean;
-}) {
+function PackageNavIcon({ active }: { active: boolean }) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={active ? 2.2 : 1.8}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={`size-5 transition-colors ${
+        active ? "text-sky-600 dark:text-sky-400" : "opacity-75"
+      }`}
+    >
+      <path d="M12 3 4 7.5v9L12 21l8-4.5v-9L12 3Z" />
+      <path d="m4 7.5 8 4.5 8-4.5" />
+      <path d="M12 12v9" />
+    </svg>
+  );
+}
+
+function SettingsNavIcon({ active }: { active: boolean }) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={active ? 2.2 : 1.8}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={`size-5 transition-colors ${
+        active ? "text-sky-600 dark:text-sky-400" : "opacity-75"
+      }`}
+    >
+      <circle cx="12" cy="12" r="3" />
+      <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z" />
+    </svg>
+  );
+}
+
+function WindowDockIcon({ entry }: { entry: DockWindowEntry }) {
+  const isFocused = entry.focused;
+  const isTask = entry.kind === "task";
+  const isTaskRunning = isTask && entry.status === "running";
+  const isTaskSuccess = isTask && entry.status === "success";
+  const isTaskError = isTask && entry.status === "error";
+
   return (
     <span className="relative inline-flex size-5 items-center justify-center">
-      <svg
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth={focused && !minimized ? 2.2 : 1.8}
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        className={`size-4.5 transition-opacity ${
-          minimized ? "opacity-55" : focused ? "text-sky-600 dark:text-sky-400" : "opacity-85"
-        }`}
-      >
-        <rect x="3" y="4" width="18" height="16" rx="3" />
-        <path d="m7 10 2.5 2.5L7 15" />
-        <path d="M12.5 15H16" />
-      </svg>
-      <span
-        aria-hidden="true"
-        className={`absolute -right-0.5 -bottom-0.5 size-2 rounded-full ring-1 ring-white/80 dark:ring-neutral-900 ${
-          status === "ready"
-            ? minimized
-              ? "bg-amber-400"
-              : "bg-emerald-500"
-            : status === "closed"
-              ? "bg-slate-400"
-              : "bg-amber-500"
-        }`}
-      />
+      {isTask ? (
+        isTaskRunning ? (
+          /* 任务执行中：旋转加载态圆环 */
+          <svg
+            aria-hidden="true"
+            viewBox="0 0 24 24"
+            fill="none"
+            className={`size-4.5 animate-spin text-sky-500 dark:text-sky-400 ${
+              entry.minimized ? "opacity-75" : ""
+            }`}
+          >
+            <circle
+              cx="12"
+              cy="12"
+              r="8.5"
+              stroke="currentColor"
+              strokeOpacity="0.22"
+              strokeWidth="2.2"
+            />
+            <path
+              d="M20.5 12a8.5 8.5 0 0 0-8.5-8.5"
+              stroke="currentColor"
+              strokeWidth="2.2"
+              strokeLinecap="round"
+            />
+          </svg>
+        ) : isTaskSuccess ? (
+          /* 任务已完成：极简线性圆圈对勾图标（与导航栏图标同一描边风格） */
+          <svg
+            aria-hidden="true"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth={isFocused ? 2.1 : 1.85}
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            className={`size-4.5 text-emerald-600 transition-opacity dark:text-emerald-400 ${
+              entry.minimized ? "opacity-65" : ""
+            }`}
+          >
+            <circle cx="12" cy="12" r="9" />
+            <path d="m8.5 12.2 2.4 2.4 4.8-5" />
+          </svg>
+        ) : isTaskError ? (
+          /* 任务失败：极简线性圆圈叉号图标 */
+          <svg
+            aria-hidden="true"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth={isFocused ? 2.1 : 1.85}
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            className={`size-4.5 text-rose-600 transition-opacity dark:text-rose-400 ${
+              entry.minimized ? "opacity-65" : ""
+            }`}
+          >
+            <circle cx="12" cy="12" r="9" />
+            <path d="m9.5 9.5 5 5M14.5 9.5l-5 5" />
+          </svg>
+        ) : (
+          <svg
+            aria-hidden="true"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth={isFocused ? 2.1 : 1.75}
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            className={`size-4.5 transition-opacity ${
+              entry.minimized
+                ? "opacity-60"
+                : isFocused
+                  ? "text-sky-600 dark:text-sky-400"
+                  : "opacity-85"
+            }`}
+          >
+            <path d="M12 3 4 7.5v9L12 21l8-4.5v-9L12 3Z" />
+            <path d="m4 7.5 8 4.5 8-4.5" />
+            <path d="M12 12v9" />
+          </svg>
+        )
+      ) : (
+        /* 终端窗口图标 */
+        <svg
+          aria-hidden="true"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth={isFocused ? 2.1 : 1.75}
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          className={`size-4.5 transition-opacity ${
+            entry.minimized
+              ? "opacity-60"
+              : isFocused
+                ? "text-sky-600 dark:text-sky-400"
+                : "opacity-85"
+          }`}
+        >
+          <rect x="3" y="4" width="18" height="16" rx="3" />
+          <path d="m7 10 2.5 2.5L7 15" />
+          <path d="M12.5 15H16" />
+        </svg>
+      )}
+
+      {/* 终端未读新输出提示点（仅当终端有新输出或异常时显示） */}
+      {!isTask && (entry.hasUnreadOutput || entry.status === "error") ? (
+        <span
+          aria-hidden="true"
+          className={`absolute -top-0.5 -right-0.5 size-2 rounded-full ring-1 ring-white/90 dark:ring-neutral-900 ${
+            entry.status === "error"
+              ? "bg-rose-500"
+              : "bg-sky-500 shadow-[0_0_6px_rgba(14,165,233,0.8)] animate-pulse"
+          }`}
+        />
+      ) : null}
+
+      {/* 最小化图标指示器：底部迷你托盘横杠 */}
+      {entry.minimized ? (
+        <span
+          aria-hidden="true"
+          className="absolute -bottom-1.5 left-1/2 h-[2.5px] w-3 -translate-x-1/2 rounded-full bg-amber-500/90 dark:bg-amber-400"
+        />
+      ) : null}
     </span>
+  );
+}
+
+function MeshNavIcon({ active }: { active: boolean }) {
+  return (
+    <svg
+      aria-hidden="true"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={active ? 2.1 : 1.7}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className="size-4.5"
+    >
+      <circle cx="12" cy="5" r="2.2" />
+      <circle cx="5.5" cy="18" r="2.2" />
+      <circle cx="18.5" cy="18" r="2.2" />
+      <path d="M10.7 7.1 6.8 15.8" />
+      <path d="M13.3 7.1 17.2 15.8" />
+      <path d="M7.8 18h8.4" />
+    </svg>
+  );
+}
+
+function ServicesNavIcon({ active }: { active: boolean }) {
+  return (
+    <svg
+      aria-hidden="true"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={active ? 2.1 : 1.7}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className="size-4.5"
+    >
+      <circle cx="12" cy="12" r="9" />
+      <path d="M3.6 9h16.8M3.6 15h16.8" />
+      <path d="M12 3a14.5 14.5 0 0 1 0 18M12 3a14.5 14.5 0 0 0 0 18" />
+    </svg>
+  );
+}
+
+function ProxyNavIcon({ active }: { active: boolean }) {
+  return (
+    <svg
+      aria-hidden="true"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={active ? 2.1 : 1.7}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className="size-4.5"
+    >
+      <path d="M12 3l7.5 3.5v5.2c0 4.5-3.2 8.4-7.5 9.8-4.3-1.4-7.5-5.3-7.5-9.8V6.5L12 3Z" />
+      <path d="M9.5 12h5M12.5 9.5 15 12l-2.5 2.5" />
+    </svg>
   );
 }
 
@@ -98,14 +296,24 @@ function ConsoleNavigationInner({ children }: { children: ReactNode }) {
   const router = useRouter();
   const [loggingOut, setLoggingOut] = useState(false);
   const [navTrigger, setNavTrigger] = useState(0);
-  const { windows, focusedId, focusWindow, toggleMinimize } = useTerminalDesktop();
+  const { dockWindows, focusWindow, toggleMinimize } = useTerminalDesktop();
 
   const isDashboard = pathname === "/dashboard";
   const isSsh = pathname.startsWith("/ssh");
+  const isPackages = pathname.startsWith("/packages");
+  const isMesh = pathname.startsWith("/mesh");
+  const isServices = pathname.startsWith("/services");
+  const isProxy = pathname.startsWith("/proxy");
+  const isSettings = pathname.startsWith("/settings");
 
   useEffect(() => {
     router.prefetch("/dashboard");
     router.prefetch("/ssh");
+    router.prefetch("/packages");
+    router.prefetch("/mesh");
+    router.prefetch("/services");
+    router.prefetch("/proxy");
+    router.prefetch("/settings");
   }, [router]);
 
   function navigateTo(href: string) {
@@ -143,7 +351,19 @@ function ConsoleNavigationInner({ children }: { children: ReactNode }) {
             <div>
               <p className="text-sm font-semibold tracking-tight">Home Network Console</p>
               <p className="text-[11px] opacity-60">
-                {isSsh ? "SSH 主机管理 · 多路终端" : "仪表盘 · 家庭网络概览"}
+                {isSsh
+                  ? "SSH 主机管理 · 日志审计 · 多路终端"
+                  : isPackages
+                    ? "主机软件与服务管理 · 系统级适配器"
+                    : isMesh
+                      ? "WireGuard 组网管理 · 透明网桥 · 漫游 Hub"
+                      : isServices
+                        ? "Nginx 服务管理 · 反向代理 · SSL · 流量统计"
+                        : isProxy
+                          ? "Mihomo 透明代理 · TUN / DNS · 可视化控制面板"
+                          : isSettings
+                            ? "系统设置 · AI 助手多模型网关"
+                            : "仪表盘 · 家庭网络概览"}
               </p>
             </div>
           </div>
@@ -193,47 +413,112 @@ function ConsoleNavigationInner({ children }: { children: ReactNode }) {
               >
                 <TerminalNavIcon active={isSsh} />
               </GlassButtonGroupItem>
+
+              <GlassButtonGroupSeparator />
+
+              <GlassButtonGroupItem
+                reveal="软件管理"
+                aria-current={isPackages ? "page" : undefined}
+                className={
+                  isPackages
+                    ? "sm:[--glass-open:1] font-medium text-sky-700 dark:text-sky-300"
+                    : undefined
+                }
+                onClick={() => navigateTo("/packages")}
+              >
+                <PackageNavIcon active={isPackages} />
+              </GlassButtonGroupItem>
+
+              <GlassButtonGroupSeparator />
+
+              <GlassButtonGroupItem
+                reveal="组网管理"
+                aria-current={isMesh ? "page" : undefined}
+                className={
+                  isMesh
+                    ? "sm:[--glass-open:1] font-medium text-sky-700 dark:text-sky-300"
+                    : undefined
+                }
+                onClick={() => navigateTo("/mesh")}
+              >
+                <MeshNavIcon active={isMesh} />
+              </GlassButtonGroupItem>
+
+              <GlassButtonGroupSeparator />
+
+              <GlassButtonGroupItem
+                reveal="服务管理"
+                aria-current={isServices ? "page" : undefined}
+                className={
+                  isServices
+                    ? "sm:[--glass-open:1] font-medium text-sky-700 dark:text-sky-300"
+                    : undefined
+                }
+                onClick={() => navigateTo("/services")}
+              >
+                <ServicesNavIcon active={isServices} />
+              </GlassButtonGroupItem>
+
+              <GlassButtonGroupSeparator />
+
+              <GlassButtonGroupItem
+                reveal="透明代理"
+                aria-current={isProxy ? "page" : undefined}
+                className={
+                  isProxy
+                    ? "sm:[--glass-open:1] font-medium text-sky-700 dark:text-sky-300"
+                    : undefined
+                }
+                onClick={() => navigateTo("/proxy")}
+              >
+                <ProxyNavIcon active={isProxy} />
+              </GlassButtonGroupItem>
+
+              <GlassButtonGroupSeparator />
+
+              <GlassButtonGroupItem
+                reveal="系统设置"
+                aria-current={isSettings ? "page" : undefined}
+                className={
+                  isSettings
+                    ? "sm:[--glass-open:1] font-medium text-sky-700 dark:text-sky-300"
+                    : undefined
+                }
+                onClick={() => navigateTo("/settings")}
+              >
+                <SettingsNavIcon active={isSettings} />
+              </GlassButtonGroupItem>
             </GlassButtonGroup>
 
-            {windows.length > 0 ? (
-              <GlassButtonGroup aria-label="已打开终端窗口">
-                {windows.map((win, index) => {
-                  const isFocused = !win.minimized && focusedId === win.session.id;
-                  const label = `#${index + 1} ${win.session.hostName}${win.minimized ? " (已最小化)" : ""}`;
-                  return (
-                    <Fragment key={win.session.id}>
-                      {index > 0 ? <GlassButtonGroupSeparator /> : null}
-                      <GlassButtonGroupItem
-                        reveal={label}
-                        title={
-                          isFocused
-                            ? `点击最小化 ${win.session.hostName}`
-                            : `点击唤起 ${win.session.hostName}`
+            {dockWindows.length > 0 ? (
+              <GlassButtonGroup aria-label="活跃浮动窗口">
+                {dockWindows.map((entry, index) => (
+                  <Fragment key={entry.id}>
+                    {index > 0 ? <GlassButtonGroupSeparator /> : null}
+                    <GlassButtonGroupItem
+                      reveal={entry.title}
+                      title={
+                        entry.focused ? `点击最小化 ${entry.title}` : `点击唤起 ${entry.title}`
+                      }
+                      className={
+                        entry.focused
+                          ? "font-medium text-sky-700 dark:text-sky-300"
+                          : entry.minimized
+                            ? "opacity-75"
+                            : undefined
+                      }
+                      onClick={() => {
+                        if (entry.focused) {
+                          toggleMinimize(entry.id);
+                        } else {
+                          focusWindow(entry.id);
                         }
-                        className={
-                          isFocused
-                            ? "font-medium text-sky-700 dark:text-sky-300"
-                            : win.minimized
-                              ? "opacity-75"
-                              : undefined
-                        }
-                        onClick={() => {
-                          if (isFocused) {
-                            toggleMinimize(win.session.id);
-                          } else {
-                            focusWindow(win.session.id);
-                          }
-                        }}
-                      >
-                        <WindowDockIcon
-                          status={win.session.status}
-                          minimized={win.minimized}
-                          focused={isFocused}
-                        />
-                      </GlassButtonGroupItem>
-                    </Fragment>
-                  );
-                })}
+                      }}
+                    >
+                      <WindowDockIcon entry={entry} />
+                    </GlassButtonGroupItem>
+                  </Fragment>
+                ))}
               </GlassButtonGroup>
             ) : null}
           </GlassButtonGroup>
