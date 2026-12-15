@@ -1,0 +1,390 @@
+import { randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+
+import type {
+  DnsProviderCredentials,
+  DnsProviderId,
+  NginxHostCapability,
+  ProxyServiceConfig,
+  ServiceLogCollectSummary,
+  ServiceNodeDeployResult,
+  ServicesWorkspaceState,
+  SslCertificatePublic,
+  SslCertificateRecord,
+  StreamForwardConfig,
+  StreamProtocol,
+} from "./types";
+
+function getDataDir(): string {
+  const custom = process.env.DATA_DIR?.trim();
+  return custom ? resolve(custom) : resolve(process.cwd(), "data");
+}
+
+function getWorkspaceFilePath(): string {
+  return join(getDataDir(), "services-gateway.json");
+}
+
+export function getCertDir(certId: string): string {
+  return join(getDataDir(), "certs", certId);
+}
+
+export function hasCertFiles(certId: string): boolean {
+  const dir = getCertDir(certId);
+  return existsSync(join(dir, "fullchain.pem")) && existsSync(join(dir, "privkey.pem"));
+}
+
+export function readCertFiles(certId: string): { certPem: string; keyPem: string } | null {
+  if (!hasCertFiles(certId)) return null;
+  const dir = getCertDir(certId);
+  return {
+    certPem: readFileSync(join(dir, "fullchain.pem"), "utf8"),
+    keyPem: readFileSync(join(dir, "privkey.pem"), "utf8"),
+  };
+}
+
+export function writeCertFiles(certId: string, certPem: string, keyPem: string): void {
+  const dir = getCertDir(certId);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "fullchain.pem"), certPem, "utf8");
+  writeFileSync(join(dir, "privkey.pem"), keyPem, "utf8");
+}
+
+export function deleteCertFiles(certId: string): void {
+  const dir = getCertDir(certId);
+  if (existsSync(dir)) {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+function createDefaultWorkspace(): ServicesWorkspaceState {
+  return {
+    version: 1,
+    targetHostIds: [],
+    capabilities: {},
+    proxies: [],
+    streams: [],
+    certificates: [],
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+export function readServicesWorkspace(): ServicesWorkspaceState {
+  const filePath = getWorkspaceFilePath();
+  if (!existsSync(filePath)) {
+    return createDefaultWorkspace();
+  }
+  try {
+    const raw = readFileSync(filePath, "utf8");
+    const parsed = JSON.parse(raw) as Partial<ServicesWorkspaceState>;
+    return {
+      version: typeof parsed.version === "number" ? parsed.version : 1,
+      targetHostIds: Array.isArray(parsed.targetHostIds) ? parsed.targetHostIds : [],
+      capabilities:
+        parsed.capabilities && typeof parsed.capabilities === "object" ? parsed.capabilities : {},
+      proxies: Array.isArray(parsed.proxies) ? parsed.proxies : [],
+      streams: Array.isArray(parsed.streams) ? parsed.streams : [],
+      certificates: Array.isArray(parsed.certificates) ? parsed.certificates : [],
+      lastDeploy: parsed.lastDeploy,
+      lastCollect: parsed.lastCollect,
+      updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : new Date().toISOString(),
+    };
+  } catch {
+    return createDefaultWorkspace();
+  }
+}
+
+function writeServicesWorkspace(state: ServicesWorkspaceState): ServicesWorkspaceState {
+  const dir = getDataDir();
+  mkdirSync(dir, { recursive: true });
+  const filePath = getWorkspaceFilePath();
+  const tempPath = `${filePath}.tmp`;
+  writeFileSync(tempPath, JSON.stringify(state, null, 2), "utf8");
+  renameSync(tempPath, filePath);
+  return state;
+}
+
+export function toPublicCertificates(certs: SslCertificateRecord[]): SslCertificatePublic[] {
+  return certs.map((c) => {
+    const { dnsCredentials, ...rest } = c;
+    return {
+      ...rest,
+      hasCertFiles: hasCertFiles(c.id),
+      hasDnsCredentials: Boolean(
+        dnsCredentials &&
+        (dnsCredentials.apiToken || (dnsCredentials.accessKeyId && dnsCredentials.accessKeySecret)),
+      ),
+    };
+  });
+}
+
+export function setTargetGatewayHosts(hostIds: string[]): ServicesWorkspaceState {
+  const state = readServicesWorkspace();
+  const uniqueIds = [...new Set(hostIds.map((id) => id.trim()).filter(Boolean))];
+  return writeServicesWorkspace({
+    ...state,
+    version: state.version + 1,
+    targetHostIds: uniqueIds,
+    updatedAt: new Date().toISOString(),
+  });
+}
+
+export function upsertProxyService(input: {
+  id?: string;
+  name: string;
+  enabled?: boolean;
+  domains: string[];
+  listenPort?: number;
+  upstreamScheme?: "http" | "https";
+  upstreamHost: string;
+  upstreamPort: number;
+  websocketSupport?: boolean;
+  sslEnabled?: boolean;
+  sslCertId?: string;
+  forceHttps?: boolean;
+  http2?: boolean;
+  hsts?: boolean;
+  clientMaxBodySize?: string;
+  customNginxConfig?: string;
+}): { state: ServicesWorkspaceState; proxy: ProxyServiceConfig } {
+  const state = readServicesWorkspace();
+  const name = input.name.trim();
+  const domains = input.domains.map((d) => d.trim()).filter(Boolean);
+  const upstreamHost = input.upstreamHost.trim();
+  const upstreamPort = Number(input.upstreamPort);
+
+  if (!name) throw new Error("请输入服务名称。");
+  if (domains.length === 0) throw new Error("请至少填写一个访问域名。");
+  if (!upstreamHost) throw new Error("请输入目标内网服务地址。");
+  if (!Number.isInteger(upstreamPort) || upstreamPort < 1 || upstreamPort > 65535) {
+    throw new Error("目标端口必须在 1-65535 之间。");
+  }
+
+  const now = new Date().toISOString();
+  const existing = input.id ? state.proxies.find((p) => p.id === input.id) : undefined;
+  const sslEnabled = input.sslEnabled ?? existing?.sslEnabled ?? false;
+  const listenPort = Number(input.listenPort) || (sslEnabled ? 443 : 80);
+
+  const proxy: ProxyServiceConfig = {
+    id: existing?.id ?? randomUUID(),
+    name,
+    enabled: input.enabled ?? existing?.enabled ?? true,
+    domains,
+    listenPort,
+    upstreamScheme: input.upstreamScheme ?? existing?.upstreamScheme ?? "http",
+    upstreamHost,
+    upstreamPort,
+    websocketSupport: input.websocketSupport ?? existing?.websocketSupport ?? true,
+    sslEnabled,
+    sslCertId: sslEnabled ? input.sslCertId?.trim() || existing?.sslCertId : undefined,
+    forceHttps: input.forceHttps ?? existing?.forceHttps ?? sslEnabled,
+    http2: input.http2 ?? existing?.http2 ?? sslEnabled,
+    hsts: input.hsts ?? existing?.hsts ?? false,
+    clientMaxBodySize: input.clientMaxBodySize?.trim() || existing?.clientMaxBodySize || "100m",
+    customNginxConfig: input.customNginxConfig?.trim() || undefined,
+    createdAt: existing?.createdAt ?? now,
+    updatedAt: now,
+  };
+
+  const nextProxies = existing
+    ? state.proxies.map((p) => (p.id === existing.id ? proxy : p))
+    : [...state.proxies, proxy];
+
+  const next = writeServicesWorkspace({
+    ...state,
+    version: state.version + 1,
+    proxies: nextProxies,
+    updatedAt: now,
+  });
+
+  return { state: next, proxy };
+}
+
+export function deleteProxyService(id: string): ServicesWorkspaceState {
+  const state = readServicesWorkspace();
+  return writeServicesWorkspace({
+    ...state,
+    version: state.version + 1,
+    proxies: state.proxies.filter((p) => p.id !== id),
+    updatedAt: new Date().toISOString(),
+  });
+}
+
+export function upsertStreamForward(input: {
+  id?: string;
+  name: string;
+  enabled?: boolean;
+  listenPort: number;
+  protocol?: StreamProtocol;
+  upstreamHost: string;
+  upstreamPort: number;
+  proxyTimeout?: string;
+}): { state: ServicesWorkspaceState; stream: StreamForwardConfig } {
+  const state = readServicesWorkspace();
+  const name = input.name.trim();
+  const listenPort = Number(input.listenPort);
+  const upstreamHost = input.upstreamHost.trim();
+  const upstreamPort = Number(input.upstreamPort);
+
+  if (!name) throw new Error("请输入端口转发名称。");
+  if (!Number.isInteger(listenPort) || listenPort < 1 || listenPort > 65535) {
+    throw new Error("监听端口必须在 1-65535 之间。");
+  }
+  if (!upstreamHost) throw new Error("请输入目标内网地址。");
+  if (!Number.isInteger(upstreamPort) || upstreamPort < 1 || upstreamPort > 65535) {
+    throw new Error("目标端口必须在 1-65535 之间。");
+  }
+
+  const now = new Date().toISOString();
+  const existing = input.id ? state.streams.find((s) => s.id === input.id) : undefined;
+  const stream: StreamForwardConfig = {
+    id: existing?.id ?? randomUUID(),
+    name,
+    enabled: input.enabled ?? existing?.enabled ?? true,
+    listenPort,
+    protocol: input.protocol ?? existing?.protocol ?? "tcp",
+    upstreamHost,
+    upstreamPort,
+    proxyTimeout: input.proxyTimeout?.trim() || existing?.proxyTimeout || "300s",
+    createdAt: existing?.createdAt ?? now,
+    updatedAt: now,
+  };
+
+  const nextStreams = existing
+    ? state.streams.map((s) => (s.id === existing.id ? stream : s))
+    : [...state.streams, stream];
+
+  const next = writeServicesWorkspace({
+    ...state,
+    version: state.version + 1,
+    streams: nextStreams,
+    updatedAt: now,
+  });
+
+  return { state: next, stream };
+}
+
+export function deleteStreamForward(id: string): ServicesWorkspaceState {
+  const state = readServicesWorkspace();
+  return writeServicesWorkspace({
+    ...state,
+    version: state.version + 1,
+    streams: state.streams.filter((s) => s.id !== id),
+    updatedAt: new Date().toISOString(),
+  });
+}
+
+export function upsertCertificateRecord(input: {
+  id?: string;
+  name: string;
+  domains: string[];
+  source: "acme" | "manual";
+  email?: string;
+  dnsProvider?: DnsProviderId;
+  dnsCredentials?: DnsProviderCredentials;
+  certPem?: string;
+  keyPem?: string;
+  status?: SslCertificateRecord["status"];
+  issuer?: string;
+  notBefore?: string;
+  notAfter?: string;
+  lastIssuedAt?: string;
+  lastError?: string;
+}): { state: ServicesWorkspaceState; cert: SslCertificateRecord } {
+  const state = readServicesWorkspace();
+  const name = input.name.trim();
+  const domains = input.domains.map((d) => d.trim()).filter(Boolean);
+  if (!name) throw new Error("请输入证书名称。");
+  if (domains.length === 0) throw new Error("请至少填写一个证书域名。");
+
+  const now = new Date().toISOString();
+  const existing = input.id ? state.certificates.find((c) => c.id === input.id) : undefined;
+  const id = existing?.id ?? randomUUID();
+
+  if (input.certPem && input.keyPem) {
+    writeCertFiles(id, input.certPem, input.keyPem);
+  }
+
+  const cert: SslCertificateRecord = {
+    id,
+    name,
+    domains,
+    source: input.source,
+    email: input.email?.trim() || existing?.email,
+    dnsProvider: input.dnsProvider ?? existing?.dnsProvider,
+    dnsCredentials: input.dnsCredentials ?? existing?.dnsCredentials,
+    status: input.status ?? (hasCertFiles(id) ? "valid" : "pending"),
+    issuer: input.issuer ?? existing?.issuer,
+    notBefore: input.notBefore ?? existing?.notBefore,
+    notAfter: input.notAfter ?? existing?.notAfter,
+    lastIssuedAt: input.lastIssuedAt ?? existing?.lastIssuedAt,
+    lastError: input.lastError,
+    createdAt: existing?.createdAt ?? now,
+    updatedAt: now,
+  };
+
+  const nextCerts = existing
+    ? state.certificates.map((c) => (c.id === existing.id ? cert : c))
+    : [...state.certificates, cert];
+
+  const next = writeServicesWorkspace({
+    ...state,
+    version: state.version + 1,
+    certificates: nextCerts,
+    updatedAt: now,
+  });
+
+  return { state: next, cert };
+}
+
+export function deleteCertificateRecord(id: string): ServicesWorkspaceState {
+  const state = readServicesWorkspace();
+  deleteCertFiles(id);
+  return writeServicesWorkspace({
+    ...state,
+    version: state.version + 1,
+    certificates: state.certificates.filter((c) => c.id !== id),
+    proxies: state.proxies.map((p) =>
+      p.sslCertId === id ? { ...p, sslEnabled: false, sslCertId: undefined } : p,
+    ),
+    updatedAt: new Date().toISOString(),
+  });
+}
+
+export function saveServiceDeployResults(
+  results: ServiceNodeDeployResult[],
+): ServicesWorkspaceState {
+  const state = readServicesWorkspace();
+  return writeServicesWorkspace({
+    ...state,
+    lastDeploy: {
+      deployedAt: new Date().toISOString(),
+      overallOk: results.length > 0 && results.every((r) => r.ok),
+      results,
+    },
+    updatedAt: new Date().toISOString(),
+  });
+}
+
+export function saveLogCollectSummary(summary: ServiceLogCollectSummary): ServicesWorkspaceState {
+  const state = readServicesWorkspace();
+  return writeServicesWorkspace({
+    ...state,
+    lastCollect: summary,
+    updatedAt: new Date().toISOString(),
+  });
+}
+
+export function saveNginxNodeCapabilities(
+  updates: Record<string, NginxHostCapability>,
+): ServicesWorkspaceState {
+  const state = readServicesWorkspace();
+  return writeServicesWorkspace({
+    ...state,
+    capabilities: {
+      ...state.capabilities,
+      ...updates,
+    },
+    updatedAt: new Date().toISOString(),
+  });
+}

@@ -1,0 +1,394 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vite-plus/test";
+
+import {
+  parseHttpJsonLogLine,
+  parseNginxCapabilityProbeOutput,
+  parseStreamJsonLogLine,
+} from "./gateway-service";
+import {
+  NGINX_CERT_DIR,
+  NGINX_HTTP_LOG_PATH,
+  NGINX_STREAM_LOG_PATH,
+  buildNginxHttpConfig,
+  buildNginxStreamConfig,
+} from "./nginx-builder";
+import { parseDdnsGoYaml } from "./ssl-issuer";
+import {
+  closeTrafficDb,
+  getLogOffset,
+  insertHttpAccessLogs,
+  insertStreamAccessLogs,
+  queryTrafficStats,
+  saveLogOffset,
+} from "./traffic-db";
+import type { ProxyServiceConfig, StreamForwardConfig } from "./types";
+
+describe("services / nginx-builder", () => {
+  it("generates HTTP/HTTPS reverse proxy config with JSON logging, HSTS, Force HTTPS and WebSocket", () => {
+    const proxies: ProxyServiceConfig[] = [
+      {
+        id: "svc-nas",
+        name: "NAS 管理后台",
+        enabled: true,
+        domains: ["nas.home.example.com"],
+        listenPort: 443,
+        upstreamScheme: "http",
+        upstreamHost: "192.168.10.20",
+        upstreamPort: 5000,
+        sslEnabled: true,
+        sslCertId: "cert-1",
+        forceHttps: true,
+        http2: true,
+        hsts: true,
+        websocketSupport: true,
+        customNginxConfig: "client_max_body_size 1024m;",
+        createdAt: "2026-01-01T00:00:00.000Z",
+        updatedAt: "2026-01-01T00:00:00.000Z",
+      },
+      {
+        id: "svc-disabled",
+        name: "已停用服务",
+        enabled: false,
+        domains: ["off.home.example.com"],
+        listenPort: 80,
+        upstreamScheme: "http",
+        upstreamHost: "192.168.10.30",
+        upstreamPort: 8080,
+        sslEnabled: false,
+        forceHttps: false,
+        http2: false,
+        hsts: false,
+        websocketSupport: false,
+        createdAt: "2026-01-01T00:00:00.000Z",
+        updatedAt: "2026-01-01T00:00:00.000Z",
+      },
+    ];
+
+    const conf = buildNginxHttpConfig(proxies, new Set(["cert-1"]));
+    expect(conf).toContain("log_format hnc_json escape=json");
+    expect(conf).toContain("listen 80;");
+    expect(conf).toContain("return 301 https://$host$request_uri;");
+    expect(conf).toContain("listen 443 ssl;");
+    expect(conf).toContain("http2 on;");
+    expect(conf).toContain(`ssl_certificate ${NGINX_CERT_DIR}/cert-1/fullchain.pem;`);
+    expect(conf).toContain(`ssl_certificate_key ${NGINX_CERT_DIR}/cert-1/privkey.pem;`);
+    expect(conf).toContain("Strict-Transport-Security");
+    expect(conf).toContain('set $hnc_service_id "svc-nas";');
+    expect(conf).toContain(`access_log ${NGINX_HTTP_LOG_PATH} hnc_json;`);
+    expect(conf).toContain("proxy_pass http://192.168.10.20:5000;");
+    expect(conf).toContain("proxy_set_header Upgrade $http_upgrade;");
+    expect(conf).toContain("client_max_body_size 1024m;");
+    expect(conf).not.toContain("off.home.example.com");
+  });
+
+  it("generates TCP/UDP stream forwarding config with JSON logging", () => {
+    const streams: StreamForwardConfig[] = [
+      {
+        id: "st-pg",
+        name: "PostgreSQL 内网穿透",
+        enabled: true,
+        protocol: "tcp",
+        listenPort: 15432,
+        upstreamHost: "192.168.10.50",
+        upstreamPort: 5432,
+        createdAt: "2026-01-01T00:00:00.000Z",
+        updatedAt: "2026-01-01T00:00:00.000Z",
+      },
+      {
+        id: "st-dns",
+        name: "DNS 转发",
+        enabled: true,
+        protocol: "both",
+        listenPort: 5353,
+        upstreamHost: "192.168.10.1",
+        upstreamPort: 53,
+        createdAt: "2026-01-01T00:00:00.000Z",
+        updatedAt: "2026-01-01T00:00:00.000Z",
+      },
+    ];
+
+    const conf = buildNginxStreamConfig(streams);
+    expect(conf).toContain("log_format hnc_stream_json escape=json");
+    expect(conf).toContain("map $server_port $hnc_stream_id");
+    expect(conf).toContain('15432 "st-pg";');
+    expect(conf).toContain("listen 15432;");
+    expect(conf).toContain("listen 5353;");
+    expect(conf).toContain("listen 5353 udp;");
+    expect(conf).toContain(`access_log ${NGINX_STREAM_LOG_PATH} hnc_stream_json;`);
+    expect(conf).toContain("proxy_pass 192.168.10.50:5432;");
+  });
+});
+
+describe("services / ssl-issuer ddns-go YAML parser", () => {
+  it("extracts AliDNS, DNSPod and Cloudflare credentials and domains", () => {
+    const sampleYaml = `
+dnsconf:
+  - name: "阿里云主配置"
+    dns:
+      name: alidns
+      id: LTAI5tExampleKeyId
+      secret: ExampleAliSecret
+    ipv4:
+      enable: true
+      domains:
+        - ddns-hz.example.com
+    ipv6:
+      enable: true
+      domains:
+        - nas.example.com
+  - name: "Cloudflare 备用"
+    dns:
+      name: cloudflare
+      secret: cf_api_token_123456
+    ipv4:
+      enable: true
+      domains:
+        - "*.home.example.org"
+  - name: "腾讯云 DNSPod"
+    dns:
+      name: tencentcloud
+      id: AKID_TENCENT
+      secret: SECRET_TENCENT
+    ipv4:
+      enable: true
+      domains:
+        - vpn.example.net
+`;
+    const profiles = parseDdnsGoYaml(sampleYaml, "/root/.ddns_go_config.yaml");
+    expect(profiles).toHaveLength(3);
+
+    expect(profiles[0]).toMatchObject({
+      provider: "alidns",
+      sourcePath: "/root/.ddns_go_config.yaml",
+      accessKeyId: "LTAI5tExampleKeyId",
+      accessKeySecret: "ExampleAliSecret",
+      domains: ["ddns-hz.example.com", "nas.example.com"],
+    });
+
+    expect(profiles[1]).toMatchObject({
+      provider: "cloudflare",
+      apiToken: "cf_api_token_123456",
+      domains: ["*.home.example.org"],
+    });
+
+    expect(profiles[2]).toMatchObject({
+      provider: "dnspod",
+      accessKeyId: "AKID_TENCENT",
+      accessKeySecret: "SECRET_TENCENT",
+      domains: ["vpn.example.net"],
+    });
+  });
+});
+
+describe("services / log parsers & SQLite traffic-db", () => {
+  let tempDir = "";
+  let prevDataDir: string | undefined;
+
+  beforeEach(() => {
+    prevDataDir = process.env.DATA_DIR;
+    tempDir = mkdtempSync(join(tmpdir(), "hnc-services-test-"));
+    process.env.DATA_DIR = tempDir;
+  });
+
+  afterEach(() => {
+    closeTrafficDb();
+    if (prevDataDir === undefined) {
+      delete process.env.DATA_DIR;
+    } else {
+      process.env.DATA_DIR = prevDataDir;
+    }
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  it("parses HTTP and Stream JSON log lines accurately", () => {
+    const httpLine = JSON.stringify({
+      ts: "2026-12-15T10:00:00+08:00",
+      service_id: "svc-nas",
+      service_name: "NAS",
+      domain: "nas.example.com",
+      client_ip: "203.0.113.10",
+      method: "GET",
+      uri: "/api/files?page=1",
+      status: 200,
+      request_time: "0.042",
+      upstream_time: "0.038",
+      bytes_sent: 4096,
+      request_length: 312,
+      ua: "Mozilla/5.0",
+      referer: "https://nas.example.com/",
+    });
+
+    const parsedHttp = parseHttpJsonLogLine(httpLine, "host-1", "杭州网关");
+    expect(parsedHttp).not.toBeNull();
+    expect(parsedHttp?.serviceId).toBe("svc-nas");
+    expect(parsedHttp?.status).toBe(200);
+    expect(parsedHttp?.requestTimeMs).toBe(42);
+    expect(parsedHttp?.upstreamTimeMs).toBe(38);
+    expect(parsedHttp?.bytesSent).toBe(4096);
+
+    const streamLine = JSON.stringify({
+      ts: "2026-12-15T10:01:00+08:00",
+      service_id: "st-pg",
+      service_name: "PostgreSQL",
+      client_ip: "198.51.100.7",
+      protocol: "TCP",
+      status: "200",
+      session_time: "1.250",
+      bytes_sent: 8192,
+      bytes_received: 1024,
+      upstream_addr: "192.168.10.50:5432",
+    });
+
+    const parsedStream = parseStreamJsonLogLine(streamLine, "host-1", "杭州网关");
+    expect(parsedStream).not.toBeNull();
+    expect(parsedStream?.serviceId).toBe("st-pg");
+    expect(parsedStream?.sessionTimeMs).toBe(1250);
+    expect(parsedStream?.bytesSent).toBe(8192);
+    expect(parsedStream?.bytesReceived).toBe(1024);
+  });
+
+  it("persists offsets, inserts logs into SQLite, and aggregates traffic stats", () => {
+    expect(getLogOffset("host-1", "http")).toBeNull();
+    saveLogOffset("host-1", "http", "123456", 2048);
+    expect(getLogOffset("host-1", "http")).toEqual({
+      inode: "123456",
+      byteOffset: 2048,
+    });
+
+    const now = Date.now();
+    insertHttpAccessLogs([
+      {
+        ts: now - 60_000,
+        hostId: "host-1",
+        hostName: "杭州",
+        serviceId: "svc-nas",
+        serviceName: "NAS",
+        domain: "nas.example.com",
+        clientIp: "203.0.113.10",
+        method: "GET",
+        uri: "/index.html",
+        status: 200,
+        requestTimeMs: 20,
+        upstreamTimeMs: 15,
+        bytesSent: 2000,
+        requestLength: 200,
+        userAgent: "Chrome",
+        referer: "",
+      },
+      {
+        ts: now - 30_000,
+        hostId: "host-1",
+        hostName: "杭州",
+        serviceId: "svc-nas",
+        serviceName: "NAS",
+        domain: "nas.example.com",
+        clientIp: "203.0.113.11",
+        method: "POST",
+        uri: "/api/upload",
+        status: 502,
+        requestTimeMs: 100,
+        upstreamTimeMs: 95,
+        bytesSent: 500,
+        requestLength: 1024,
+        userAgent: "curl/8.0",
+        referer: "",
+      },
+    ]);
+
+    insertStreamAccessLogs([
+      {
+        ts: now - 20_000,
+        hostId: "host-1",
+        hostName: "杭州",
+        serviceId: "st-pg",
+        serviceName: "PostgreSQL",
+        clientIp: "198.51.100.7",
+        protocol: "TCP",
+        status: "200",
+        sessionTimeMs: 500,
+        bytesSent: 4000,
+        bytesReceived: 1000,
+        upstreamAddr: "192.168.10.50:5432",
+      },
+    ]);
+
+    const stats = queryTrafficStats({ rangeHours: 24 });
+    expect(stats.summary.totalRequests).toBe(3);
+    expect(stats.summary.errorRequests).toBe(1);
+    expect(stats.summary.uniqueIps).toBe(2);
+    expect(stats.summary.totalBytesSent).toBe(6500);
+    expect(stats.summary.totalBytesReceived).toBe(2224);
+    expect(stats.summary.avgLatencyMs).toBe(60);
+    expect(stats.topServices[0]?.serviceId).toBe("svc-nas");
+    expect(stats.recentHttp).toHaveLength(2);
+    expect(stats.recentStream).toHaveLength(1);
+
+    const filtered = queryTrafficStats({ rangeHours: 24, search: "upload" });
+    expect(filtered.summary.totalRequests).toBe(1);
+    expect(filtered.recentHttp[0]?.uri).toBe("/api/upload");
+  });
+});
+
+describe("services / nginx node capability probe parser", () => {
+  it("marks modern Debian Nginx with SSL, HTTP/2 and dynamic stream module as ready", () => {
+    const stdout = [
+      "__NGINX_INSTALLED__=1",
+      "__NGINX_VERSION_LINE__=nginx version: nginx/1.26.3",
+      "__NGINX_V_BEGIN__",
+      "nginx version: nginx/1.26.3",
+      "configure arguments: --with-http_ssl_module --with-http_v2_module --with-stream=dynamic",
+      "__NGINX_V_END__",
+      "__NGINX_CONF_EXISTS__=1",
+      "__CONF_D_INCLUDED__=1",
+      "__STREAM_MOD_FILE__=1",
+      "__NGINX_TEST_OK__=1",
+      "__NGINX_ACTIVE__=active",
+    ].join("\n");
+
+    const cap = parseNginxCapabilityProbeOutput(stdout, "host-1", "长兴网关");
+    expect(cap.ok).toBe(true);
+    expect(cap.nginxInstalled).toBe(true);
+    expect(cap.nginxVersion).toBe("1.26.3");
+    expect(cap.versionOk).toBe(true);
+    expect(cap.hasSslModule).toBe(true);
+    expect(cap.hasHttp2Module).toBe(true);
+    expect(cap.hasStreamModule).toBe(true);
+    expect(cap.serviceActive).toBe(true);
+    expect(cap.warnings).toHaveLength(0);
+    expect(cap.message).toContain("nginx 1.26.3");
+  });
+
+  it("reports missing Nginx or outdated version clearly", () => {
+    const notInstalled = parseNginxCapabilityProbeOutput(
+      "__NGINX_INSTALLED__=0\n",
+      "host-2",
+      "杭州节点",
+    );
+    expect(notInstalled.ok).toBe(false);
+    expect(notInstalled.nginxInstalled).toBe(false);
+    expect(notInstalled.message).toContain("未安装 Nginx");
+
+    const oldNginx = parseNginxCapabilityProbeOutput(
+      [
+        "__NGINX_INSTALLED__=1",
+        "__NGINX_VERSION_LINE__=nginx version: nginx/1.14.2",
+        "__NGINX_V_BEGIN__",
+        "configure arguments: --with-http_ssl_module",
+        "__NGINX_V_END__",
+        "__NGINX_CONF_EXISTS__=1",
+        "__CONF_D_INCLUDED__=1",
+        "__STREAM_MOD_FILE__=0",
+        "__NGINX_TEST_OK__=1",
+        "__NGINX_ACTIVE__=active",
+      ].join("\n"),
+      "host-3",
+      "旧节点",
+    );
+    expect(oldNginx.ok).toBe(false);
+    expect(oldNginx.versionOk).toBe(false);
+    expect(oldNginx.message).toContain("版本过低");
+  });
+});

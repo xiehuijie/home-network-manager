@@ -1,0 +1,62 @@
+import { NextResponse } from "next/server";
+
+import { collectTrafficLogsFromGateways } from "@/lib/services/gateway-service";
+import { queryTrafficStats } from "@/lib/services/traffic-db";
+import { getServerSession } from "@/lib/session";
+
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+
+export async function GET(request: Request) {
+  const session = await getServerSession();
+  if (!session) {
+    return NextResponse.json({ ok: false, error: "未授权访问。" }, { status: 401 });
+  }
+
+  const { searchParams } = new URL(request.url);
+  const serviceId = searchParams.get("serviceId")?.trim() || undefined;
+  const hostId = searchParams.get("hostId")?.trim() || undefined;
+  const rangeHours = Number(searchParams.get("rangeHours")) || 24;
+  const search = searchParams.get("search")?.trim() || undefined;
+  const limit = Number(searchParams.get("limit")) || 60;
+
+  try {
+    const stats = queryTrafficStats({ serviceId, hostId, rangeHours, search, limit });
+    return NextResponse.json({ ok: true, stats });
+  } catch (err) {
+    return NextResponse.json(
+      { ok: false, error: err instanceof Error ? err.message : "查询流量统计失败。" },
+      { status: 400 },
+    );
+  }
+}
+
+export async function POST(request: Request) {
+  const session = await getServerSession();
+  if (!session) {
+    return NextResponse.json({ ok: false, error: "未授权访问。" }, { status: 401 });
+  }
+
+  let body: { serviceId?: string; hostId?: string; rangeHours?: number; search?: string } = {};
+  try {
+    body = (await request.json().catch(() => ({}))) as typeof body;
+  } catch {
+    // ignore
+  }
+
+  try {
+    const collect = await collectTrafficLogsFromGateways();
+    const stats = queryTrafficStats({
+      serviceId: body.serviceId,
+      hostId: body.hostId,
+      rangeHours: body.rangeHours ?? 24,
+      search: body.search,
+    });
+    return NextResponse.json({ ok: true, collect, stats });
+  } catch (err) {
+    return NextResponse.json(
+      { ok: false, error: err instanceof Error ? err.message : "采集网关日志失败。" },
+      { status: 400 },
+    );
+  }
+}
