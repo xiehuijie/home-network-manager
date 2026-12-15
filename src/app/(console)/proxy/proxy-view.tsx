@@ -1,0 +1,1191 @@
+"use client";
+
+import { GlassButton, GlassCard, GlassTabs } from "@home-network/liquid-glass";
+import { Checkbox as GlassCheckbox } from "@home-network/liquid-glass/controls/Checkbox";
+import { GlassInput } from "@home-network/liquid-glass/glass-input";
+import { useCallback, useEffect, useMemo, useState } from "react";
+
+import type {
+  ProxyDnsEnhancedMode,
+  ProxyGlobalConfig,
+  ProxyLogLevel,
+  ProxyNodeCapability,
+  ProxyRunMode,
+  ProxySubscriptionProvider,
+  ProxyTunStack,
+  ProxyUiChoice,
+  TransparentProxyWorkspaceState,
+} from "@/lib/proxy/types";
+import type { SshHostPublic } from "@/lib/ssh/types";
+
+import { DraggableGlassDialog } from "../components/draggable-glass-dialog";
+import {
+  ServicePreviewDialog,
+  type ServicePreviewTarget,
+} from "../components/service-preview-dialog";
+
+type ActiveTab = "subscriptions" | "core" | "rules";
+
+function parseLines(raw: string): string[] {
+  return raw
+    .split(/[,\r\n]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+export function ProxyView() {
+  const [hosts, setHosts] = useState<SshHostPublic[]>([]);
+  const [state, setState] = useState<TransparentProxyWorkspaceState | null>(null);
+  const [configYaml, setConfigYaml] = useState("");
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [tab, setTab] = useState<ActiveTab>("subscriptions");
+
+  // 节点选择与运维状态
+  const [selectedHostIds, setSelectedHostIds] = useState<string[]>([]);
+  const [savingHosts, setSavingHosts] = useState(false);
+  const [verifying, setVerifying] = useState(false);
+  const [deploying, setDeploying] = useState(false);
+  const [controllingHostId, setControllingHostId] = useState<string | null>(null);
+  const [savingConfig, setSavingConfig] = useState(false);
+
+  // 配置表单草稿
+  const [draft, setDraft] = useState<ProxyGlobalConfig | null>(null);
+  const [directDnsText, setDirectDnsText] = useState("");
+  const [proxyDnsText, setProxyDnsText] = useState("");
+  const [configDirty, setConfigDirty] = useState(false);
+
+  // 订阅弹窗
+  const [subDialogOpen, setSubDialogOpen] = useState(false);
+  const [editingSubId, setEditingSubId] = useState<string | undefined>(undefined);
+  const [subName, setSubName] = useState("");
+  const [subUrl, setSubUrl] = useState("");
+  const [subInterval, setSubInterval] = useState("3600");
+  const [subHealthUrl, setSubHealthUrl] = useState("https://www.gstatic.com/generate_204");
+  const [savingSub, setSavingSub] = useState(false);
+
+  // YAML 预览弹窗
+  const [previewYamlOpen, setPreviewYamlOpen] = useState(false);
+
+  // 可视化面板同域 iframe 弹窗（复用通用 ServicePreviewDialog）
+  const [panelOpen, setPanelOpen] = useState(false);
+  const [panelTarget, setPanelTarget] = useState<ServicePreviewTarget | null>(null);
+
+  const applyPayload = useCallback(
+    (
+      data: { state?: TransparentProxyWorkspaceState; configYaml?: string },
+      preserveDraft = false,
+    ) => {
+      if (data.state) {
+        setState(data.state);
+        setSelectedHostIds(data.state.targetHostIds);
+        if (!preserveDraft) {
+          setDraft(data.state.config);
+          setDirectDnsText(data.state.config.directNameservers.join(", "));
+          setProxyDnsText(data.state.config.proxyNameservers.join(", "));
+          setConfigDirty(false);
+        }
+      }
+      if (typeof data.configYaml === "string") {
+        setConfigYaml(data.configYaml);
+      }
+    },
+    [],
+  );
+
+  const loadAll = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const [hostsRes, proxyRes] = await Promise.all([
+        fetch("/api/ssh/hosts"),
+        fetch("/api/proxy"),
+      ]);
+      const hostsJson = (await hostsRes.json().catch(() => null)) as {
+        ok?: boolean;
+        hosts?: SshHostPublic[];
+      } | null;
+      const proxyJson = (await proxyRes.json().catch(() => null)) as {
+        ok?: boolean;
+        state?: TransparentProxyWorkspaceState;
+        configYaml?: string;
+        error?: string;
+      } | null;
+
+      if (hostsJson?.ok && Array.isArray(hostsJson.hosts)) {
+        setHosts(hostsJson.hosts);
+      }
+      if (proxyJson?.ok && proxyJson.state) {
+        applyPayload(proxyJson);
+      } else if (proxyJson?.error) {
+        setError(proxyJson.error);
+      }
+    } catch {
+      setError("加载透明代理配置失败。");
+    } finally {
+      setLoading(false);
+    }
+  }, [applyPayload]);
+
+  useEffect(() => {
+    void loadAll();
+  }, [loadAll]);
+
+  const savedHostKey = useMemo(
+    () => [...(state?.targetHostIds ?? [])].toSorted().join(","),
+    [state?.targetHostIds],
+  );
+  const currentHostKey = useMemo(
+    () => [...selectedHostIds].toSorted().join(","),
+    [selectedHostIds],
+  );
+  const hostsChanged = savedHostKey !== currentHostKey;
+
+  const toggleTargetHost = (hostId: string) => {
+    setSelectedHostIds((prev) =>
+      prev.includes(hostId) ? prev.filter((id) => id !== hostId) : [...prev, hostId],
+    );
+  };
+
+  const updateDraft = (patch: Partial<ProxyGlobalConfig>) => {
+    setDraft((prev) => (prev ? { ...prev, ...patch } : prev));
+    setConfigDirty(true);
+  };
+
+  const handleSaveAndVerifyHosts = async (runVerify: boolean): Promise<boolean> => {
+    setError(null);
+    setNotice(null);
+
+    if (hostsChanged) {
+      setSavingHosts(true);
+      try {
+        const res = await fetch("/api/proxy", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ targetHostIds: selectedHostIds }),
+        });
+        const data = (await res.json().catch(() => null)) as {
+          ok?: boolean;
+          state?: TransparentProxyWorkspaceState;
+          configYaml?: string;
+          error?: string;
+        } | null;
+        if (!res.ok || !data?.ok) {
+          setError(data?.error ?? "保存目标代理节点失败。");
+          return false;
+        }
+        applyPayload(data, configDirty);
+        if (!runVerify) {
+          setNotice(`已更新透明代理目标节点（共 ${selectedHostIds.length} 台主机）。`);
+        }
+      } finally {
+        setSavingHosts(false);
+      }
+    }
+
+    if (runVerify && selectedHostIds.length > 0) {
+      setVerifying(true);
+      try {
+        const res = await fetch("/api/proxy/verify", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ hostIds: selectedHostIds }),
+        });
+        const data = (await res.json().catch(() => null)) as {
+          ok?: boolean;
+          state?: TransparentProxyWorkspaceState;
+          configYaml?: string;
+          capabilities?: Record<string, ProxyNodeCapability>;
+          error?: string;
+        } | null;
+        if (!res.ok || !data?.ok) {
+          setError(data?.error ?? "检测透明代理节点环境失败。");
+          return false;
+        }
+        applyPayload(data, configDirty);
+        const caps = Object.values(data.capabilities ?? {});
+        const ready = caps.filter((c) => c.ok).length;
+        setNotice(
+          ready === caps.length
+            ? `环境检测完成：全部 ${ready} 台目标节点均已就绪。`
+            : `环境检测完成：${ready}/${caps.length} 台就绪，未安装 Mihomo 的节点请前往「软件管理」一键安装。`,
+        );
+      } finally {
+        setVerifying(false);
+      }
+    }
+    return true;
+  };
+
+  const handleSaveConfig = async (): Promise<boolean> => {
+    if (!draft) return false;
+    setSavingConfig(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const nextDirect = parseLines(directDnsText);
+      const nextProxy = parseLines(proxyDnsText);
+      const payloadConfig: ProxyGlobalConfig = {
+        ...draft,
+        directNameservers: nextDirect.length > 0 ? nextDirect : ["223.5.5.5", "119.29.29.29"],
+        defaultNameservers: nextDirect.length > 0 ? nextDirect : ["223.5.5.5", "119.29.29.29"],
+        proxyNameservers:
+          nextProxy.length > 0
+            ? nextProxy
+            : ["https://dns.cloudflare.com/dns-query", "https://dns.google/dns-query"],
+      };
+      const res = await fetch("/api/proxy", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ config: payloadConfig }),
+      });
+      const data = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        state?: TransparentProxyWorkspaceState;
+        configYaml?: string;
+        error?: string;
+      } | null;
+      if (!res.ok || !data?.ok) {
+        setError(data?.error ?? "保存透明代理配置失败。");
+        return false;
+      }
+      applyPayload(data, false);
+      setNotice("透明代理配置已保存，点击「一键下发」推送到节点生效。");
+      return true;
+    } finally {
+      setSavingConfig(false);
+    }
+  };
+
+  const handleDeployAll = async () => {
+    if (hostsChanged) {
+      const ok = await handleSaveAndVerifyHosts(false);
+      if (!ok) return;
+    }
+    if (configDirty) {
+      const ok = await handleSaveConfig();
+      if (!ok) return;
+    }
+    setDeploying(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await fetch("/api/proxy/deploy", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ hostIds: selectedHostIds }),
+      });
+      const data = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        state?: TransparentProxyWorkspaceState;
+        configYaml?: string;
+        error?: string;
+      } | null;
+      if (!res.ok || !data?.ok || !data.state) {
+        setError(data?.error ?? "下发透明代理配置失败。");
+        return;
+      }
+      applyPayload(data, false);
+      setNotice(
+        data.state.lastDeploy?.overallOk
+          ? "透明代理配置已下发至全部目标节点并成功启动 Mihomo。"
+          : "部分节点下发失败，请查看页面底部执行日志。",
+      );
+    } catch {
+      setError("下发配置时发生网络错误。");
+    } finally {
+      setDeploying(false);
+    }
+  };
+
+  const handleControlService = async (hostId: string, action: "start" | "stop" | "restart") => {
+    setControllingHostId(hostId);
+    setError(null);
+    try {
+      const res = await fetch("/api/proxy/service", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ hostId, action }),
+      });
+      const data = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        state?: TransparentProxyWorkspaceState;
+        configYaml?: string;
+        error?: string;
+      } | null;
+      if (!res.ok || !data?.ok) {
+        setError(data?.error ?? "控制 Mihomo 服务失败。");
+        return;
+      }
+      applyPayload(data, configDirty);
+    } finally {
+      setControllingHostId(null);
+    }
+  };
+
+  const openVisualPanel = (host: SshHostPublic) => {
+    const port = draft?.externalControllerPort ?? state?.config.externalControllerPort ?? 9090;
+    const secret = draft?.secret ?? state?.config.secret ?? "";
+    const uiLabel =
+      (draft?.uiChoice ?? state?.config.uiChoice) === "metacubexd" ? "MetaCubeXD" : "Zashboard";
+    setPanelTarget({
+      title: `Mihomo 可视化面板 (${uiLabel}) · ${host.name}`,
+      subtitle: secret
+        ? `Node 后端 SSH 隧道同域转发 · 127.0.0.1:${port}/ui/ · Secret: ${secret}`
+        : `Node 后端 SSH 隧道同域转发 · 127.0.0.1:${port}/ui/`,
+      mode: "ssh",
+      hostId: host.id,
+      targetHost: "127.0.0.1",
+      targetPort: port,
+      scheme: "http",
+      initialPath: "/ui/",
+    });
+    setPanelOpen(true);
+  };
+
+  // 订阅弹窗操作
+  const openSubModal = (sub?: ProxySubscriptionProvider) => {
+    setEditingSubId(sub?.id);
+    setSubName(sub?.name ?? "");
+    setSubUrl(sub?.url ?? "");
+    setSubInterval(String(sub?.intervalSeconds ?? 3600));
+    setSubHealthUrl(sub?.healthCheckUrl ?? "https://www.gstatic.com/generate_204");
+    setSubDialogOpen(true);
+  };
+
+  const handleSaveSub = async () => {
+    setSavingSub(true);
+    setError(null);
+    try {
+      const res = await fetch("/api/proxy/subscriptions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          id: editingSubId,
+          name: subName,
+          url: subUrl,
+          enabled: true,
+          intervalSeconds: Number(subInterval) || 3600,
+          healthCheckUrl: subHealthUrl,
+        }),
+      });
+      const data = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        state?: TransparentProxyWorkspaceState;
+        configYaml?: string;
+        error?: string;
+      } | null;
+      if (!res.ok || !data?.ok) {
+        setError(data?.error ?? "保存订阅源失败。");
+        return;
+      }
+      applyPayload(data, configDirty);
+      setSubDialogOpen(false);
+      setNotice("订阅源已保存，点击「一键下发」同步到代理节点。");
+    } finally {
+      setSavingSub(false);
+    }
+  };
+
+  const handleToggleSub = async (sub: ProxySubscriptionProvider) => {
+    const res = await fetch("/api/proxy/subscriptions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...sub, enabled: !sub.enabled }),
+    });
+    const data = (await res.json().catch(() => null)) as {
+      ok?: boolean;
+      state?: TransparentProxyWorkspaceState;
+      configYaml?: string;
+    } | null;
+    if (res.ok && data?.ok) applyPayload(data, configDirty);
+  };
+
+  const handleDeleteSub = async (sub: ProxySubscriptionProvider) => {
+    if (!window.confirm(`确定删除订阅源「${sub.name}」吗？`)) return;
+    const res = await fetch(`/api/proxy/subscriptions?id=${encodeURIComponent(sub.id)}`, {
+      method: "DELETE",
+    });
+    const data = (await res.json().catch(() => null)) as {
+      ok?: boolean;
+      state?: TransparentProxyWorkspaceState;
+      configYaml?: string;
+    } | null;
+    if (res.ok && data?.ok) applyPayload(data, configDirty);
+  };
+
+  const subscriptions = state?.subscriptions ?? [];
+  const capabilities = state?.capabilities ?? {};
+  const busy = savingHosts || verifying || deploying || savingConfig;
+
+  return (
+    <div className="flex flex-col gap-6">
+      {/* 顶栏标题与一键下发 */}
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <h1 className="text-xl font-semibold tracking-tight">透明代理 (Mihomo)</h1>
+            {state ? (
+              <span className="rounded-full bg-slate-900/6 px-2 py-0.5 font-mono text-[11px] opacity-65 dark:bg-white/10">
+                v{state.version}
+              </span>
+            ) : null}
+            {configDirty ? (
+              <span className="text-xs font-medium text-amber-600 dark:text-amber-300">
+                有未保存配置
+              </span>
+            ) : null}
+          </div>
+          <p className="mt-0.5 text-xs opacity-65">
+            基于 Mihomo (Clash Meta) 的局域网透明代理服务，支持订阅托管、TUN / DNS
+            接管与内置可视化控制面板。
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <GlassButton size="sm" onClick={() => setPreviewYamlOpen(true)}>
+            预览 YAML
+          </GlassButton>
+          <GlassButton
+            size="sm"
+            material="tinted"
+            className="bg-sky-600 text-white"
+            disabled={busy || selectedHostIds.length === 0}
+            onClick={() => void handleDeployAll()}
+          >
+            {deploying ? "正在下发…" : `一键下发 (${selectedHostIds.length} 节点)`}
+          </GlassButton>
+        </div>
+      </div>
+
+      {error ? (
+        <div
+          role="alert"
+          className="flex items-center justify-between gap-3 rounded-2xl border border-rose-500/30 bg-rose-500/12 px-4 py-3 text-xs font-medium text-rose-700 dark:text-rose-200"
+        >
+          <span>{error}</span>
+          <button
+            type="button"
+            onClick={() => setError(null)}
+            className="opacity-70 hover:opacity-100"
+          >
+            关闭
+          </button>
+        </div>
+      ) : null}
+
+      {notice ? (
+        <div className="flex items-center justify-between gap-3 rounded-2xl border border-emerald-500/30 bg-emerald-500/12 px-4 py-3 text-xs font-medium text-emerald-800 dark:text-emerald-200">
+          <span>{notice}</span>
+          <button
+            type="button"
+            onClick={() => setNotice(null)}
+            className="opacity-70 hover:opacity-100"
+          >
+            关闭
+          </button>
+        </div>
+      ) : null}
+
+      {loading || !draft ? (
+        <div className="h-64 animate-pulse rounded-[28px] bg-white/50 dark:bg-white/10" />
+      ) : (
+        <>
+          {/* 目标透明代理节点选择、能力校验与可视化面板入口 */}
+          <GlassCard className="flex flex-col gap-4 p-5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-sm font-semibold">
+                  透明代理节点与运行状态 ({selectedHostIds.length}/{hosts.length})
+                </h2>
+                <p className="mt-0.5 text-xs opacity-60">
+                  勾选提供透明代理服务的节点，检测 Mihomo 核心、TUN
+                  设备与面板状态，并可直接打开可视化控制面板。
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                {hostsChanged ? (
+                  <GlassButton
+                    size="sm"
+                    disabled={busy}
+                    onClick={() => void handleSaveAndVerifyHosts(false)}
+                  >
+                    {savingHosts ? "保存中…" : "仅保存选择"}
+                  </GlassButton>
+                ) : null}
+                <GlassButton
+                  size="sm"
+                  material={hostsChanged ? "tinted" : "clear"}
+                  className={hostsChanged ? "bg-sky-600 text-white" : undefined}
+                  disabled={busy || selectedHostIds.length === 0}
+                  onClick={() => void handleSaveAndVerifyHosts(true)}
+                >
+                  {verifying ? "正在检测…" : hostsChanged ? "保存并检测环境" : "检测所选节点"}
+                </GlassButton>
+              </div>
+            </div>
+
+            {hosts.length === 0 ? (
+              <p className="text-xs opacity-60">尚未添加 SSH 主机，请先前往「SSH 主机管理」。</p>
+            ) : (
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                {hosts.map((host) => {
+                  const checked = selectedHostIds.includes(host.id);
+                  const cap = capabilities[host.id];
+                  const isControlling = controllingHostId === host.id;
+
+                  return (
+                    <div
+                      key={host.id}
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => toggleTargetHost(host.id)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          toggleTargetHost(host.id);
+                        }
+                      }}
+                      className={`flex cursor-pointer flex-col gap-2.5 rounded-2xl border px-3.5 py-3 text-left transition ${
+                        checked
+                          ? "border-sky-500/60 bg-sky-500/10 shadow-sm dark:border-sky-400/50 dark:bg-sky-500/15"
+                          : "border-slate-900/10 bg-white/50 hover:bg-white/75 dark:border-white/10 dark:bg-white/[0.04]"
+                      }`}
+                    >
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="truncate text-sm font-semibold">{host.name}</span>
+                            {checked && cap ? (
+                              <span
+                                className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
+                                  cap.ok
+                                    ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                                    : "bg-rose-500/15 text-rose-700 dark:text-rose-300"
+                                }`}
+                              >
+                                {cap.ok ? "环境就绪" : "存在缺项"}
+                              </span>
+                            ) : checked ? (
+                              <span className="rounded-full bg-slate-900/8 px-2 py-0.5 text-[11px] opacity-60 dark:bg-white/10">
+                                待检测
+                              </span>
+                            ) : null}
+                          </div>
+                          <div className="mt-0.5 truncate font-mono text-[11px] opacity-60">
+                            {host.username}@{host.host}:{host.port}
+                          </div>
+                          {checked && cap ? (
+                            <p
+                              className={`mt-1 truncate text-[11px] ${
+                                cap.ok ? "opacity-75" : "text-rose-600 dark:text-rose-300"
+                              }`}
+                              title={
+                                cap.warnings.length > 0
+                                  ? `${cap.message}\n${cap.warnings.join("\n")}`
+                                  : cap.message
+                              }
+                            >
+                              {cap.message}
+                            </p>
+                          ) : null}
+                        </div>
+
+                        <div
+                          className="mt-0.5 shrink-0"
+                          onClick={(e) => e.stopPropagation()}
+                          onKeyDown={(e) => e.stopPropagation()}
+                        >
+                          <GlassCheckbox
+                            size="sm"
+                            checked={checked}
+                            onChange={() => toggleTargetHost(host.id)}
+                          />
+                        </div>
+                      </div>
+
+                      {checked ? (
+                        <div
+                          className="flex flex-wrap items-center justify-end gap-1.5 border-t border-slate-900/8 pt-2 dark:border-white/10"
+                          onClick={(e) => e.stopPropagation()}
+                          onKeyDown={(e) => e.stopPropagation()}
+                        >
+                          {cap?.mihomoInstalled ? (
+                            <GlassButton
+                              size="sm"
+                              disabled={isControlling}
+                              onClick={() =>
+                                void handleControlService(
+                                  host.id,
+                                  cap.serviceActive ? "restart" : "start",
+                                )
+                              }
+                            >
+                              {isControlling
+                                ? "执行中…"
+                                : cap.serviceActive
+                                  ? "重启服务"
+                                  : "启动服务"}
+                            </GlassButton>
+                          ) : null}
+                          <GlassButton
+                            size="sm"
+                            material="tinted"
+                            className="bg-sky-600 text-white"
+                            onClick={() => openVisualPanel(host)}
+                          >
+                            可视化面板
+                          </GlassButton>
+                        </div>
+                      ) : null}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </GlassCard>
+
+          {/* 固定左对齐三视图切换 */}
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <GlassTabs
+              aria-label="透明代理视图切换"
+              size="sm"
+              value={tab}
+              onValueChange={(v) => setTab(v as ActiveTab)}
+              options={[
+                { value: "subscriptions", label: `订阅源管理 (${subscriptions.length})` },
+                { value: "core", label: "代理与 TUN / DNS 配置" },
+                { value: "rules", label: "分流规则与高级覆写" },
+              ]}
+            />
+          </div>
+
+          {/* 视图一：订阅源管理 */}
+          {tab === "subscriptions" ? (
+            <GlassCard className="flex flex-col gap-4 p-5">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-sm font-semibold">代理订阅源 (Proxy Providers)</h2>
+                  <p className="mt-0.5 text-xs opacity-60">
+                    添加机场或自建节点订阅链接，Mihomo 将按周期自动拉取节点并进行延迟测速。
+                  </p>
+                </div>
+                <GlassButton
+                  size="sm"
+                  material="tinted"
+                  className="bg-sky-600 text-white"
+                  onClick={() => openSubModal()}
+                >
+                  + 添加订阅源
+                </GlassButton>
+              </div>
+
+              {subscriptions.length === 0 ? (
+                <div className="rounded-2xl border border-dashed border-slate-900/15 p-10 text-center text-xs opacity-60 dark:border-white/15">
+                  暂无订阅源，点击右上角「+ 添加订阅源」接入代理节点。
+                </div>
+              ) : (
+                <div className="divide-y divide-slate-900/8 overflow-hidden rounded-2xl border border-slate-900/10 bg-white/45 dark:divide-white/10 dark:border-white/10 dark:bg-white/[0.03]">
+                  {subscriptions.map((sub) => (
+                    <div
+                      key={sub.id}
+                      className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-sm font-semibold">{sub.name}</span>
+                          <span
+                            className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                              sub.enabled
+                                ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                                : "bg-slate-900/8 opacity-60 dark:bg-white/10"
+                            }`}
+                          >
+                            {sub.enabled ? "已启用" : "已停用"}
+                          </span>
+                          <span className="font-mono text-[11px] opacity-55">
+                            更新周期 {sub.intervalSeconds}s
+                          </span>
+                        </div>
+                        <p className="mt-0.5 truncate font-mono text-xs opacity-65" title={sub.url}>
+                          {sub.url}
+                        </p>
+                      </div>
+
+                      <div className="flex items-center gap-1.5">
+                        <GlassButton size="sm" onClick={() => void handleToggleSub(sub)}>
+                          {sub.enabled ? "停用" : "启用"}
+                        </GlassButton>
+                        <GlassButton size="sm" onClick={() => openSubModal(sub)}>
+                          编辑
+                        </GlassButton>
+                        <GlassButton
+                          size="sm"
+                          className="text-rose-600 dark:text-rose-400"
+                          onClick={() => void handleDeleteSub(sub)}
+                        >
+                          删除
+                        </GlassButton>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </GlassCard>
+          ) : null}
+
+          {/* 视图二：代理与 TUN / DNS 配置 */}
+          {tab === "core" ? (
+            <GlassCard className="flex flex-col gap-5 p-5">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-sm font-semibold">Mihomo 核心、TUN 透明接管与 DNS 参数</h2>
+                  <p className="mt-0.5 text-xs opacity-60">
+                    配置运行模式、TUN 虚拟网卡栈、内置 DNS 解析及可视化控制面板端口与密钥。
+                  </p>
+                </div>
+                <GlassButton
+                  size="sm"
+                  material="tinted"
+                  className="bg-sky-600 text-white"
+                  disabled={savingConfig || !configDirty}
+                  onClick={() => void handleSaveConfig()}
+                >
+                  {savingConfig ? "保存中…" : "保存配置"}
+                </GlassButton>
+              </div>
+
+              {/* 基础参数 */}
+              <div className="space-y-3 rounded-2xl border border-slate-900/10 bg-white/45 p-4 dark:border-white/10 dark:bg-white/[0.03]">
+                <h3 className="text-xs font-semibold opacity-75">基础运行参数</h3>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                  <div className="flex min-w-0 flex-col gap-1.5">
+                    <span className="text-xs opacity-65">代理模式</span>
+                    <GlassTabs
+                      aria-label="代理模式"
+                      size="sm"
+                      value={draft.mode}
+                      onValueChange={(v) => updateDraft({ mode: v as ProxyRunMode })}
+                      options={[
+                        { value: "rule", label: "规则分流" },
+                        { value: "global", label: "全局" },
+                        { value: "direct", label: "直连" },
+                      ]}
+                    />
+                  </div>
+                  <div className="flex min-w-0 flex-col gap-1">
+                    <span className="text-xs opacity-65">混合代理端口 (HTTP/SOCKS5)</span>
+                    <GlassInput
+                      size="sm"
+                      clearable={false}
+                      className="w-full!"
+                      value={String(draft.mixedPort)}
+                      onValueChange={(v) => updateDraft({ mixedPort: Number(v) || 7890 })}
+                    />
+                  </div>
+                  <div className="flex min-w-0 flex-col gap-1.5">
+                    <span className="text-xs opacity-65">日志级别</span>
+                    <GlassTabs
+                      aria-label="日志级别"
+                      size="sm"
+                      value={draft.logLevel}
+                      onValueChange={(v) => updateDraft({ logLevel: v as ProxyLogLevel })}
+                      options={[
+                        { value: "info", label: "Info" },
+                        { value: "warning", label: "Warn" },
+                        { value: "error", label: "Error" },
+                      ]}
+                    />
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-5 pt-1">
+                  <GlassCheckbox
+                    size="sm"
+                    checked={draft.allowLan}
+                    onChange={(v) => updateDraft({ allowLan: v })}
+                    label="允许局域网设备连接混合端口"
+                  />
+                  <GlassCheckbox
+                    size="sm"
+                    checked={draft.ipv6}
+                    onChange={(v) => updateDraft({ ipv6: v })}
+                    label="启用 IPv6 支持"
+                  />
+                </div>
+              </div>
+
+              {/* TUN 透明代理参数 */}
+              <div className="space-y-3 rounded-2xl border border-slate-900/10 bg-white/45 p-4 dark:border-white/10 dark:bg-white/[0.03]">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="text-xs font-semibold opacity-75">TUN 透明流量接管</h3>
+                  <GlassCheckbox
+                    size="sm"
+                    checked={draft.tunEnabled}
+                    onChange={(v) => updateDraft({ tunEnabled: v })}
+                    label="启用 TUN 模式"
+                  />
+                </div>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div className="flex min-w-0 flex-col gap-1.5">
+                    <span className="text-xs opacity-65">网络协议栈 (Stack)</span>
+                    <GlassTabs
+                      aria-label="TUN 协议栈"
+                      size="sm"
+                      value={draft.tunStack}
+                      onValueChange={(v) => updateDraft({ tunStack: v as ProxyTunStack })}
+                      options={[
+                        { value: "mixed", label: "Mixed（推荐）" },
+                        { value: "system", label: "System" },
+                        { value: "gvisor", label: "gVisor" },
+                      ]}
+                    />
+                  </div>
+                  <div className="flex min-w-0 flex-col gap-1">
+                    <span className="text-xs opacity-65">TUN 虚拟网卡名称</span>
+                    <GlassInput
+                      size="sm"
+                      clearable={false}
+                      className="w-full!"
+                      value={draft.tunDevice}
+                      onValueChange={(v) => updateDraft({ tunDevice: v })}
+                      placeholder="Mihomo"
+                    />
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-5 pt-1">
+                  <GlassCheckbox
+                    size="sm"
+                    checked={draft.autoRoute}
+                    onChange={(v) => updateDraft({ autoRoute: v })}
+                    label="自动配置全局路由 (auto-route)"
+                  />
+                  <GlassCheckbox
+                    size="sm"
+                    checked={draft.autoDetectInterface}
+                    onChange={(v) => updateDraft({ autoDetectInterface: v })}
+                    label="自动识别出口网卡"
+                  />
+                  <GlassCheckbox
+                    size="sm"
+                    checked={draft.strictRoute}
+                    onChange={(v) => updateDraft({ strictRoute: v })}
+                    label="严格路由防泄露 (strict-route)"
+                  />
+                </div>
+              </div>
+
+              {/* 内置 DNS 参数 */}
+              <div className="space-y-3 rounded-2xl border border-slate-900/10 bg-white/45 p-4 dark:border-white/10 dark:bg-white/[0.03]">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="text-xs font-semibold opacity-75">内置 DNS 解析服务</h3>
+                  <GlassCheckbox
+                    size="sm"
+                    checked={draft.dnsEnabled}
+                    onChange={(v) => updateDraft({ dnsEnabled: v })}
+                    label="启用内置 DNS"
+                  />
+                </div>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                  <div className="flex min-w-0 flex-col gap-1">
+                    <span className="text-xs opacity-65">DNS 监听端口</span>
+                    <GlassInput
+                      size="sm"
+                      clearable={false}
+                      className="w-full!"
+                      value={String(draft.dnsListenPort)}
+                      onValueChange={(v) => updateDraft({ dnsListenPort: Number(v) || 53 })}
+                    />
+                  </div>
+                  <div className="flex min-w-0 flex-col gap-1.5">
+                    <span className="text-xs opacity-65">DNS 增强模式</span>
+                    <GlassTabs
+                      aria-label="DNS 增强模式"
+                      size="sm"
+                      value={draft.dnsEnhancedMode}
+                      onValueChange={(v) =>
+                        updateDraft({ dnsEnhancedMode: v as ProxyDnsEnhancedMode })
+                      }
+                      options={[
+                        { value: "fake-ip", label: "Fake-IP（推荐）" },
+                        { value: "redir-host", label: "Redir-Host" },
+                      ]}
+                    />
+                  </div>
+                  <div className="flex min-w-0 flex-col gap-1">
+                    <span className="text-xs opacity-65">Fake-IP 网段</span>
+                    <GlassInput
+                      size="sm"
+                      clearable={false}
+                      className="w-full!"
+                      value={draft.fakeIpRange}
+                      onValueChange={(v) => updateDraft({ fakeIpRange: v })}
+                    />
+                  </div>
+                  <div className="flex min-w-0 flex-col gap-1 sm:col-span-3 md:col-span-1">
+                    <span className="text-xs opacity-65">国内直连 DNS（逗号分隔）</span>
+                    <GlassInput
+                      size="sm"
+                      clearable={false}
+                      className="w-full!"
+                      value={directDnsText}
+                      onValueChange={(v) => {
+                        setDirectDnsText(v);
+                        setConfigDirty(true);
+                      }}
+                    />
+                  </div>
+                  <div className="flex min-w-0 flex-col gap-1 sm:col-span-3 md:col-span-2">
+                    <span className="text-xs opacity-65">海外加密上游 DNS（逗号分隔）</span>
+                    <GlassInput
+                      size="sm"
+                      clearable={false}
+                      className="w-full!"
+                      value={proxyDnsText}
+                      onValueChange={(v) => {
+                        setProxyDnsText(v);
+                        setConfigDirty(true);
+                      }}
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {/* 可视化控制面板 & External Controller */}
+              <div className="space-y-3 rounded-2xl border border-slate-900/10 bg-white/45 p-4 dark:border-white/10 dark:bg-white/[0.03]">
+                <h3 className="text-xs font-semibold opacity-75">
+                  可视化控制面板 (External Controller)
+                </h3>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-4">
+                  <div className="flex min-w-0 flex-col gap-1.5 sm:col-span-2">
+                    <span className="text-xs opacity-65">内置面板版本</span>
+                    <GlassTabs
+                      aria-label="面板版本"
+                      size="sm"
+                      value={draft.uiChoice}
+                      onValueChange={(v) => updateDraft({ uiChoice: v as ProxyUiChoice })}
+                      options={[
+                        { value: "zashboard", label: "Zashboard（推荐）" },
+                        { value: "metacubexd", label: "MetaCubeXD" },
+                      ]}
+                    />
+                  </div>
+                  <div className="flex min-w-0 flex-col gap-1">
+                    <span className="text-xs opacity-65">控制器端口</span>
+                    <GlassInput
+                      size="sm"
+                      clearable={false}
+                      className="w-full!"
+                      value={String(draft.externalControllerPort)}
+                      onValueChange={(v) =>
+                        updateDraft({ externalControllerPort: Number(v) || 9090 })
+                      }
+                    />
+                  </div>
+                  <div className="flex min-w-0 flex-col gap-1">
+                    <span className="text-xs opacity-65">访问密钥 (Secret)</span>
+                    <GlassInput
+                      size="sm"
+                      clearable={false}
+                      className="w-full!"
+                      value={draft.secret}
+                      onValueChange={(v) => updateDraft({ secret: v })}
+                      placeholder="留空表示无密钥"
+                    />
+                  </div>
+                </div>
+              </div>
+            </GlassCard>
+          ) : null}
+
+          {/* 视图三：分流规则与高级覆写 */}
+          {tab === "rules" ? (
+            <GlassCard className="flex flex-col gap-4 p-5">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-sm font-semibold">自定义分流规则与高级 YAML 覆写</h2>
+                  <p className="mt-0.5 text-xs opacity-60">
+                    自定义规则会插入到内置局域网/国内直连规则之前，优先匹配。
+                  </p>
+                </div>
+                <GlassButton
+                  size="sm"
+                  material="tinted"
+                  className="bg-sky-600 text-white"
+                  disabled={savingConfig || !configDirty}
+                  onClick={() => void handleSaveConfig()}
+                >
+                  {savingConfig ? "保存中…" : "保存配置"}
+                </GlassButton>
+              </div>
+
+              <div className="flex flex-col gap-1.5">
+                <span className="text-xs opacity-65">
+                  自定义前置规则（每行一条，支持 DOMAIN-SUFFIX / IP-CIDR 等标准语法）
+                </span>
+                <textarea
+                  rows={6}
+                  value={draft.customRulesText}
+                  onChange={(e) => updateDraft({ customRulesText: e.target.value })}
+                  placeholder={
+                    "DOMAIN-SUFFIX,openai.com,🚀 节点选择\nDOMAIN-SUFFIX,home.local,DIRECT"
+                  }
+                  className="w-full rounded-2xl border border-slate-900/12 bg-white/60 p-3 font-mono text-xs outline-none focus:border-sky-500 dark:border-white/15 dark:bg-white/8"
+                />
+              </div>
+
+              <div className="space-y-2.5 rounded-2xl border border-slate-900/10 bg-white/45 p-4 dark:border-white/10 dark:bg-white/[0.03]">
+                <GlassCheckbox
+                  size="sm"
+                  checked={draft.rawYamlOverrideEnabled}
+                  onChange={(v) => updateDraft({ rawYamlOverrideEnabled: v })}
+                  label="启用完整 YAML 覆写模式（勾选后将直接下发下方完整配置，忽略表单生成项）"
+                />
+                {draft.rawYamlOverrideEnabled ? (
+                  <textarea
+                    rows={12}
+                    value={draft.rawYamlOverride}
+                    onChange={(e) => updateDraft({ rawYamlOverride: e.target.value })}
+                    placeholder="粘贴完整的 Mihomo config.yaml 内容..."
+                    className="w-full rounded-2xl border border-slate-900/12 bg-white/60 p-3 font-mono text-xs outline-none focus:border-sky-500 dark:border-white/15 dark:bg-white/8"
+                  />
+                ) : null}
+              </div>
+            </GlassCard>
+          ) : null}
+
+          {/* 最近一次安装 / 下发执行结果 */}
+          {state?.lastDeploy ? (
+            <GlassCard className="flex flex-col gap-3 p-5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="text-sm font-semibold">最近一次节点执行结果</h2>
+                <span
+                  className={`rounded-full px-2.5 py-0.5 text-xs font-medium ${
+                    state.lastDeploy.overallOk
+                      ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                      : "bg-rose-500/15 text-rose-700 dark:text-rose-300"
+                  }`}
+                >
+                  {state.lastDeploy.overallOk ? "全部节点成功" : "部分节点失败"}
+                </span>
+              </div>
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                {state.lastDeploy.results.map((r) => (
+                  <div
+                    key={r.hostId}
+                    className="rounded-2xl border border-slate-900/10 bg-white/50 p-3.5 dark:border-white/10 dark:bg-white/[0.03]"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold">{r.hostName}</span>
+                      <span
+                        className={`text-[11px] font-medium ${
+                          r.ok
+                            ? "text-emerald-600 dark:text-emerald-300"
+                            : "text-rose-600 dark:text-rose-300"
+                        }`}
+                      >
+                        {r.ok ? "成功" : r.error || "失败"}
+                      </span>
+                    </div>
+                    <pre className="mt-2 max-h-36 overflow-auto rounded-xl bg-slate-950/88 p-2.5 font-mono text-[11px] leading-relaxed text-slate-200">
+                      {r.log}
+                    </pre>
+                  </div>
+                ))}
+              </div>
+            </GlassCard>
+          ) : null}
+        </>
+      )}
+
+      {/* 添加/编辑订阅源弹窗 */}
+      <DraggableGlassDialog
+        open={subDialogOpen}
+        onOpenChange={setSubDialogOpen}
+        title={editingSubId ? "编辑订阅源" : "添加代理订阅源"}
+        widthClassName="w-[min(92vw,38rem)]"
+        bodyClassName="space-y-3.5 px-5 py-4"
+        footer={
+          <div className="flex justify-end gap-2">
+            <GlassButton size="sm" onClick={() => setSubDialogOpen(false)}>
+              取消
+            </GlassButton>
+            <GlassButton
+              size="sm"
+              material="tinted"
+              className="bg-sky-600 text-white"
+              disabled={savingSub}
+              onClick={() => void handleSaveSub()}
+            >
+              {savingSub ? "保存中…" : "保存"}
+            </GlassButton>
+          </div>
+        }
+      >
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <div className="flex min-w-0 flex-col gap-1">
+            <span className="text-xs opacity-65">订阅名称 *</span>
+            <GlassInput
+              size="sm"
+              clearable={false}
+              className="w-full!"
+              value={subName}
+              onValueChange={setSubName}
+              placeholder="例如 主力机场"
+            />
+          </div>
+          <div className="flex min-w-0 flex-col gap-1">
+            <span className="text-xs opacity-65">自动更新周期（秒）</span>
+            <GlassInput
+              size="sm"
+              clearable={false}
+              className="w-full!"
+              value={subInterval}
+              onValueChange={setSubInterval}
+              placeholder="3600"
+            />
+          </div>
+          <div className="flex min-w-0 flex-col gap-1 sm:col-span-2">
+            <span className="text-xs opacity-65">订阅链接 (Clash/Mihomo YAML URL) *</span>
+            <GlassInput
+              size="sm"
+              clearable={false}
+              className="w-full!"
+              value={subUrl}
+              onValueChange={setSubUrl}
+              placeholder="https://example.com/api/v1/client/subscribe?token=..."
+            />
+          </div>
+          <div className="flex min-w-0 flex-col gap-1 sm:col-span-2">
+            <span className="text-xs opacity-65">延迟测速 URL</span>
+            <GlassInput
+              size="sm"
+              clearable={false}
+              className="w-full!"
+              value={subHealthUrl}
+              onValueChange={setSubHealthUrl}
+              placeholder="https://www.gstatic.com/generate_204"
+            />
+          </div>
+        </div>
+      </DraggableGlassDialog>
+
+      {/* YAML 配置预览弹窗 */}
+      <DraggableGlassDialog
+        open={previewYamlOpen}
+        onOpenChange={setPreviewYamlOpen}
+        title="Mihomo 配置预览 (/etc/mihomo/config.yaml)"
+        subtitle="下发前可检查生成的完整透明代理配置"
+        widthClassName="w-[min(92vw,46rem)]"
+        bodyClassName="px-5 py-4"
+      >
+        <pre className="max-h-[28rem] overflow-auto rounded-2xl border border-slate-900/10 bg-slate-950/90 p-4 font-mono text-[11.5px] leading-relaxed text-slate-200 dark:border-white/10">
+          {configYaml}
+        </pre>
+      </DraggableGlassDialog>
+
+      {/* Mihomo 可视化管理面板同域 iframe 弹窗 */}
+      <ServicePreviewDialog open={panelOpen} onOpenChange={setPanelOpen} target={panelTarget} />
+    </div>
+  );
+}
