@@ -30,5 +30,10 @@
     ".next/dev/types/**/*.ts",
     "**/*.mts"
   ],
-  "exclude": ["node_modules", "packages/liquid-glass/src", "packages/aceternity-ui/src"]
+  "exclude": [
+    "node_modules",
+    "packages/liquid-glass/src",
+    "packages/aceternity-ui/src",
+    "packages/magic-ui/src"
+  ]
 }

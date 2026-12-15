@@ -1,6 +1,8 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
 @source "../../packages/liquid-glass/src";
 @source "../../packages/aceternity-ui/src";
+@source "../../packages/magic-ui/src";
 
 :root {
   --background: #ffffff;
@@ -16,13 +18,11 @@
   --font-mono: var(--font-geist-mono);
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
-    --scrollbar-thumb: rgba(248, 250, 252, 0.2);
-    --scrollbar-thumb-hover: rgba(248, 250, 252, 0.38);
-  }
+:root.dark {
+  --background: #0a0a0a;
+  --foreground: #ededed;
+  --scrollbar-thumb: rgba(248, 250, 252, 0.2);
+  --scrollbar-thumb-hover: rgba(248, 250, 252, 0.38);
 }
 
 html,

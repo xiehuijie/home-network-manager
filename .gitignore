@@ -19,6 +19,7 @@ node_modules/
 
 # production
 /build
+/app.tar
 
 # misc
 .DS_Store
@@ -44,6 +45,7 @@ next-env.d.ts
 # generated third-party workspace sources
 /packages/liquid-glass/src/
 /packages/aceternity-ui/src/
+/packages/magic-ui/src/
 
 # local runtime data (encrypted SSH hosts config, etc.)
 /data/

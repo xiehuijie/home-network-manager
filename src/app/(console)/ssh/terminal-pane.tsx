@@ -16,14 +16,17 @@ type TerminalPaneProps = {
     status: SshTerminalSessionInfo["status"],
     message?: string,
   ) => void;
+  onOutput?: (sessionId: string) => void;
 };
 
-export function TerminalPane({ session, visible, onStatusChange }: TerminalPaneProps) {
+export function TerminalPane({ session, visible, onStatusChange, onOutput }: TerminalPaneProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const fitAddonRef = useRef<FitAddon | null>(null);
   const terminalRef = useRef<Terminal | null>(null);
   const statusCallbackRef = useRef(onStatusChange);
   statusCallbackRef.current = onStatusChange;
+  const outputCallbackRef = useRef(onOutput);
+  outputCallbackRef.current = onOutput;
 
   useEffect(() => {
     const container = containerRef.current;
@@ -124,6 +127,7 @@ export function TerminalPane({ session, visible, onStatusChange }: TerminalPaneP
       const payload = JSON.parse((evt as MessageEvent<string>).data) as { data?: string };
       if (payload.data) {
         terminal.write(payload.data);
+        outputCallbackRef.current?.(session.id);
       }
     });
 

@@ -8,6 +8,7 @@ export default defineConfig({
     ignorePatterns: [
       "packages/liquid-glass/src/**",
       "packages/aceternity-ui/src/**",
+      "packages/magic-ui/src/**",
       "**/node_modules/**",
     ],
   },
@@ -15,6 +16,7 @@ export default defineConfig({
     ignorePatterns: [
       "packages/liquid-glass/src/**",
       "packages/aceternity-ui/src/**",
+      "packages/magic-ui/src/**",
       "**/node_modules/**",
     ],
     jsPlugins: [{ name: "vite-plus", specifier: "vite-plus/oxlint-plugin" }],

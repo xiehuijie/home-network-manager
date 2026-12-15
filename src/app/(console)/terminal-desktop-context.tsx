@@ -5,27 +5,78 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type ReactNode,
 } from "react";
 import { createPortal } from "react-dom";
 
+import type { SoftwareTaskInfo } from "@/lib/software/task-manager";
+import type { SoftwareActionKind } from "@/lib/software/types";
 import type { SshHostPublic, SshTerminalSessionInfo } from "@/lib/ssh/types";
 
+import type { FloatingWindowRect, FloatingWindowStatus } from "./components/floating-window-frame";
+import { TaskOutputWindow, type TaskWindowState } from "./components/task-output-window";
 import { TerminalWindow, type TerminalWindowState } from "./ssh/terminal-window";
+
+/**
+ * 注册到 Dock 栏的统一窗口摘要：
+ * 任何类型的桌面浮动窗口（终端、软件包任务、未来的日志追踪器等）都可通过此结构向 Dock 栏注册自身状态。
+ */
+export type DockWindowEntry = {
+  id: string;
+  kind: "terminal" | "task";
+  title: string;
+  status: FloatingWindowStatus;
+  minimized: boolean;
+  focused: boolean;
+  /** 终端在非聚焦/最小化期间是否收到了新的未读输出 */
+  hasUnreadOutput: boolean;
+};
+
+export type LaunchPackageTaskInput =
+  | {
+      kind: "software";
+      hostId: string;
+      hostName: string;
+      title: string;
+      softwareId: string;
+      action: SoftwareActionKind;
+      onFinished?: (ok: boolean) => void;
+    }
+  | {
+      kind: "system";
+      hostId: string;
+      hostName: string;
+      title: string;
+      actionId: string;
+      onFinished?: (ok: boolean) => void;
+    }
+  | {
+      kind: "system-pkg";
+      hostId: string;
+      hostName: string;
+      title: string;
+      packageName: string;
+      onFinished?: (ok: boolean) => void;
+    };
 
 type TerminalDesktopContextValue = {
   windows: TerminalWindowState[];
+  taskWindows: TaskWindowState[];
+  dockWindows: DockWindowEntry[];
   focusedId: string | null;
   openingHostId: string | null;
   lastError: string | null;
   clearError: () => void;
   openHostTerminal: (host: SshHostPublic) => Promise<boolean>;
-  focusWindow: (sessionId: string) => void;
-  toggleMinimize: (sessionId: string) => void;
-  toggleMaximize: (sessionId: string) => void;
+  launchPackageTask: (input: LaunchPackageTaskInput) => void;
+  focusWindow: (windowId: string) => void;
+  toggleMinimize: (windowId: string) => void;
+  toggleMaximize: (windowId: string) => void;
   closeSession: (sessionId: string) => Promise<void>;
+  closeTaskWindow: (taskId: string) => void;
   removeHostSessionsLocally: (hostId: string) => void;
   refreshSessions: () => Promise<void>;
   registerHosts: (hosts: SshHostPublic[]) => void;
@@ -33,7 +84,9 @@ type TerminalDesktopContextValue = {
 
 const TerminalDesktopContext = createContext<TerminalDesktopContextValue | null>(null);
 
-function computeDefaultRect(index: number) {
+function computeDefaultRect(
+  index: number,
+): Omit<FloatingWindowRect, "zIndex" | "minimized" | "maximized"> {
   const vw = typeof window !== "undefined" ? window.innerWidth : 1280;
   const vh = typeof window !== "undefined" ? window.innerHeight : 800;
   const width = Math.min(820, Math.max(480, vw - 96));
@@ -51,11 +104,188 @@ function computeDefaultRect(index: number) {
 
 export function TerminalDesktopProvider({ children }: { children: ReactNode }) {
   const [windows, setWindows] = useState<TerminalWindowState[]>([]);
+  const [taskWindows, setTaskWindows] = useState<TaskWindowState[]>([]);
   const [focusedId, setFocusedId] = useState<string | null>(null);
   const [openingHostId, setOpeningHostId] = useState<string | null>(null);
   const [lastError, setLastError] = useState<string | null>(null);
   const [hostsMap, setHostsMap] = useState<Map<string, SshHostPublic>>(() => new Map());
+  const [unreadIds, setUnreadIds] = useState<Set<string>>(() => new Set());
+  const focusedIdRef = useRef<string | null>(null);
+  focusedIdRef.current = focusedId;
+  const windowsRef = useRef<TerminalWindowState[]>(windows);
+  windowsRef.current = windows;
   const zCounterRef = useRef(50);
+  const taskStreamsRef = useRef<Map<string, EventSource>>(new Map());
+  const taskCallbacksRef = useRef<Map<string, (ok: boolean) => void>>(new Map());
+
+  const closeTaskStream = useCallback((taskId: string) => {
+    const es = taskStreamsRef.current.get(taskId);
+    if (es) {
+      es.close();
+      taskStreamsRef.current.delete(taskId);
+    }
+  }, []);
+
+  const attachTaskStream = useCallback(
+    (taskId: string) => {
+      if (typeof window === "undefined" || taskStreamsRef.current.has(taskId)) return;
+
+      const es = new EventSource(`/api/software/tasks/${taskId}/stream`);
+      taskStreamsRef.current.set(taskId, es);
+
+      es.addEventListener("snapshot", (event) => {
+        try {
+          const parsed = JSON.parse((event as MessageEvent<string>).data) as {
+            task?: SoftwareTaskInfo;
+          };
+          const snap = parsed.task;
+          if (!snap) return;
+          setTaskWindows((prev) =>
+            prev.map((t) =>
+              t.id === taskId
+                ? {
+                    ...t,
+                    status: snap.status,
+                    output: snap.output,
+                    exitCode: snap.exitCode,
+                    finishedAt: snap.finishedAt,
+                  }
+                : t,
+            ),
+          );
+        } catch {
+          // ignore malformed payload
+        }
+      });
+
+      es.addEventListener("output", (event) => {
+        try {
+          const parsed = JSON.parse((event as MessageEvent<string>).data) as { data?: string };
+          if (!parsed.data) return;
+          const chunk = parsed.data;
+          setTaskWindows((prev) =>
+            prev.map((t) => (t.id === taskId ? { ...t, output: t.output + chunk } : t)),
+          );
+        } catch {
+          // ignore
+        }
+      });
+
+      es.addEventListener("done", (event) => {
+        let taskOk = false;
+        let finalExitCode: number | null = null;
+        try {
+          const parsed = JSON.parse((event as MessageEvent<string>).data) as {
+            ok?: boolean;
+            exitCode?: number | null;
+          };
+          taskOk = Boolean(parsed.ok);
+          finalExitCode = parsed.exitCode ?? (taskOk ? 0 : 1);
+        } catch {
+          taskOk = false;
+          finalExitCode = 1;
+        }
+
+        setTaskWindows((prev) =>
+          prev.map((t) =>
+            t.id === taskId
+              ? {
+                  ...t,
+                  status: taskOk ? "success" : "error",
+                  exitCode: finalExitCode,
+                  finishedAt: Date.now(),
+                }
+              : t,
+          ),
+        );
+
+        closeTaskStream(taskId);
+        const cb = taskCallbacksRef.current.get(taskId);
+        if (cb) {
+          taskCallbacksRef.current.delete(taskId);
+          cb(taskOk);
+        }
+      });
+
+      es.onerror = () => {
+        // EventSource 在连接中断时会自动重试；若已关闭则清理句柄
+        if (es.readyState === EventSource.CLOSED) {
+          taskStreamsRef.current.delete(taskId);
+        }
+      };
+    },
+    [closeTaskStream],
+  );
+
+  const mergeTasks = useCallback(
+    (tasks: SoftwareTaskInfo[]) => {
+      setTaskWindows((prev) => {
+        const prevMap = new Map(prev.map((t) => [t.id, t]));
+        const next: TaskWindowState[] = [];
+
+        tasks.forEach((task, idx) => {
+          const existing = prevMap.get(task.id);
+          if (existing) {
+            next.push({
+              ...existing,
+              status: task.status,
+              exitCode: task.exitCode,
+              finishedAt: task.finishedAt,
+              // 若本地尚未建立流或任务已结束，同步后端完整输出
+              output:
+                task.output.length >= existing.output.length || task.status !== "running"
+                  ? task.output
+                  : existing.output,
+            });
+          } else {
+            zCounterRef.current += 1;
+            const rect = computeDefaultRect(idx);
+            next.push({
+              id: task.id,
+              hostId: task.hostId,
+              hostName: task.hostName,
+              title: task.title,
+              status: task.status,
+              output: task.output,
+              exitCode: task.exitCode,
+              startedAt: task.startedAt,
+              finishedAt: task.finishedAt,
+              ...rect,
+              zIndex: zCounterRef.current,
+              minimized: false,
+              maximized: false,
+            });
+          }
+        });
+
+        return next;
+      });
+
+      for (const task of tasks) {
+        if (task.status === "running") {
+          attachTaskStream(task.id);
+        } else {
+          closeTaskStream(task.id);
+        }
+      }
+    },
+    [attachTaskStream, closeTaskStream],
+  );
+
+  const refreshTasks = useCallback(async () => {
+    try {
+      const res = await fetch("/api/software/tasks");
+      const data = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        tasks?: SoftwareTaskInfo[];
+      } | null;
+      if (data?.ok && Array.isArray(data.tasks)) {
+        mergeTasks(data.tasks);
+      }
+    } catch {
+      // ignore
+    }
+  }, [mergeTasks]);
 
   const mergeSessions = useCallback((sessions: SshTerminalSessionInfo[]) => {
     setWindows((prev) => {
@@ -100,111 +330,294 @@ export function TerminalDesktopProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     void refreshSessions();
-  }, [refreshSessions]);
+    void refreshTasks();
+  }, [refreshSessions, refreshTasks]);
+
+  useEffect(() => {
+    const syncOnFocus = () => {
+      if (document.visibilityState === "visible") {
+        void refreshTasks();
+      }
+    };
+    window.addEventListener("focus", syncOnFocus);
+    document.addEventListener("visibilitychange", syncOnFocus);
+    return () => {
+      window.removeEventListener("focus", syncOnFocus);
+      document.removeEventListener("visibilitychange", syncOnFocus);
+    };
+  }, [refreshTasks]);
+
+  useEffect(() => {
+    const streams = taskStreamsRef.current;
+    return () => {
+      for (const es of streams.values()) {
+        es.close();
+      }
+      streams.clear();
+    };
+  }, []);
 
   const registerHosts = useCallback((hosts: SshHostPublic[]) => {
     setHostsMap(new Map(hosts.map((h) => [h.id, h])));
   }, []);
 
-  const openHostTerminal = useCallback(async (host: SshHostPublic): Promise<boolean> => {
-    setOpeningHostId(host.id);
-    setLastError(null);
-    try {
-      const response = await fetch("/api/ssh/sessions", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ hostId: host.id, cols: 120, rows: 32 }),
-      });
-      const data = (await response.json().catch(() => null)) as {
-        ok?: boolean;
-        session?: SshTerminalSessionInfo;
-        error?: string;
-      } | null;
+  const openHostTerminal = useCallback(
+    async (host: SshHostPublic): Promise<boolean> => {
+      setOpeningHostId(host.id);
+      setLastError(null);
+      try {
+        const response = await fetch("/api/ssh/sessions", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ hostId: host.id, cols: 120, rows: 32 }),
+        });
+        const data = (await response.json().catch(() => null)) as {
+          ok?: boolean;
+          session?: SshTerminalSessionInfo;
+          error?: string;
+        } | null;
 
-      if (!response.ok || !data?.ok || !data.session) {
-        setLastError(data?.error ?? `无法连接到 ${host.name}。`);
+        if (!response.ok || !data?.ok || !data.session) {
+          setLastError(data?.error ?? `无法连接到 ${host.name}。`);
+          return false;
+        }
+
+        const newSession = data.session;
+        zCounterRef.current += 1;
+        const nextZ = zCounterRef.current;
+
+        setWindows((prev) => {
+          const rect = computeDefaultRect(prev.length + taskWindows.length);
+          return [
+            ...prev,
+            {
+              session: newSession,
+              ...rect,
+              zIndex: nextZ,
+              minimized: false,
+              maximized: false,
+            },
+          ];
+        });
+        setFocusedId(newSession.id);
+        return true;
+      } catch {
+        setLastError("创建 SSH 终端会话失败，请检查网络连接。");
         return false;
+      } finally {
+        setOpeningHostId(null);
       }
+    },
+    [taskWindows.length],
+  );
 
-      const newSession = data.session;
+  const launchPackageTask = useCallback(
+    (input: LaunchPackageTaskInput) => {
+      setLastError(null);
+      void (async () => {
+        try {
+          const payload =
+            input.kind === "software"
+              ? {
+                  kind: "software",
+                  hostId: input.hostId,
+                  hostName: input.hostName,
+                  title: input.title,
+                  softwareId: input.softwareId,
+                  action: input.action,
+                }
+              : input.kind === "system-pkg"
+                ? {
+                    kind: "system-pkg",
+                    hostId: input.hostId,
+                    hostName: input.hostName,
+                    title: input.title,
+                    packageName: input.packageName,
+                  }
+                : {
+                    kind: "system",
+                    hostId: input.hostId,
+                    hostName: input.hostName,
+                    title: input.title,
+                    actionId: input.actionId,
+                  };
+
+          const response = await fetch("/api/software/tasks", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          });
+          const data = (await response.json().catch(() => null)) as {
+            ok?: boolean;
+            task?: SoftwareTaskInfo;
+            error?: string;
+          } | null;
+
+          if (!response.ok || !data?.ok || !data.task) {
+            setLastError(data?.error ?? `启动任务「${input.title}」失败。`);
+            input.onFinished?.(false);
+            return;
+          }
+
+          const task = data.task;
+          zCounterRef.current += 1;
+          const nextZ = zCounterRef.current;
+          const rect = computeDefaultRect(windows.length + taskWindows.length);
+
+          if (input.onFinished) {
+            taskCallbacksRef.current.set(task.id, input.onFinished);
+          }
+
+          setTaskWindows((prev) => [
+            ...prev.filter((t) => t.id !== task.id),
+            {
+              id: task.id,
+              hostId: task.hostId,
+              hostName: task.hostName,
+              title: task.title,
+              status: task.status,
+              output: task.output,
+              exitCode: task.exitCode,
+              startedAt: task.startedAt,
+              finishedAt: task.finishedAt,
+              ...rect,
+              zIndex: nextZ,
+              minimized: false,
+              maximized: false,
+            },
+          ]);
+          setFocusedId(task.id);
+          attachTaskStream(task.id);
+        } catch {
+          setLastError(`启动任务「${input.title}」失败，请检查网络连接。`);
+          input.onFinished?.(false);
+        }
+      })();
+    },
+    [attachTaskStream, taskWindows.length, windows.length],
+  );
+
+  const clearUnread = useCallback((windowId: string) => {
+    setUnreadIds((prev) => {
+      if (!prev.has(windowId)) return prev;
+      const next = new Set(prev);
+      next.delete(windowId);
+      return next;
+    });
+  }, []);
+
+  const handleSessionOutput = useCallback((sessionId: string) => {
+    const win = windowsRef.current.find((w) => w.session.id === sessionId);
+    const isVisibleAndFocused = Boolean(
+      win && !win.minimized && focusedIdRef.current === sessionId,
+    );
+    if (isVisibleAndFocused) return;
+    setUnreadIds((prev) => {
+      if (prev.has(sessionId)) return prev;
+      const next = new Set(prev);
+      next.add(sessionId);
+      return next;
+    });
+  }, []);
+
+  const focusWindow = useCallback(
+    (windowId: string) => {
       zCounterRef.current += 1;
       const nextZ = zCounterRef.current;
-
-      setWindows((prev) => {
-        const rect = computeDefaultRect(prev.length);
-        return [
-          ...prev,
-          {
-            session: newSession,
-            ...rect,
-            zIndex: nextZ,
-            minimized: false,
-            maximized: false,
-          },
-        ];
-      });
-      setFocusedId(newSession.id);
-      return true;
-    } catch {
-      setLastError("创建 SSH 终端会话失败，请检查网络连接。");
-      return false;
-    } finally {
-      setOpeningHostId(null);
-    }
-  }, []);
-
-  const focusWindow = useCallback((sessionId: string) => {
-    zCounterRef.current += 1;
-    const nextZ = zCounterRef.current;
-    setFocusedId(sessionId);
-    setWindows((prev) =>
-      prev.map((w) => (w.session.id === sessionId ? { ...w, zIndex: nextZ, minimized: false } : w)),
-    );
-  }, []);
+      setFocusedId(windowId);
+      clearUnread(windowId);
+      setWindows((prev) =>
+        prev.map((w) =>
+          w.session.id === windowId ? { ...w, zIndex: nextZ, minimized: false } : w,
+        ),
+      );
+      setTaskWindows((prev) =>
+        prev.map((t) => (t.id === windowId ? { ...t, zIndex: nextZ, minimized: false } : t)),
+      );
+    },
+    [clearUnread],
+  );
 
   const updateRect = useCallback(
     (
-      sessionId: string,
-      patch: Partial<Pick<TerminalWindowState, "x" | "y" | "width" | "height">>,
+      windowId: string,
+      patch: Partial<Pick<FloatingWindowRect, "x" | "y" | "width" | "height">>,
     ) => {
-      setWindows((prev) => prev.map((w) => (w.session.id === sessionId ? { ...w, ...patch } : w)));
+      setWindows((prev) => prev.map((w) => (w.session.id === windowId ? { ...w, ...patch } : w)));
+      setTaskWindows((prev) => prev.map((t) => (t.id === windowId ? { ...t, ...patch } : t)));
     },
     [],
   );
 
-  const toggleMinimize = useCallback((sessionId: string) => {
-    setWindows((prev) =>
-      prev.map((w) => {
-        if (w.session.id !== sessionId) return w;
-        const nextMinimized = !w.minimized;
-        if (!nextMinimized) {
-          zCounterRef.current += 1;
-          setFocusedId(sessionId);
-          return { ...w, minimized: false, zIndex: zCounterRef.current };
-        }
-        return { ...w, minimized: true };
-      }),
-    );
-  }, []);
+  const toggleMinimize = useCallback(
+    (windowId: string) => {
+      setWindows((prev) =>
+        prev.map((w) => {
+          if (w.session.id !== windowId) return w;
+          const nextMinimized = !w.minimized;
+          if (!nextMinimized) {
+            zCounterRef.current += 1;
+            setFocusedId(windowId);
+            clearUnread(windowId);
+            return { ...w, minimized: false, zIndex: zCounterRef.current };
+          }
+          return { ...w, minimized: true };
+        }),
+      );
+      setTaskWindows((prev) =>
+        prev.map((t) => {
+          if (t.id !== windowId) return t;
+          const nextMinimized = !t.minimized;
+          if (!nextMinimized) {
+            zCounterRef.current += 1;
+            setFocusedId(windowId);
+            return { ...t, minimized: false, zIndex: zCounterRef.current };
+          }
+          return { ...t, minimized: true };
+        }),
+      );
+    },
+    [clearUnread],
+  );
 
-  const toggleMaximize = useCallback((sessionId: string) => {
+  const toggleMaximize = useCallback((windowId: string) => {
     zCounterRef.current += 1;
     const nextZ = zCounterRef.current;
-    setFocusedId(sessionId);
+    setFocusedId(windowId);
     setWindows((prev) =>
       prev.map((w) =>
-        w.session.id === sessionId
+        w.session.id === windowId
           ? { ...w, maximized: !w.maximized, minimized: false, zIndex: nextZ }
           : w,
       ),
     );
+    setTaskWindows((prev) =>
+      prev.map((t) =>
+        t.id === windowId ? { ...t, maximized: !t.maximized, minimized: false, zIndex: nextZ } : t,
+      ),
+    );
   }, []);
 
-  const closeSession = useCallback(async (sessionId: string) => {
-    setWindows((prev) => prev.filter((w) => w.session.id !== sessionId));
-    setFocusedId((curr) => (curr === sessionId ? null : curr));
-    await fetch(`/api/ssh/sessions/${sessionId}`, { method: "DELETE" }).catch(() => {});
-  }, []);
+  const closeSession = useCallback(
+    async (sessionId: string) => {
+      clearUnread(sessionId);
+      setWindows((prev) => prev.filter((w) => w.session.id !== sessionId));
+      setFocusedId((curr) => (curr === sessionId ? null : curr));
+      await fetch(`/api/ssh/sessions/${sessionId}`, { method: "DELETE" }).catch(() => {});
+    },
+    [clearUnread],
+  );
+
+  const closeTaskWindow = useCallback(
+    (taskId: string) => {
+      closeTaskStream(taskId);
+      taskCallbacksRef.current.delete(taskId);
+      setTaskWindows((prev) => prev.filter((t) => !(t.id === taskId && t.status !== "running")));
+      setFocusedId((curr) => (curr === taskId ? null : curr));
+      void fetch(`/api/software/tasks/${taskId}`, { method: "DELETE" }).catch(() => {});
+    },
+    [closeTaskStream],
+  );
 
   const removeHostSessionsLocally = useCallback((hostId: string) => {
     setWindows((prev) => prev.filter((w) => w.session.hostId !== hostId));
@@ -225,21 +638,56 @@ export function TerminalDesktopProvider({ children }: { children: ReactNode }) {
 
   const clearError = useCallback(() => setLastError(null), []);
 
+  const dockWindows = useMemo<DockWindowEntry[]>(() => {
+    const termEntries: DockWindowEntry[] = windows.map((w, idx) => ({
+      id: w.session.id,
+      kind: "terminal",
+      title: `#${idx + 1} ${w.session.hostName}`,
+      status:
+        w.session.status === "ready"
+          ? "ready"
+          : w.session.status === "closed"
+            ? "closed"
+            : w.session.status === "error"
+              ? "error"
+              : "running",
+      minimized: w.minimized,
+      focused: !w.minimized && focusedId === w.session.id,
+      hasUnreadOutput: unreadIds.has(w.session.id),
+    }));
+
+    const taskEntries: DockWindowEntry[] = taskWindows.map((t) => ({
+      id: t.id,
+      kind: "task",
+      title: t.title,
+      status: t.status,
+      minimized: t.minimized,
+      focused: !t.minimized && focusedId === t.id,
+      hasUnreadOutput: false,
+    }));
+
+    return [...termEntries, ...taskEntries];
+  }, [windows, taskWindows, focusedId, unreadIds]);
+
   const portalTarget = typeof document !== "undefined" ? document.body : null;
 
   return (
     <TerminalDesktopContext.Provider
       value={{
         windows,
+        taskWindows,
+        dockWindows,
         focusedId,
         openingHostId,
         lastError,
         clearError,
         openHostTerminal,
+        launchPackageTask,
         focusWindow,
         toggleMinimize,
         toggleMaximize,
         closeSession,
+        closeTaskWindow,
         removeHostSessionsLocally,
         refreshSessions,
         registerHosts,
@@ -247,8 +695,7 @@ export function TerminalDesktopProvider({ children }: { children: ReactNode }) {
     >
       {children}
 
-      {/* 使用 Portal 直接挂载到 document.body，彻底规避祖先 transform 动画导致 fixed 最大化偏移的问题 */}
-      {portalTarget && windows.length > 0
+      {portalTarget && (windows.length > 0 || taskWindows.length > 0)
         ? createPortal(
             <>
               {windows.map((win) => {
@@ -267,9 +714,23 @@ export function TerminalDesktopProvider({ children }: { children: ReactNode }) {
                     }
                     onClose={(id) => void closeSession(id)}
                     onStatusChange={handleStatusChange}
+                    onOutput={handleSessionOutput}
                   />
                 );
               })}
+
+              {taskWindows.map((task) => (
+                <TaskOutputWindow
+                  key={task.id}
+                  win={task}
+                  isFocused={focusedId === task.id}
+                  onFocus={focusWindow}
+                  onUpdateRect={updateRect}
+                  onToggleMinimize={toggleMinimize}
+                  onToggleMaximize={toggleMaximize}
+                  onClose={closeTaskWindow}
+                />
+              ))}
             </>,
             portalTarget,
           )
