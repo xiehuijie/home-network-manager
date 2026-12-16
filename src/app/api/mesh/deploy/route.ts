@@ -1,7 +1,9 @@
 import { NextResponse } from "next/server";
 
+import { startDeployJob } from "@/lib/deploy/deploy-job-manager";
 import { buildMeshApiPayload } from "@/lib/mesh/config-builder";
 import { deployMeshConfig } from "@/lib/mesh/service";
+import { readMeshWorkspace } from "@/lib/mesh/store";
 import { getServerSession } from "@/lib/session";
 
 export const runtime = "nodejs";
@@ -23,13 +25,30 @@ export async function POST(request: Request) {
     // ignore
   }
 
-  try {
-    const state = await deployMeshConfig(hostIds);
-    return NextResponse.json({ ok: true, state, ...buildMeshApiPayload(state) });
-  } catch (err) {
+  const current = readMeshWorkspace();
+  if (current.nodes.length === 0) {
     return NextResponse.json(
-      { ok: false, error: err instanceof Error ? err.message : "下发组网配置失败。" },
+      { ok: false, error: "请先选择并配置组网节点后再下发。" },
       { status: 400 },
     );
   }
+
+  const { alreadyRunning } = startDeployJob("mesh", async () => {
+    const nextState = await deployMeshConfig(hostIds);
+    const overallOk = Boolean(nextState.lastDeploy?.overallOk);
+    return {
+      ok: overallOk,
+      summary: overallOk
+        ? "已将 WireGuard 配置下发至全部节点并启动隧道。"
+        : "部分节点下发失败，请查看页面底部的下发日志。",
+    };
+  });
+
+  const latest = readMeshWorkspace();
+  return NextResponse.json({
+    ok: true,
+    alreadyRunning,
+    state: latest,
+    ...buildMeshApiPayload(latest),
+  });
 }

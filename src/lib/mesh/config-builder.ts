@@ -1,3 +1,4 @@
+import { getDeployJobState } from "../deploy/deploy-job-manager";
 import type {
   MeshClientConfig,
   MeshGlobalConfig,
@@ -387,5 +388,12 @@ export function buildMeshApiPayload(state: {
     : null;
   const routeHints = buildRouterStaticRouteHints(state.global, state.roaming, state.nodes);
 
-  return { nodeConfigs, roamingHubConfig, routeHints };
+  return {
+    nodeConfigs,
+    roamingHubConfig,
+    routeHints,
+    deployJob: getDeployJobState("mesh"),
+    verifyJob: getDeployJobState("mesh:verify"),
+    testJob: getDeployJobState("mesh:test"),
+  };
 }

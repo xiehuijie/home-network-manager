@@ -4,7 +4,9 @@ import { GlassButton, GlassCard, GlassTabs } from "@home-network/liquid-glass";
 import { Checkbox as GlassCheckbox } from "@home-network/liquid-glass/controls/Checkbox";
 import { GlassInput } from "@home-network/liquid-glass/glass-input";
 import { GlassSelect } from "@home-network/liquid-glass/glass-select";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+
+import type { DeployJobState } from "@/lib/deploy/deploy-job-manager";
 
 import type {
   DnsProviderId,
@@ -19,6 +21,7 @@ import type {
 import type { SshHostPublic } from "@/lib/ssh/types";
 
 import { DraggableGlassDialog } from "../components/draggable-glass-dialog";
+import { useTerminalDesktop } from "../terminal-desktop-context";
 import { TrafficPanel } from "./traffic-panel";
 
 type ServicesPublicState = {
@@ -52,7 +55,10 @@ export function ServicesView() {
   const [selectedHostIds, setSelectedHostIds] = useState<string[]>([]);
   const [savingHosts, setSavingHosts] = useState(false);
   const [verifyingHosts, setVerifyingHosts] = useState(false);
-  const [deploying, setDeploying] = useState(false);
+  const [deployJob, setDeployJob] = useState<DeployJobState | null>(null);
+  const [verifyJob, setVerifyJob] = useState<DeployJobState | null>(null);
+  const lastFinishedJobIdsRef = useRef<Record<string, string | null>>({});
+  const { launchPackageTask, taskWindows } = useTerminalDesktop();
   const [previewOpen, setPreviewOpen] = useState(false);
   const [previewKind, setPreviewKind] = useState<"http" | "stream">("http");
 
@@ -105,13 +111,39 @@ export function ServicesView() {
   const [issuingCertId, setIssuingCertId] = useState<string | null>(null);
 
   const applyPayload = useCallback(
-    (data: { state?: ServicesPublicState; httpConfig?: string; streamConfig?: string }) => {
+    (
+      data: {
+        state?: ServicesPublicState;
+        httpConfig?: string;
+        streamConfig?: string;
+        deployJob?: DeployJobState;
+        verifyJob?: DeployJobState;
+      },
+      options?: { silentFinishNotice?: boolean },
+    ) => {
       if (data.state) {
         setState(data.state);
         setSelectedHostIds(data.state.targetHostIds);
       }
       if (typeof data.httpConfig === "string") setHttpConfig(data.httpConfig);
       if (typeof data.streamConfig === "string") setStreamConfig(data.streamConfig);
+
+      const syncJob = (key: "deploy" | "verify", job?: DeployJobState) => {
+        if (!job) return;
+        if (key === "deploy") setDeployJob(job);
+        else setVerifyJob(job);
+        if (job.status !== "running" && job.jobId) {
+          const isNewFinish = lastFinishedJobIdsRef.current[key] !== job.jobId;
+          lastFinishedJobIdsRef.current[key] = job.jobId;
+          if (isNewFinish && !options?.silentFinishNotice) {
+            if (job.error) setError(job.error);
+            else if (job.summary) setNotice(job.summary);
+          }
+        }
+      };
+
+      syncJob("deploy", data.deployJob);
+      syncJob("verify", data.verifyJob);
     },
     [],
   );
@@ -143,7 +175,7 @@ export function ServicesView() {
         }
       }
       if (svcJson?.ok && svcJson.state) {
-        applyPayload(svcJson);
+        applyPayload(svcJson, { silentFinishNotice: true });
       } else if (svcJson?.error) {
         setError(svcJson.error);
       }
@@ -207,6 +239,7 @@ export function ServicesView() {
     }
 
     if (runVerify && selectedHostIds.length > 0) {
+      if (isVerifyRunning) return true;
       setVerifyingHosts(true);
       try {
         const res = await fetch("/api/services/verify", {
@@ -216,23 +249,23 @@ export function ServicesView() {
         });
         const data = (await res.json().catch(() => null)) as {
           ok?: boolean;
+          alreadyRunning?: boolean;
           state?: ServicesPublicState;
           httpConfig?: string;
           streamConfig?: string;
-          capabilities?: Record<string, NginxHostCapability>;
+          deployJob?: DeployJobState;
+          verifyJob?: DeployJobState;
           error?: string;
         } | null;
         if (!res.ok || !data?.ok) {
           setError(data?.error ?? "检测目标主机 Nginx 环境失败。");
           return false;
         }
-        applyPayload(data);
-        const caps = Object.values(data.capabilities ?? {});
-        const readyCount = caps.filter((c) => c.ok).length;
+        applyPayload(data, { silentFinishNotice: true });
         setNotice(
-          readyCount === caps.length
-            ? `Nginx 环境检测完成：全部 ${readyCount} 台目标节点均满足要求。`
-            : `Nginx 环境检测完成：${readyCount}/${caps.length} 台就绪，请检查存在缺项的节点。`,
+          data.alreadyRunning
+            ? "后端正在检测目标节点 Nginx 环境，已同步当前进度…"
+            : "已启动后台环境检测，正在探测各节点 Nginx 状态（刷新页面不中断）…",
         );
       } finally {
         setVerifyingHosts(false);
@@ -243,41 +276,27 @@ export function ServicesView() {
   };
 
   const handleDeployAll = async () => {
+    if (isDeployRunning) return;
     if (hostsChanged) {
       const ok = await handleSaveTargetHosts();
       if (!ok) return;
     }
-    setDeploying(true);
     setError(null);
     setNotice(null);
-    try {
-      const res = await fetch("/api/services/deploy", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ hostIds: selectedHostIds }),
-      });
-      const data = (await res.json().catch(() => null)) as {
-        ok?: boolean;
-        state?: ServicesPublicState;
-        httpConfig?: string;
-        streamConfig?: string;
-        error?: string;
-      } | null;
-      if (!res.ok || !data?.ok || !data.state) {
-        setError(data?.error ?? "下发 Nginx 配置失败。");
-        return;
-      }
-      applyPayload(data);
-      setNotice(
-        data.state.lastDeploy?.overallOk
-          ? "已将全局 Nginx 反向代理、端口转发及 SSL 证书推送至全部选定主机并重载生效。"
-          : "部分节点下发失败，请查看页面底部日志。",
-      );
-    } catch {
-      setError("下发配置时发生网络错误。");
-    } finally {
-      setDeploying(false);
-    }
+    launchPackageTask({
+      kind: "services-deploy",
+      hostName: "Nginx 服务网关",
+      title: `下发 Nginx 服务配置 (${selectedHostIds.length} 节点)`,
+      hostIds: selectedHostIds,
+      onFinished: (ok) => {
+        void loadAll();
+        setNotice(
+          ok
+            ? "已将全局 Nginx 反向代理、端口转发及 SSL 证书推送至全部选定主机并重载生效。"
+            : "部分节点下发失败，请在任务终端窗口中查看详细日志。",
+        );
+      },
+    });
   };
 
   // ------------- 反向代理弹窗操作 -------------
@@ -550,7 +569,7 @@ export function ServicesView() {
         return;
       }
       applyPayload(data);
-      setNotice(`证书「${cert.name}」签发成功！点击「一键下发」同步到所有选定 Nginx 节点。`);
+      setNotice(`已提交「${cert.name}」后台签发任务，正在执行 ACME DNS-01 校验（刷新页面不中断）…`);
     } finally {
       setIssuingCertId(null);
     }
@@ -574,6 +593,46 @@ export function ServicesView() {
   const streams = state?.streams ?? [];
   const certs = state?.certificates ?? [];
   const capabilities = state?.capabilities ?? {};
+
+  const hasIssuingCerts = useMemo(() => certs.some((c) => c.status === "issuing"), [certs]);
+  const hasRunningServicesDeployTask = useMemo(
+    () => taskWindows.some((t) => t.kind === "services-deploy" && t.status === "running"),
+    [taskWindows],
+  );
+  const isDeployRunning = deployJob?.status === "running" || hasRunningServicesDeployTask;
+  const isVerifyRunning = verifyingHosts || verifyJob?.status === "running";
+  const hasActiveBackendTask =
+    hasIssuingCerts || deployJob?.status === "running" || verifyJob?.status === "running";
+
+  // 当后端存在证书签发、节点能力检测或配置下发任务时，定时轮询后端最新状态，刷新页面后状态不丢失
+  useEffect(() => {
+    if (!hasActiveBackendTask) return;
+    let active = true;
+    const timer = setInterval(() => {
+      void fetch("/api/services")
+        .then((res) => res.json())
+        .then(
+          (
+            data: {
+              ok?: boolean;
+              state?: ServicesPublicState;
+              httpConfig?: string;
+              streamConfig?: string;
+              deployJob?: DeployJobState;
+              verifyJob?: DeployJobState;
+            } | null,
+          ) => {
+            if (!active || !data?.ok) return;
+            applyPayload(data);
+          },
+        )
+        .catch(() => {});
+    }, 2000);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [hasActiveBackendTask, applyPayload]);
 
   const certSelectOptions = useMemo(
     () => [
@@ -618,10 +677,10 @@ export function ServicesView() {
             size="sm"
             material="tinted"
             className="bg-sky-600 text-white"
-            disabled={deploying || selectedHostIds.length === 0}
+            disabled={isDeployRunning || selectedHostIds.length === 0}
             onClick={() => void handleDeployAll()}
           >
-            {deploying ? "正在下发…" : `一键下发 (${selectedHostIds.length} 节点)`}
+            {isDeployRunning ? "正在下发…" : `一键下发 (${selectedHostIds.length} 节点)`}
           </GlassButton>
         </div>
       </div>
@@ -675,7 +734,7 @@ export function ServicesView() {
                 {hostsChanged ? (
                   <GlassButton
                     size="sm"
-                    disabled={savingHosts || verifyingHosts}
+                    disabled={savingHosts || isVerifyRunning}
                     onClick={() => void handleSaveTargetHosts(false)}
                   >
                     {savingHosts ? "保存中…" : "仅保存选择"}
@@ -685,10 +744,10 @@ export function ServicesView() {
                   size="sm"
                   material={hostsChanged ? "tinted" : "clear"}
                   className={hostsChanged ? "bg-sky-600 text-white" : undefined}
-                  disabled={savingHosts || verifyingHosts || selectedHostIds.length === 0}
+                  disabled={savingHosts || isVerifyRunning || selectedHostIds.length === 0}
                   onClick={() => void handleSaveTargetHosts(true)}
                 >
-                  {verifyingHosts ? "正在检测…" : hostsChanged ? "保存并检测环境" : "检测所选节点"}
+                  {isVerifyRunning ? "正在检测…" : hostsChanged ? "保存并检测环境" : "检测所选节点"}
                 </GlassButton>
               </div>
             </div>
@@ -938,80 +997,91 @@ export function ServicesView() {
                 </div>
               ) : (
                 <div className="divide-y divide-slate-900/8 overflow-hidden rounded-2xl border border-slate-900/10 bg-white/45 dark:divide-white/10 dark:border-white/10 dark:bg-white/[0.03]">
-                  {certs.map((cert) => (
-                    <div
-                      key={cert.id}
-                      className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5"
-                    >
-                      <div className="min-w-0 flex-1">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="text-sm font-semibold">{cert.name}</span>
-                          <span className="rounded-md bg-slate-900/6 px-1.5 py-0.5 font-mono text-[10px] uppercase dark:bg-white/10">
-                            {cert.source === "acme"
-                              ? `ACME · ${cert.dnsProvider ?? "DNS-01"}`
-                              : "手动证书"}
-                          </span>
-                          <span
-                            className={`rounded-full px-2 py-0.5 text-[10.5px] font-medium ${
-                              cert.status === "valid" && cert.hasCertFiles
-                                ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
-                                : cert.status === "error"
-                                  ? "bg-rose-500/15 text-rose-700 dark:text-rose-300"
-                                  : "bg-amber-500/15 text-amber-700 dark:text-amber-300"
-                            }`}
-                          >
-                            {cert.status === "valid" && cert.hasCertFiles
-                              ? "有效"
-                              : cert.status === "error"
-                                ? "签发失败"
-                                : "待签发"}
-                          </span>
-                        </div>
-                        <div className="mt-1 font-mono text-xs opacity-70">
-                          {cert.domains.join(", ")}
-                        </div>
-                        {cert.notAfter ? (
-                          <div className="mt-0.5 text-[11px] opacity-55">
-                            到期时间：{new Date(cert.notAfter).toLocaleDateString("zh-CN")}
-                            {cert.issuer ? ` · ${cert.issuer}` : ""}
+                  {certs.map((cert) => {
+                    const isIssuing = cert.status === "issuing" || issuingCertId === cert.id;
+                    return (
+                      <div
+                        key={cert.id}
+                        className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-sm font-semibold">{cert.name}</span>
+                            <span className="rounded-md bg-slate-900/6 px-1.5 py-0.5 font-mono text-[10px] uppercase dark:bg-white/10">
+                              {cert.source === "acme"
+                                ? `ACME · ${cert.dnsProvider ?? "DNS-01"}`
+                                : "手动证书"}
+                            </span>
+                            <span
+                              className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[10.5px] font-medium ${
+                                isIssuing
+                                  ? "bg-sky-500/15 text-sky-700 dark:text-sky-300"
+                                  : cert.status === "valid" && cert.hasCertFiles
+                                    ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                                    : cert.status === "error"
+                                      ? "bg-rose-500/15 text-rose-700 dark:text-rose-300"
+                                      : "bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                              }`}
+                            >
+                              {isIssuing ? (
+                                <span className="size-1.5 animate-pulse rounded-full bg-sky-500" />
+                              ) : null}
+                              {isIssuing
+                                ? "签发中…"
+                                : cert.status === "valid" && cert.hasCertFiles
+                                  ? "有效"
+                                  : cert.status === "error"
+                                    ? "签发失败"
+                                    : "待签发"}
+                            </span>
                           </div>
-                        ) : null}
-                        {cert.lastError ? (
-                          <div className="mt-0.5 text-[11px] text-rose-600 dark:text-rose-300">
-                            {cert.lastError}
+                          <div className="mt-1 font-mono text-xs opacity-70">
+                            {cert.domains.join(", ")}
                           </div>
-                        ) : null}
-                      </div>
+                          {cert.notAfter ? (
+                            <div className="mt-0.5 text-[11px] opacity-55">
+                              到期时间：{new Date(cert.notAfter).toLocaleDateString("zh-CN")}
+                              {cert.issuer ? ` · ${cert.issuer}` : ""}
+                            </div>
+                          ) : null}
+                          {cert.lastError ? (
+                            <div className="mt-0.5 text-[11px] text-rose-600 dark:text-rose-300">
+                              {cert.lastError}
+                            </div>
+                          ) : null}
+                        </div>
 
-                      <div className="flex flex-wrap items-center gap-2">
-                        {cert.source === "acme" ? (
+                        <div className="flex flex-wrap items-center gap-2">
+                          {cert.source === "acme" ? (
+                            <GlassButton
+                              size="sm"
+                              material="tinted"
+                              className="bg-sky-600 text-white"
+                              disabled={isIssuing}
+                              onClick={() => void handleIssueCert(cert)}
+                            >
+                              {isIssuing ? "签发中…" : cert.hasCertFiles ? "续签" : "立即签发"}
+                            </GlassButton>
+                          ) : null}
                           <GlassButton
                             size="sm"
-                            material="tinted"
-                            className="bg-sky-600 text-white"
-                            disabled={issuingCertId === cert.id}
-                            onClick={() => void handleIssueCert(cert)}
+                            disabled={isIssuing}
+                            onClick={() => openCertModal(cert)}
                           >
-                            {issuingCertId === cert.id
-                              ? "签发中…"
-                              : cert.hasCertFiles
-                                ? "续签"
-                                : "立即签发"}
+                            编辑
                           </GlassButton>
-                        ) : null}
-                        <GlassButton size="sm" onClick={() => openCertModal(cert)}>
-                          编辑
-                        </GlassButton>
-                        <GlassButton
-                          size="sm"
-                          className="text-rose-600 dark:text-rose-400"
-                          onClick={() => void handleDeleteCert(cert)}
-                        >
-                          删除
-                        </GlassButton>
+                          <GlassButton
+                            size="sm"
+                            disabled={isIssuing}
+                            className="text-rose-600 dark:text-rose-400"
+                            onClick={() => void handleDeleteCert(cert)}
+                          >
+                            删除
+                          </GlassButton>
+                        </div>
                       </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </GlassCard>
@@ -1198,7 +1268,7 @@ export function ServicesView() {
               value={pSslCertId || "__none__"}
               onValueChange={(v) => setPSslCertId(!v || v === "__none__" ? "" : v)}
               options={certSelectOptions}
-              className="w-full!"
+              className="w-full! gap-1.5! [&>*:first-child]:text-xs! [&>*:first-child]:font-normal! [&>*:first-child]:opacity-65! [&_[data-glass-host]]:h-9! [&_[data-glass-host]]:text-xs!"
             />
             <div className="flex flex-wrap items-center gap-4">
               <GlassCheckbox
@@ -1409,11 +1479,12 @@ export function ServicesView() {
                       if (v) setDdnsHostId(v);
                     }}
                     options={hostSelectOptions}
-                    className="w-full!"
+                    className="w-full! gap-1.5! [&>*:first-child]:text-xs! [&>*:first-child]:font-normal! [&>*:first-child]:opacity-65! [&_[data-glass-host]]:h-9! [&_[data-glass-host]]:text-xs!"
                   />
                 </div>
                 <GlassButton
                   size="sm"
+                  className="h-9! shrink-0 px-3.5!"
                   disabled={importingDdns || !ddnsHostId}
                   onClick={() => void handleImportDdnsGo()}
                 >
@@ -1453,7 +1524,7 @@ export function ServicesView() {
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div className="flex min-w-0 flex-col gap-1">
                   <span className="text-xs opacity-65">
-                    {cProvider === "alidns" ? "AccessKey ID" : "SecretId"}
+                    {cProvider === "alidns" ? "AccessKey ID" : "DNSPod ID / 腾讯云 SecretId"}
                   </span>
                   <GlassInput
                     size="sm"
@@ -1466,7 +1537,9 @@ export function ServicesView() {
                 </div>
                 <div className="flex min-w-0 flex-col gap-1">
                   <span className="text-xs opacity-65">
-                    {cProvider === "alidns" ? "AccessKey Secret" : "SecretKey"}
+                    {cProvider === "alidns"
+                      ? "AccessKey Secret"
+                      : "DNSPod Token / 腾讯云 SecretKey"}
                   </span>
                   <GlassInput
                     size="sm"

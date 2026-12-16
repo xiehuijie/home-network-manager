@@ -119,6 +119,7 @@ export function parseStreamJsonLogLine(
  */
 export async function deployServicesToGateways(
   hostIds?: string[],
+  onLog?: (chunk: string) => void,
 ): Promise<ServicesWorkspaceState> {
   const state = readServicesWorkspace();
   const targets = hostIds && hostIds.length > 0 ? hostIds : state.targetHostIds;
@@ -129,6 +130,9 @@ export async function deployServicesToGateways(
 
   const validCertIds = new Set(
     state.certificates.filter((c) => hasCertFiles(c.id)).map((c) => c.id),
+  );
+  onLog?.(
+    `[services] 已生成全局 Nginx 配置（${state.proxies.length} 条反代、${state.streams.length} 条端口转发、${validCertIds.size} 份有效 SSL 证书），准备推送至 ${targets.length} 台节点...\n`,
   );
   const httpConf = buildNginxHttpConfig(state.proxies, validCertIds);
   const streamConf = buildNginxStreamConfig(state.streams);
@@ -176,30 +180,56 @@ export async function deployServicesToGateways(
     targets.map(async (hostId) => {
       const deployedAt = new Date().toISOString();
       const hostName = getSshHostRecord(hostId)?.name ?? hostId;
+      onLog?.(`\n=== [${hostName}] 开始推送 Nginx 配置与证书 ===\n`);
       try {
-        const res = await sshHostMonitor.runCommandOnHost(hostId, runAsRootScript(rootScript));
+        let collected = "";
+        const res = onLog
+          ? await sshHostMonitor.runCommandStreamOnHost(
+              hostId,
+              runAsRootScript(rootScript),
+              (chunk) => {
+                collected += chunk;
+                onLog(chunk);
+              },
+            )
+          : await sshHostMonitor.runCommandOnHost(hostId, runAsRootScript(rootScript));
         const ok = res.code === 0;
+        const log = onLog
+          ? collected.trim()
+          : [(res as { stdout?: string }).stdout ?? "", (res as { stderr?: string }).stderr ?? ""]
+              .filter(Boolean)
+              .join("\n")
+              .trim();
+        if (ok) {
+          onLog?.(`\x1b[32m[OK] ${hostName} Nginx 重载生效\x1b[0m\n`);
+        } else {
+          onLog?.(`\x1b[31m[FAIL] ${hostName} 退出码 ${res.code ?? "unknown"}\x1b[0m\n`);
+        }
         return {
           hostId,
           hostName,
           ok,
           deployedAt,
-          log: [res.stdout, res.stderr].filter(Boolean).join("\n").trim(),
+          log,
           error: ok ? undefined : `命令返回退出码 ${res.code ?? "unknown"}`,
         };
       } catch (err) {
+        const msg = err instanceof Error ? err.message : "下发 Nginx 配置失败";
+        onLog?.(`\x1b[31m[FAIL] ${hostName}: ${msg}\x1b[0m\n`);
         return {
           hostId,
           hostName,
           ok: false,
           deployedAt,
           log: "",
-          error: err instanceof Error ? err.message : "下发 Nginx 配置失败",
+          error: msg,
         };
       }
     }),
   );
 
+  const okCount = results.filter((r) => r.ok).length;
+  onLog?.(`\n[services] 下发汇总：成功 ${okCount}/${results.length} 台节点。\n`);
   return saveServiceDeployResults(results);
 }
 

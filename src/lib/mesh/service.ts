@@ -290,7 +290,10 @@ async function deploySingleNode(
 /**
  * 步骤 4a：将生成的 WireGuard Mesh 配置与透明路由规则下发到所有（或指定）节点并生效。
  */
-export async function deployMeshConfig(hostIds?: string[]): Promise<MeshWorkspaceState> {
+export async function deployMeshConfig(
+  hostIds?: string[],
+  onLog?: (chunk: string) => void,
+): Promise<MeshWorkspaceState> {
   const state = readMeshWorkspace();
   if (state.nodes.length === 0) {
     throw new Error("当前组网没有任何节点，请先完成节点配置。");
@@ -301,7 +304,28 @@ export async function deployMeshConfig(hostIds?: string[]): Promise<MeshWorkspac
       ? state.nodes.filter((n) => hostIds.includes(n.hostId))
       : state.nodes;
 
-  const results = await Promise.all(targetNodes.map((node) => deploySingleNode(state, node)));
+  onLog?.(
+    `[mesh] 准备向 ${targetNodes.length} 台节点下发 WireGuard 组网配置（接口 ${state.global.interfaceName}）...\n`,
+  );
+
+  const results = await Promise.all(
+    targetNodes.map(async (node) => {
+      onLog?.(`\n=== [${node.name}] 开始推送 WireGuard 配置与透明路由规则 ===\n`);
+      const res = await deploySingleNode(state, node);
+      if (res.log) {
+        onLog?.(`${res.log}\n`);
+      }
+      if (res.ok) {
+        onLog?.(`\x1b[32m[OK] ${node.name} 下发并启动成功\x1b[0m\n`);
+      } else {
+        onLog?.(`\x1b[31m[FAIL] ${node.name} 下发失败: ${res.error ?? "未知错误"}\x1b[0m\n`);
+      }
+      return res;
+    }),
+  );
+
+  const okCount = results.filter((r) => r.ok).length;
+  onLog?.(`\n[mesh] 下发汇总：成功 ${okCount}/${results.length} 台节点。\n`);
   return saveMeshDeployResults(results);
 }
 

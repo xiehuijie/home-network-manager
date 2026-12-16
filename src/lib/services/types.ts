@@ -68,7 +68,7 @@ export type SslCertificateRecord = {
   email?: string;
   dnsProvider?: DnsProviderId;
   dnsCredentials?: DnsProviderCredentials;
-  status: "valid" | "pending" | "error";
+  status: "valid" | "pending" | "issuing" | "error";
   issuer?: string;
   notBefore?: string;
   notAfter?: string;

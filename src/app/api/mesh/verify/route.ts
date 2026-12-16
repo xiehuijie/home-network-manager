@@ -1,7 +1,9 @@
 import { NextResponse } from "next/server";
 
+import { startDeployJob } from "@/lib/deploy/deploy-job-manager";
 import { buildMeshApiPayload } from "@/lib/mesh/config-builder";
 import { verifyMeshNodes } from "@/lib/mesh/service";
+import { readMeshWorkspace } from "@/lib/mesh/store";
 import { getServerSession } from "@/lib/session";
 
 export const runtime = "nodejs";
@@ -23,13 +25,25 @@ export async function POST(request: Request) {
     // ignore
   }
 
-  try {
-    const state = await verifyMeshNodes(hostIds);
-    return NextResponse.json({ ok: true, state, ...buildMeshApiPayload(state) });
-  } catch (err) {
-    return NextResponse.json(
-      { ok: false, error: err instanceof Error ? err.message : "节点能力校验失败。" },
-      { status: 400 },
-    );
+  const current = readMeshWorkspace();
+  if ((hostIds ?? current.nodes.map((n) => n.hostId)).length === 0) {
+    return NextResponse.json({ ok: false, error: "请先选择需要检测的组网节点。" }, { status: 400 });
   }
+
+  const { alreadyRunning } = startDeployJob("mesh:verify", async () => {
+    const nextState = await verifyMeshNodes(hostIds);
+    const allReady = nextState.nodes.every((n) => nextState.capabilities[n.hostId]?.ok);
+    return {
+      ok: allReady,
+      summary: "已完成设备选择与 WireGuard 环境检测，未填写的网卡与网段已自动填充。",
+    };
+  });
+
+  const latest = readMeshWorkspace();
+  return NextResponse.json({
+    ok: true,
+    alreadyRunning,
+    state: latest,
+    ...buildMeshApiPayload(latest),
+  });
 }

@@ -10,6 +10,7 @@ import type {
   DnsProviderCredentials,
   DnsProviderId,
   ImportedDdnsGoProfile,
+  ServicesWorkspaceState,
   SslCertificateRecord,
 } from "./types";
 
@@ -195,6 +196,41 @@ async function aliDnsRequest(
   return data;
 }
 
+async function dnspodTokenApiRequest(
+  id: string,
+  token: string,
+  endpoint: "Record.Create" | "Record.Remove",
+  params: Record<string, string>,
+): Promise<Record<string, unknown>> {
+  const form = new URLSearchParams({
+    login_token: `${id.trim()},${token.trim()}`,
+    format: "json",
+    lang: "cn",
+    ...params,
+  });
+
+  const res = await fetch(`https://dnsapi.cn/${endpoint}`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/x-www-form-urlencoded",
+      "User-Agent": "home-network-console/1.0 (acme-dns01)",
+    },
+    body: form.toString(),
+  });
+
+  const data = (await res.json()) as {
+    status?: { code?: string; message?: string };
+    record?: { id?: string | number };
+  };
+
+  if (!res.ok || data.status?.code !== "1") {
+    throw new Error(
+      `DNSPod Token API 错误 (${data.status?.code ?? res.status}): ${data.status?.message ?? "未知错误"}`,
+    );
+  }
+  return data as unknown as Record<string, unknown>;
+}
+
 async function tencentDnsRequest(
   secretId: string,
   secretKey: string,
@@ -304,8 +340,40 @@ async function createTxtRecord(
 
   if (creds.provider === "dnspod") {
     if (!creds.accessKeyId || !creds.accessKeySecret) {
-      throw new Error("缺少腾讯云 SecretId 或 SecretKey。");
+      throw new Error("缺少 DNSPod ID/Token 或腾讯云 SecretId/SecretKey。");
     }
+
+    // 自动兼容双协议：纯数字 ID 走 DNSPod 原生 Token API (dnsapi.cn，与 DDNS-Go 一致)；
+    // 非纯数字（如 AKID...）走腾讯云 API 3.0 (dnspod.tencentcloudapi.com)。
+    if (/^\d+$/.test(creds.accessKeyId.trim())) {
+      const created = await dnspodTokenApiRequest(
+        creds.accessKeyId,
+        creds.accessKeySecret,
+        "Record.Create",
+        {
+          domain: rootDomain,
+          sub_domain: rr,
+          record_type: "TXT",
+          record_line: "默认",
+          value,
+          ttl: "600",
+        },
+      );
+      const recordObj = created.record as { id?: string | number } | undefined;
+      const recordId =
+        typeof recordObj?.id === "string" || typeof recordObj?.id === "number"
+          ? String(recordObj.id)
+          : "";
+      return async () => {
+        if (recordId) {
+          await dnspodTokenApiRequest(creds.accessKeyId!, creds.accessKeySecret!, "Record.Remove", {
+            domain: rootDomain,
+            record_id: recordId,
+          }).catch(() => {});
+        }
+      };
+    }
+
     const created = await tencentDnsRequest(
       creds.accessKeyId,
       creds.accessKeySecret,
@@ -331,6 +399,56 @@ async function createTxtRecord(
   }
 
   throw new Error(`不支持的 DNS 服务商：${String(creds.provider)}`);
+}
+
+const globalForIssuance = globalThis as unknown as {
+  __hncIssuingCertTasks?: Map<string, Promise<void>>;
+};
+
+const issuingCertTasks: Map<string, Promise<void>> = globalForIssuance.__hncIssuingCertTasks ??
+(globalForIssuance.__hncIssuingCertTasks = new Map<string, Promise<void>>());
+
+/** 查询指定证书当前是否在后端异步签发中 */
+export function isCertificateIssuing(certId: string): boolean {
+  return issuingCertTasks.has(certId);
+}
+
+/**
+ * 在后端异步启动 ACME 证书签发任务并立即持久化 `status: "issuing"`，
+ * 浏览器刷新或切换页面后均可从后端实时获取真实签发状态。
+ */
+export function startAcmeCertificateIssuance(certId: string): ServicesWorkspaceState {
+  const state = readServicesWorkspace();
+  const certRecord = state.certificates.find((c) => c.id === certId);
+  if (!certRecord) {
+    throw new Error("未找到指定的证书配置。");
+  }
+  if (certRecord.source !== "acme") {
+    throw new Error("该证书为手动上传模式，不支持自动 ACME 签发。");
+  }
+  if (!certRecord.dnsCredentials) {
+    throw new Error("请先配置 DNS 服务商凭证（或从 DDNS-Go 导入）后再签发证书。");
+  }
+
+  if (issuingCertTasks.has(certId)) {
+    return state;
+  }
+
+  const { state: nextState } = upsertCertificateRecord({
+    ...certRecord,
+    status: "issuing",
+    lastError: undefined,
+  });
+
+  const task = issueAcmeCertificate(certId)
+    .then(() => undefined)
+    .catch(() => undefined)
+    .finally(() => {
+      issuingCertTasks.delete(certId);
+    });
+
+  issuingCertTasks.set(certId, task);
+  return nextState;
 }
 
 /**

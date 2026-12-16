@@ -3,8 +3,9 @@
 import { GlassButton, GlassCard, GlassTabs } from "@home-network/liquid-glass";
 import { Checkbox as GlassCheckbox } from "@home-network/liquid-glass/controls/Checkbox";
 import { GlassInput } from "@home-network/liquid-glass/glass-input";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
+import type { DeployJobState } from "@/lib/deploy/deploy-job-manager";
 import type { MeshRoamingHubPreview } from "@/lib/mesh/config-builder";
 import type {
   MeshClientConfig,
@@ -18,6 +19,7 @@ import type {
 import type { SshHostPublic } from "@/lib/ssh/types";
 
 import { DraggableGlassDialog } from "../components/draggable-glass-dialog";
+import { useTerminalDesktop } from "../terminal-desktop-context";
 import { ClientQrDialog } from "./client-qr-dialog";
 import { MeshConnectivityDialog } from "./connectivity-dialog";
 
@@ -65,7 +67,11 @@ export function MeshView() {
   const [previewOpen, setPreviewOpen] = useState(false);
   const [connectivityOpen, setConnectivityOpen] = useState(false);
   const [previewHostId, setPreviewHostId] = useState<string>("");
-  const [deploying, setDeploying] = useState(false);
+  const [deployJob, setDeployJob] = useState<DeployJobState | null>(null);
+  const [verifyJob, setVerifyJob] = useState<DeployJobState | null>(null);
+  const [testJob, setTestJob] = useState<DeployJobState | null>(null);
+  const lastFinishedJobIdsRef = useRef<Record<string, string | null>>({});
+  const { launchPackageTask, taskWindows } = useTerminalDesktop();
   const [testing, setTesting] = useState(false);
 
   const applyServerWorkspace = useCallback(
@@ -123,6 +129,9 @@ export function MeshView() {
         nodeConfigs?: Record<string, string>;
         roamingHubConfig?: MeshRoamingHubPreview | null;
         routeHints?: MeshRouterRouteHint[];
+        deployJob?: DeployJobState;
+        verifyJob?: DeployJobState;
+        testJob?: DeployJobState;
         error?: string;
       } | null;
 
@@ -130,6 +139,24 @@ export function MeshView() {
         setHosts(hostsJson.hosts);
       }
       if (meshJson?.ok && meshJson.state) {
+        if (meshJson.deployJob) {
+          setDeployJob(meshJson.deployJob);
+          if (meshJson.deployJob.status !== "running" && meshJson.deployJob.jobId) {
+            lastFinishedJobIdsRef.current.deploy = meshJson.deployJob.jobId;
+          }
+        }
+        if (meshJson.verifyJob) {
+          setVerifyJob(meshJson.verifyJob);
+          if (meshJson.verifyJob.status !== "running" && meshJson.verifyJob.jobId) {
+            lastFinishedJobIdsRef.current.verify = meshJson.verifyJob.jobId;
+          }
+        }
+        if (meshJson.testJob) {
+          setTestJob(meshJson.testJob);
+          if (meshJson.testJob.status !== "running" && meshJson.testJob.jobId) {
+            lastFinishedJobIdsRef.current.test = meshJson.testJob.jobId;
+          }
+        }
         applyServerWorkspace(
           meshJson.state,
           meshJson.nodeConfigs,
@@ -150,6 +177,82 @@ export function MeshView() {
   useEffect(() => {
     void loadAll();
   }, [loadAll]);
+
+  const hasRunningMeshDeployTask = useMemo(
+    () => taskWindows.some((t) => t.kind === "mesh-deploy" && t.status === "running"),
+    [taskWindows],
+  );
+  const isDeployRunning = deployJob?.status === "running" || hasRunningMeshDeployTask;
+  const isVerifyRunning = verifying || verifyJob?.status === "running";
+  const isTestRunning = testing || testJob?.status === "running";
+  const hasAnyBackendJobRunning =
+    deployJob?.status === "running" ||
+    verifyJob?.status === "running" ||
+    testJob?.status === "running";
+
+  // 后端组网任务（下发 / 能力检测 / 互联测试）进行中时自动轮询同步真实状态，页面刷新后同样保持状态不重复触发
+  useEffect(() => {
+    if (!hasAnyBackendJobRunning) return;
+    let active = true;
+    const timer = setInterval(() => {
+      void fetch("/api/mesh")
+        .then((res) => res.json())
+        .then(
+          (
+            meshJson: {
+              ok?: boolean;
+              state?: MeshWorkspaceState;
+              nodeConfigs?: Record<string, string>;
+              roamingHubConfig?: MeshRoamingHubPreview | null;
+              routeHints?: MeshRouterRouteHint[];
+              deployJob?: DeployJobState;
+              verifyJob?: DeployJobState;
+              testJob?: DeployJobState;
+            } | null,
+          ) => {
+            if (!active || !meshJson?.ok) return;
+            if (meshJson.state) {
+              applyServerWorkspace(
+                meshJson.state,
+                meshJson.nodeConfigs,
+                meshJson.routeHints,
+                true,
+                meshJson.roamingHubConfig,
+              );
+            }
+            const handleJobFinish = (key: string, job?: DeployJobState) => {
+              if (!job) return;
+              if (
+                job.status !== "running" &&
+                job.jobId &&
+                lastFinishedJobIdsRef.current[key] !== job.jobId
+              ) {
+                lastFinishedJobIdsRef.current[key] = job.jobId;
+                if (job.error) setError(job.error);
+                else if (job.summary) setNotice(job.summary);
+              }
+            };
+            if (meshJson.deployJob) {
+              setDeployJob(meshJson.deployJob);
+              handleJobFinish("deploy", meshJson.deployJob);
+            }
+            if (meshJson.verifyJob) {
+              setVerifyJob(meshJson.verifyJob);
+              handleJobFinish("verify", meshJson.verifyJob);
+            }
+            if (meshJson.testJob) {
+              setTestJob(meshJson.testJob);
+              handleJobFinish("test", meshJson.testJob);
+            }
+          },
+        )
+        .catch(() => {});
+    }, 2000);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [hasAnyBackendJobRunning, applyServerWorkspace]);
 
   const hostsById = useMemo(() => new Map(hosts.map((h) => [h.id, h])), [hosts]);
 
@@ -213,17 +316,31 @@ export function MeshView() {
         });
         const verifyData = (await verifyRes.json().catch(() => null)) as {
           ok?: boolean;
+          alreadyRunning?: boolean;
           state?: MeshWorkspaceState;
           nodeConfigs?: Record<string, string>;
+          roamingHubConfig?: MeshRoamingHubPreview | null;
           routeHints?: MeshRouterRouteHint[];
+          verifyJob?: DeployJobState;
           error?: string;
         } | null;
         if (!verifyRes.ok || !verifyData?.ok || !verifyData.state) {
           setError(verifyData?.error ?? "设备能力检测失败。");
           return;
         }
-        applyServerWorkspace(verifyData.state, verifyData.nodeConfigs, verifyData.routeHints);
-        setNotice("已完成设备选择与 WireGuard 环境检测，未填写的网卡与网段已自动填充。");
+        if (verifyData.verifyJob) setVerifyJob(verifyData.verifyJob);
+        applyServerWorkspace(
+          verifyData.state,
+          verifyData.nodeConfigs,
+          verifyData.routeHints,
+          false,
+          verifyData.roamingHubConfig,
+        );
+        setNotice(
+          verifyData.alreadyRunning
+            ? "后端正在检测节点能力，已同步当前进度…"
+            : "已启动后台环境检测，正在探测各节点 WireGuard 与网卡状态（刷新页面不中断）…",
+        );
       } else {
         setNotice(`已更新组网设备（共 ${selectedHostIds.length} 台）。`);
       }
@@ -414,6 +531,7 @@ export function MeshView() {
   };
 
   const handleDeploy = async () => {
+    if (isDeployRunning) return;
     if (selectionChanged) {
       await handleApplySelectionAndVerify(false);
     }
@@ -421,40 +539,26 @@ export function MeshView() {
       const ok = await handleSaveConfig();
       if (!ok) return;
     }
-    setDeploying(true);
     setError(null);
     setNotice(null);
-    try {
-      const res = await fetch("/api/mesh/deploy", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({}),
-      });
-      const data = (await res.json().catch(() => null)) as {
-        ok?: boolean;
-        state?: MeshWorkspaceState;
-        nodeConfigs?: Record<string, string>;
-        routeHints?: MeshRouterRouteHint[];
-        error?: string;
-      } | null;
-      if (!res.ok || !data?.ok || !data.state) {
-        setError(data?.error ?? "下发组网配置失败。");
-        return;
-      }
-      applyServerWorkspace(data.state, data.nodeConfigs, data.routeHints);
-      setNotice(
-        data.state.lastDeploy?.overallOk
-          ? "已将 WireGuard 配置下发至全部节点并启动隧道。"
-          : "部分节点下发失败，请查看页面底部的下发日志。",
-      );
-    } catch {
-      setError("下发配置时发生网络错误。");
-    } finally {
-      setDeploying(false);
-    }
+    launchPackageTask({
+      kind: "mesh-deploy",
+      hostName: "WireGuard 组网",
+      title: `下发组网配置 (${selectedHostIds.length} 节点)`,
+      hostIds: selectedHostIds.length > 0 ? selectedHostIds : undefined,
+      onFinished: (ok) => {
+        void loadAll();
+        setNotice(
+          ok
+            ? "已将 WireGuard 配置下发至全部节点并启动隧道。"
+            : "部分节点下发失败，请在任务终端窗口中查看详细日志。",
+        );
+      },
+    });
   };
 
   const handleTestConnectivity = async () => {
+    if (isTestRunning) return;
     setTesting(true);
     setError(null);
     setNotice(null);
@@ -462,18 +566,21 @@ export function MeshView() {
       const res = await fetch("/api/mesh/test", { method: "POST" });
       const data = (await res.json().catch(() => null)) as {
         ok?: boolean;
+        alreadyRunning?: boolean;
         state?: MeshWorkspaceState;
+        testJob?: DeployJobState;
         error?: string;
       } | null;
       if (!res.ok || !data?.ok || !data.state) {
         setError(data?.error ?? "全网互联测试失败。");
         return;
       }
+      if (data.testJob) setTestJob(data.testJob);
       applyServerWorkspace(data.state, undefined, undefined, dirty);
       setNotice(
-        data.state.lastTest?.overallOk
-          ? "全网互联互通测试通过，各节点隧道与局域网均已连通。"
-          : "测试完成，部分链路异常，请查看页面底部测试报告。",
+        data.alreadyRunning
+          ? "后端正在执行全网互联测试，已同步当前进度…"
+          : "已启动后台全网互联互通测试（刷新页面不中断）…",
       );
     } catch {
       setError("执行互联测试时发生网络错误。");
@@ -485,7 +592,7 @@ export function MeshView() {
   const configuredNodes = workspace?.nodes ?? [];
   const capabilities = workspace?.capabilities ?? {};
   const clients = workspace?.clients ?? [];
-  const busy = syncingNodes || verifying || savingConfig || deploying || testing;
+  const busy = syncingNodes || isVerifyRunning || savingConfig || isDeployRunning || isTestRunning;
 
   return (
     <div className="flex flex-col gap-6">
@@ -532,7 +639,7 @@ export function MeshView() {
             disabled={busy || configuredNodes.length === 0}
             onClick={() => void handleDeploy()}
           >
-            {deploying ? "下发中…" : "下发配置"}
+            {isDeployRunning ? "下发中…" : "下发配置"}
           </GlassButton>
           <GlassButton
             size="sm"
@@ -542,7 +649,7 @@ export function MeshView() {
               void handleTestConnectivity();
             }}
           >
-            {testing ? "测试中…" : "互联测试"}
+            {isTestRunning ? "测试中…" : "互联测试"}
           </GlassButton>
         </div>
       </div>
@@ -606,10 +713,10 @@ export function MeshView() {
                   size="sm"
                   material={selectionChanged ? "tinted" : "clear"}
                   className={selectionChanged ? "bg-sky-600 text-white" : undefined}
-                  disabled={syncingNodes || verifying || selectedHostIds.length === 0}
+                  disabled={syncingNodes || isVerifyRunning || selectedHostIds.length === 0}
                   onClick={() => void handleApplySelectionAndVerify(true)}
                 >
-                  {verifying
+                  {isVerifyRunning
                     ? "正在检测…"
                     : selectionChanged
                       ? "应用选择并检测环境"
@@ -1320,7 +1427,7 @@ export function MeshView() {
         clients={clients}
         interfaceName={workspace?.global.interfaceName ?? "wg0"}
         report={workspace?.lastTest ?? null}
-        testing={testing}
+        testing={isTestRunning}
         onRetest={() => void handleTestConnectivity()}
       />
 

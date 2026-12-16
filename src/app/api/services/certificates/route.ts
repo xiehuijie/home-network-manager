@@ -2,14 +2,10 @@ import { NextResponse } from "next/server";
 
 import {
   importDdnsGoCredentialsFromHost,
-  issueAcmeCertificate,
   parseX509Metadata,
+  startAcmeCertificateIssuance,
 } from "@/lib/services/ssl-issuer";
-import {
-  deleteCertificateRecord,
-  readServicesWorkspace,
-  upsertCertificateRecord,
-} from "@/lib/services/store";
+import { deleteCertificateRecord, upsertCertificateRecord } from "@/lib/services/store";
 import type { DnsProviderCredentials, DnsProviderId } from "@/lib/services/types";
 import { getServerSession } from "@/lib/session";
 
@@ -45,14 +41,14 @@ export async function POST(request: Request) {
       return NextResponse.json({ ok: true, profiles });
     }
 
-    // 2. 由当前 Node 后端执行 ACME DNS-01 单一签发
+    // 2. 由当前 Node 后端异步启动 ACME DNS-01 单一签发（状态持久化并在后端维护）
     if (body.action === "issue") {
       const id = typeof body.id === "string" ? body.id.trim() : "";
       if (!id) {
         return NextResponse.json({ ok: false, error: "缺少证书 ID。" }, { status: 400 });
       }
-      await issueAcmeCertificate(id);
-      return NextResponse.json(buildServicesApiPayload(readServicesWorkspace()));
+      const nextState = startAcmeCertificateIssuance(id);
+      return NextResponse.json(buildServicesApiPayload(nextState));
     }
 
     // 3. 新增 / 编辑证书（ACME 或手动上传 PEM）
