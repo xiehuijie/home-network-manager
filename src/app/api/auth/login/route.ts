@@ -1,15 +1,14 @@
 import { NextResponse } from "next/server";
 
-import { getAdminPassword, sanitizeRedirectPath, verifyAdminPassword } from "@/lib/auth";
+import { isAdminPasswordConfigured, sanitizeRedirectPath, verifyAdminPassword } from "@/lib/auth";
 import { setServerSessionCookie } from "@/lib/session";
 
 export async function POST(request: Request) {
-  const configuredPassword = getAdminPassword();
-  if (!configuredPassword) {
+  if (!isAdminPasswordConfigured()) {
     return NextResponse.json(
       {
         ok: false,
-        error: "服务端未配置环境变量 ADMIN_PASSWORD，请检查环境变量设置后重试。",
+        error: "服务端未配置初始管理员密码环境变量 INITIAL_ADMIN_PASSWORD，请检查配置后重试。",
       },
       { status: 500 },
     );

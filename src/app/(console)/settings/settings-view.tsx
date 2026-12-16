@@ -24,7 +24,12 @@ import {
 } from "@/lib/ai/types";
 import { applyThemePreference, getStoredThemePreference, type ThemePreference } from "@/lib/theme";
 
-type SettingsSection = "appearance" | "ai";
+type SettingsSection = "appearance" | "security" | "ai";
+
+type PasswordStatusInfo = {
+  source: "custom" | "initial" | "unconfigured";
+  updatedAt: string | null;
+};
 
 function MoreIcon() {
   return (
@@ -73,6 +78,32 @@ export function SettingsView() {
     Record<string, { loading: boolean; ok?: boolean; latencyMs?: number; message?: string }>
   >({});
 
+  // 账号与安全（管理员密码）状态
+  const [passwordStatus, setPasswordStatus] = useState<PasswordStatusInfo | null>(null);
+  const [loadingPasswordStatus, setLoadingPasswordStatus] = useState(true);
+  const [currentPassword, setCurrentPassword] = useState("");
+  const [newPassword, setNewPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+  const [updatingPassword, setUpdatingPassword] = useState(false);
+  const [passwordError, setPasswordError] = useState<string | null>(null);
+  const [passwordSuccess, setPasswordSuccess] = useState<string | null>(null);
+
+  const fetchPasswordStatus = useCallback(async () => {
+    setLoadingPasswordStatus(true);
+    try {
+      const res = await fetch("/api/settings/security");
+      const data = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        status?: PasswordStatusInfo;
+      } | null;
+      if (data?.ok && data.status) {
+        setPasswordStatus(data.status);
+      }
+    } finally {
+      setLoadingPasswordStatus(false);
+    }
+  }, []);
+
   const fetchSettings = useCallback(async () => {
     setLoading(true);
     try {
@@ -92,7 +123,8 @@ export function SettingsView() {
 
   useEffect(() => {
     void fetchSettings();
-  }, [fetchSettings]);
+    void fetchPasswordStatus();
+  }, [fetchSettings, fetchPasswordStatus]);
 
   const currentPreset =
     AI_PROVIDER_PRESETS.find((p) => p.kind === provider) ?? AI_PROVIDER_PRESETS[0];
@@ -105,6 +137,57 @@ export function SettingsView() {
       })),
     [],
   );
+
+  async function handleUpdatePassword(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (updatingPassword) return;
+    setPasswordError(null);
+    setPasswordSuccess(null);
+
+    if (!currentPassword) {
+      setPasswordError("请输入当前管理员密码。");
+      return;
+    }
+    if (newPassword.length < 8) {
+      setPasswordError("新密码长度至少需要 8 位。");
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      setPasswordError("两次输入的新密码不一致。");
+      return;
+    }
+
+    setUpdatingPassword(true);
+    try {
+      const res = await fetch("/api/settings/security", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          currentPassword,
+          newPassword,
+          confirmPassword,
+        }),
+      });
+      const data = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        status?: PasswordStatusInfo;
+        error?: string;
+      } | null;
+      if (!res.ok || !data?.ok || !data.status) {
+        setPasswordError(data?.error ?? "修改密码失败，请稍后重试。");
+        return;
+      }
+      setPasswordStatus(data.status);
+      setCurrentPassword("");
+      setNewPassword("");
+      setConfirmPassword("");
+      setPasswordSuccess("管理员密码已更新，当前会话已自动续期，其他设备的旧会话已失效。");
+    } catch {
+      setPasswordError("网络请求失败，请检查服务端连接。");
+    } finally {
+      setUpdatingPassword(false);
+    }
+  }
 
   function handleThemeChange(nextTheme: ThemePreference) {
     setThemePref(nextTheme);
@@ -323,6 +406,7 @@ export function SettingsView() {
           {(
             [
               { id: "appearance", title: "外观与主题", desc: "浅色 / 深色 / 跟随系统" },
+              { id: "security", title: "账号与安全", desc: "修改管理员登录密码" },
               { id: "ai", title: "AI 助手", desc: "服务商、密钥与模型网关" },
             ] as const
           ).map((item) => {
@@ -380,6 +464,118 @@ export function SettingsView() {
                   ]}
                 />
               </div>
+            </GlassCard>
+          ) : section === "security" ? (
+            <GlassCard className="flex flex-col gap-5 p-5">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <h2 className="text-base font-semibold tracking-tight">管理员密码</h2>
+                  <p className="mt-0.5 text-xs opacity-65">
+                    环境变量仅用于首次启动的初始密码；在此修改后，新密码会加密持久化至服务端数据目录，初始密码随之失效。
+                  </p>
+                </div>
+
+                {loadingPasswordStatus ? null : passwordStatus?.source === "custom" ? (
+                  <GlassBadge tint={0.78} className="bg-emerald-500 text-white">
+                    已自定义密码
+                  </GlassBadge>
+                ) : (
+                  <GlassBadge tint={0.78} className="bg-amber-500 text-white">
+                    使用初始密码 · 建议修改
+                  </GlassBadge>
+                )}
+              </div>
+
+              {passwordStatus?.source === "custom" && passwordStatus.updatedAt ? (
+                <div className="rounded-2xl bg-black/[0.03] px-4 py-2.5 text-xs opacity-75 dark:bg-white/[0.04]">
+                  上次修改时间：
+                  <span className="font-mono">
+                    {new Date(passwordStatus.updatedAt).toLocaleString("zh-CN", { hour12: false })}
+                  </span>
+                </div>
+              ) : null}
+
+              <form
+                onSubmit={(e) => void handleUpdatePassword(e)}
+                className="flex max-w-md flex-col gap-3.5"
+              >
+                <label className="flex flex-col gap-1.5">
+                  <span className="text-xs font-medium opacity-75">当前密码 *</span>
+                  <GlassInput
+                    type="password"
+                    autoComplete="current-password"
+                    className="w-full! min-w-0"
+                    placeholder="输入当前管理员密码（或初始密码）"
+                    value={currentPassword}
+                    onValueChange={setCurrentPassword}
+                    clearable={false}
+                    required
+                  />
+                </label>
+
+                <label className="flex flex-col gap-1.5">
+                  <span className="text-xs font-medium opacity-75">新密码（至少 8 位）*</span>
+                  <GlassInput
+                    type="password"
+                    autoComplete="new-password"
+                    className="w-full! min-w-0"
+                    placeholder="输入新的管理员密码"
+                    value={newPassword}
+                    onValueChange={setNewPassword}
+                    clearable={false}
+                    required
+                  />
+                </label>
+
+                <label className="flex flex-col gap-1.5">
+                  <span className="text-xs font-medium opacity-75">确认新密码 *</span>
+                  <GlassInput
+                    type="password"
+                    autoComplete="new-password"
+                    className="w-full! min-w-0"
+                    placeholder="再次输入新密码"
+                    value={confirmPassword}
+                    onValueChange={setConfirmPassword}
+                    clearable={false}
+                    required
+                  />
+                </label>
+
+                {passwordError ? (
+                  <div
+                    role="alert"
+                    className="rounded-2xl border border-rose-500/30 bg-rose-500/12 px-3.5 py-2 text-xs text-rose-700 dark:text-rose-200"
+                  >
+                    {passwordError}
+                  </div>
+                ) : null}
+
+                {passwordSuccess ? (
+                  <div
+                    role="status"
+                    className="rounded-2xl border border-emerald-500/30 bg-emerald-500/12 px-3.5 py-2 text-xs text-emerald-800 dark:text-emerald-200"
+                  >
+                    {passwordSuccess}
+                  </div>
+                ) : null}
+
+                <div className="pt-1">
+                  <GlassButton
+                    type="submit"
+                    material="tinted"
+                    className="bg-sky-600 text-white"
+                    disabled={updatingPassword}
+                  >
+                    {updatingPassword ? "更新中…" : "更新管理员密码"}
+                  </GlassButton>
+                </div>
+              </form>
+
+              <p className="border-t border-black/6 pt-3 text-[11px] leading-relaxed opacity-60 dark:border-white/8">
+                忘记密码重置方式：删除服务器持久化目录中的{" "}
+                <code className="font-mono">auth.json</code> 文件即可立即恢复使用环境变量{" "}
+                <code className="font-mono">INITIAL_ADMIN_PASSWORD</code> 中的初始密码登录。
+              </p>
             </GlassCard>
           ) : (
             <>
