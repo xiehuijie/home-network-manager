@@ -15,6 +15,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import type {
   HostSoftwareState,
   SoftwareActionKind,
+  SoftwareExtraAction,
   SoftwareStatusSnapshot,
   SystemActionCategory,
   SystemActionMeta,
@@ -25,27 +26,29 @@ import type {
 import type { SshHostPublic } from "@/lib/ssh/types";
 
 import { DraggableGlassDialog } from "../components/draggable-glass-dialog";
-import {
-  ServicePreviewDialog,
-  type ServicePreviewTarget,
-} from "../components/service-preview-dialog";
 import { useTerminalDesktop } from "../terminal-desktop-context";
 
-function resolveSoftwareWebPreview(item: SoftwareStatusSnapshot) {
-  if (!item.installed) return null;
-  if (item.webPreview) return item.webPreview;
-  if (item.id === "ddns-go") {
-    const listenField = item.details?.find((d) => d.label.includes("监听地址"))?.value ?? "";
-    const m = /:(\d+)/.exec(listenField);
-    const port = m ? Number(m[1]) : 9876;
-    return {
-      label: "Web 面板",
-      port: Number.isFinite(port) && port >= 1 && port <= 65535 ? port : 9876,
-      scheme: "http" as const,
-      path: "/",
-    };
+/**
+ * 解析该软件通过后端统一注册机制声明的专属额外操作列表，
+ * 同时向后兼容尚未重新刷新的旧缓存（仅含 webPreview 字段）。
+ */
+function resolveSoftwareExtraActions(item: SoftwareStatusSnapshot): SoftwareExtraAction[] {
+  if (!item.installed) return [];
+  if (item.extraActions && item.extraActions.length > 0) {
+    return item.extraActions;
   }
-  return null;
+  if (item.webPreview) {
+    return [
+      {
+        id: "web-panel",
+        label: item.webPreview.label || "Web 面板",
+        kind: "web-preview",
+        tone: "primary",
+        preview: item.webPreview,
+      },
+    ];
+  }
+  return [];
 }
 
 function RefreshIcon({ spinning }: { spinning?: boolean }) {
@@ -223,7 +226,7 @@ export function PackagesView() {
   const [error, setError] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
-  const { launchPackageTask, taskWindows } = useTerminalDesktop();
+  const { launchPackageTask, openServicePreview, taskWindows } = useTerminalDesktop();
 
   // 定时刷新相对时间显示
   useEffect(() => {
@@ -247,9 +250,6 @@ export function PackagesView() {
   );
 
   const isRefreshing = refreshingLocal || Boolean(hostState?.refreshing);
-
-  const [previewOpen, setPreviewOpen] = useState(false);
-  const [previewTarget, setPreviewTarget] = useState<ServicePreviewTarget | null>(null);
 
   // 加载 SSH 主机列表
   useEffect(() => {
@@ -455,6 +455,39 @@ export function PackagesView() {
         setRefreshingLocal(false);
       }
     }
+  };
+
+  /** 执行软件注册的专属额外操作（同域 Web 面板预览或后端任务命令） */
+  const handleRunExtraAction = (item: SoftwareStatusSnapshot, action: SoftwareExtraAction) => {
+    if (!selectedHostId) return;
+    if (action.kind === "web-preview") {
+      openServicePreview({
+        title: `${item.name} · ${action.label} · ${activeHostName}`,
+        mode: "ssh",
+        hostId: selectedHostId,
+        targetHost: "127.0.0.1",
+        targetPort: action.preview.port,
+        scheme: action.preview.scheme ?? "http",
+        initialPath: action.preview.path ?? "/",
+      });
+      return;
+    }
+
+    if (action.confirmMessage && !window.confirm(action.confirmMessage)) {
+      return;
+    }
+
+    launchPackageTask({
+      kind: "software-extra",
+      hostId: selectedHostId,
+      hostName: activeHostName,
+      title: `${action.label} · ${item.name}`,
+      softwareId: item.id,
+      extraActionId: action.id,
+      onFinished: () => {
+        void fetchCachedState(selectedHostId);
+      },
+    });
   };
 
   /** 打开悬浮流式窗口执行软件动作（完成后直接拉取后端已更新的缓存） */
@@ -778,7 +811,7 @@ export function PackagesView() {
               {activeTab === "presets" ? (
                 /* 预置核心软件列表（固定操作列宽，确保表头与每行像素级对齐） */
                 <div className="divide-y divide-slate-900/8 overflow-hidden rounded-2xl border border-slate-900/10 bg-white/45 dark:divide-white/10 dark:border-white/10 dark:bg-white/[0.03]">
-                  <div className="hidden grid-cols-[minmax(0,2.2fr)_minmax(0,1.4fr)_minmax(0,1.1fr)_minmax(0,1.3fr)_10.5rem] items-center gap-4 bg-slate-900/[0.03] px-4 py-2.5 text-xs font-medium opacity-65 md:grid dark:bg-white/[0.04]">
+                  <div className="hidden grid-cols-[minmax(0,2.2fr)_minmax(0,1.4fr)_minmax(0,1.1fr)_minmax(0,1.3fr)_7.5rem] items-center gap-4 bg-slate-900/[0.03] px-4 py-2.5 text-xs font-medium opacity-65 md:grid dark:bg-white/[0.04]">
                     <div>软件</div>
                     <div>安装状态 / 当前版本</div>
                     <div>最新版本</div>
@@ -789,7 +822,7 @@ export function PackagesView() {
                   {softwareList.map((item) => {
                     const isSingleRefreshing = refreshingSoftwareId === item.id;
                     const canControlService = Boolean(item.service.unit);
-                    const webPreview = resolveSoftwareWebPreview(item);
+                    const extraActions = resolveSoftwareExtraActions(item);
 
                     const menuItems: ReactNode[] = [
                       <GlassDropdownMenuItem
@@ -805,8 +838,38 @@ export function PackagesView() {
                       >
                         刷新此软件状态
                       </GlassDropdownMenuItem>,
-                      <GlassDropdownMenuSeparator key="sep-install" />,
                     ];
+
+                    if (extraActions.length > 0) {
+                      menuItems.push(<GlassDropdownMenuSeparator key="sep-extra" />);
+                      for (const extra of extraActions) {
+                        menuItems.push(
+                          <GlassDropdownMenuItem
+                            key={`extra-${extra.id}`}
+                            disabled={extra.kind === "command" && hasRunningTask}
+                            className={
+                              extra.tone === "primary"
+                                ? "font-medium text-sky-600 dark:text-sky-400"
+                                : extra.tone === "danger"
+                                  ? "text-rose-600 dark:text-rose-400"
+                                  : undefined
+                            }
+                            onSelect={() => handleRunExtraAction(item, extra)}
+                          >
+                            <div className="flex w-full items-center justify-between gap-3">
+                              <span>{extra.label}</span>
+                              {extra.kind === "command" && extra.commandHint ? (
+                                <span className="font-mono text-[10px] opacity-50">
+                                  {extra.commandHint}
+                                </span>
+                              ) : null}
+                            </div>
+                          </GlassDropdownMenuItem>,
+                        );
+                      }
+                    }
+
+                    menuItems.push(<GlassDropdownMenuSeparator key="sep-install" />);
 
                     if (!item.installed) {
                       menuItems.push(
@@ -914,7 +977,7 @@ export function PackagesView() {
                     return (
                       <div
                         key={item.id}
-                        className="grid grid-cols-1 items-center gap-4 px-4 py-3.5 md:grid-cols-[minmax(0,2.2fr)_minmax(0,1.4fr)_minmax(0,1.1fr)_minmax(0,1.3fr)_10.5rem]"
+                        className="grid grid-cols-1 items-center gap-4 px-4 py-3.5 md:grid-cols-[minmax(0,2.2fr)_minmax(0,1.4fr)_minmax(0,1.1fr)_minmax(0,1.3fr)_7.5rem]"
                       >
                         {/* 软件名称与简介 */}
                         <div className="min-w-0">
@@ -995,25 +1058,6 @@ export function PackagesView() {
 
                         {/* 操作区 */}
                         <div className="flex items-center justify-end gap-1.5">
-                          {webPreview ? (
-                            <GlassButton
-                              size="sm"
-                              onClick={() => {
-                                setPreviewTarget({
-                                  title: `${item.name} Web 管理 · ${activeHostName}`,
-                                  mode: "ssh",
-                                  hostId: selectedHostId,
-                                  targetHost: "127.0.0.1",
-                                  targetPort: webPreview.port,
-                                  scheme: webPreview.scheme ?? "http",
-                                  initialPath: webPreview.path ?? "/",
-                                });
-                                setPreviewOpen(true);
-                              }}
-                            >
-                              {webPreview.label ?? "Web"}
-                            </GlassButton>
-                          ) : null}
                           {item.inspected && !item.installed ? (
                             <GlassButton
                               size="sm"
@@ -1335,12 +1379,6 @@ export function PackagesView() {
             })()
           : null}
       </DraggableGlassDialog>
-
-      <ServicePreviewDialog
-        open={previewOpen}
-        onOpenChange={setPreviewOpen}
-        target={previewTarget}
-      />
     </div>
   );
 }

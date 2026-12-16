@@ -6,10 +6,13 @@ import { FitAddon } from "@xterm/addon-fit";
 import { Terminal } from "@xterm/xterm";
 import { useEffect, useRef } from "react";
 
+import type { SoftwareTaskKind } from "@/lib/software/task-manager";
+
 import { FloatingWindowFrame, type FloatingWindowRect } from "./floating-window-frame";
 
 export type TaskWindowState = FloatingWindowRect & {
   id: string;
+  kind?: SoftwareTaskKind;
   hostId: string;
   hostName: string;
   title: string;

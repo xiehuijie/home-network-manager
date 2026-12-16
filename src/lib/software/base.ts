@@ -2,6 +2,7 @@ import type {
   HostExecutionContext,
   SoftwareActionKind,
   SoftwareDetailField,
+  SoftwareExtraAction,
   SoftwareMetadata,
   SoftwareServiceStatus,
   SoftwareStatusSnapshot,
@@ -84,11 +85,45 @@ export abstract class ManagedSoftware {
     };
   }
 
+  /**
+   * 软件包专属额外操作注册钩子：
+   * - 默认在软件已安装且声明了 `webPreview` 时，自动注册「Web 面板」同域预览操作；
+   * - 任意子类可覆写此方法（通常先合并 `super.getExtraActions(probe)`）以注册任意专属命令或面板操作。
+   */
+  getExtraActions(probe: SoftwareStatusProbeResult): SoftwareExtraAction[] {
+    if (!probe.installed || !probe.webPreview) {
+      return [];
+    }
+    return [
+      {
+        id: "web-panel",
+        label: probe.webPreview.label || "Web 面板",
+        kind: "web-preview",
+        tone: "primary",
+        preview: probe.webPreview,
+      },
+    ];
+  }
+
+  /**
+   * 执行该软件通过 `getExtraActions()` 注册的 `kind: "command"` 专属操作。
+   * 需要提供命令类扩展操作的子类覆写此方法即可。
+   */
+  async executeExtraAction(
+    _ctx: HostExecutionContext,
+    extraActionId: string,
+    _onChunk: (chunk: string) => void,
+    _signal?: AbortSignal,
+  ): Promise<StreamActionResult> {
+    throw new Error(`软件「${this.meta.name}」未实现额外操作：${extraActionId}`);
+  }
+
   /** 统一状态采集封装：自动补充元信息、采集时间与异常兜底 */
   async inspect(ctx: HostExecutionContext): Promise<SoftwareStatusSnapshot> {
     const checkedAt = new Date().toISOString();
     try {
       const probe = await this.getStatus(ctx);
+      const extraActions = this.getExtraActions(probe);
       return {
         id: this.meta.id,
         name: this.meta.name,
@@ -104,6 +139,7 @@ export abstract class ManagedSoftware {
         service: probe.service,
         details: probe.details,
         webPreview: probe.webPreview,
+        extraActions: extraActions.length > 0 ? extraActions : undefined,
         checkedAt,
       };
     } catch (err) {
@@ -233,9 +269,25 @@ export abstract class SystemAdapter {
     return this.getSoftwareList().map((s) => s.createInitialSnapshot());
   }
 
-  /** 并发采集本适配器下所有预置软件的状态 */
+  /** 受控并发采集本适配器下所有预置软件的状态（避免单连接瞬时并发过多触发 sshd MaxSessions 限制） */
   async inspectAllSoftware(ctx: HostExecutionContext): Promise<SoftwareStatusSnapshot[]> {
     const list = this.getSoftwareList();
-    return Promise.all(list.map((software) => software.inspect(ctx)));
+    const results = Array.from<SoftwareStatusSnapshot>({ length: list.length });
+    let cursor = 0;
+    const concurrency = Math.min(2, list.length);
+
+    const worker = async () => {
+      while (cursor < list.length) {
+        const idx = cursor;
+        cursor += 1;
+        const software = list[idx];
+        if (software) {
+          results[idx] = await software.inspect(ctx);
+        }
+      }
+    };
+
+    await Promise.all(Array.from({ length: concurrency }, () => worker()));
+    return results;
   }
 }

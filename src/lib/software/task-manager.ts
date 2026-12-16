@@ -1,5 +1,8 @@
 import { randomUUID } from "node:crypto";
 
+import { deployMeshConfig } from "../mesh/service";
+import { deployTransparentProxyToNodes } from "../proxy/proxy-service";
+import { deployServicesToGateways } from "../services/gateway-service";
 import { getSshHostRecord } from "../ssh/store";
 
 import { hostSoftwareService } from "./service";
@@ -7,7 +10,14 @@ import type { SoftwareActionKind, StreamActionResult } from "./types";
 
 export type SoftwareTaskStatus = "running" | "success" | "error";
 
-export type SoftwareTaskKind = "software" | "system" | "system-pkg";
+export type SoftwareTaskKind =
+  | "software"
+  | "software-extra"
+  | "system"
+  | "system-pkg"
+  | "mesh-deploy"
+  | "services-deploy"
+  | "proxy-deploy";
 
 export type SoftwareTaskInfo = {
   id: string;
@@ -33,6 +43,14 @@ export type CreateSoftwareTaskInput =
       action: SoftwareActionKind;
     }
   | {
+      kind: "software-extra";
+      hostId: string;
+      hostName?: string;
+      title: string;
+      softwareId: string;
+      extraActionId: string;
+    }
+  | {
       kind: "system";
       hostId: string;
       hostName?: string;
@@ -45,6 +63,13 @@ export type CreateSoftwareTaskInput =
       hostName?: string;
       title: string;
       packageName: string;
+    }
+  | {
+      kind: "mesh-deploy" | "services-deploy" | "proxy-deploy";
+      hostId?: string;
+      hostName?: string;
+      title: string;
+      hostIds?: string[];
     };
 
 type TaskEvent =
@@ -57,7 +82,7 @@ type InternalTask = SoftwareTaskInfo & {
   subscribers: Set<TaskSubscriber>;
 };
 
-const TASK_MANAGER_VERSION = 1;
+const TASK_MANAGER_VERSION = 3;
 const MAX_OUTPUT_CHARS = 512 * 1024;
 const FINISHED_TASK_TTL_MS = 2 * 60 * 60 * 1000;
 
@@ -154,27 +179,57 @@ export class SoftwareTaskManager {
   ): SoftwareTaskInfo {
     this.pruneExpired();
 
-    if (!runnerOverride) {
+    const isDeployKind =
+      input.kind === "mesh-deploy" ||
+      input.kind === "services-deploy" ||
+      input.kind === "proxy-deploy";
+
+    // 配置下发任务防重入：同一类型已有运行中的任务时直接复用返回，避免重复触发二次下发
+    if (isDeployKind) {
+      for (const existing of this.tasks.values()) {
+        if (existing.kind === input.kind && existing.status === "running") {
+          return this.toPublicInfo(existing);
+        }
+      }
+    }
+
+    if (
+      !runnerOverride &&
+      input.kind !== "mesh-deploy" &&
+      input.kind !== "services-deploy" &&
+      input.kind !== "proxy-deploy" &&
+      input.hostId
+    ) {
       const state = hostSoftwareService.getHostState(input.hostId);
       if (!state.verified || !state.adapterId) {
         throw new Error("请先为主机配置并校验系统适配器，再执行维护操作。");
       }
     }
 
-    const hostRecord = getSshHostRecord(input.hostId);
-    const hostName = input.hostName?.trim() || hostRecord?.name || "主机";
+    const hostId = input.hostId ?? input.kind;
+    const hostRecord = isDeployKind ? null : getSshHostRecord(hostId);
+    const hostName =
+      input.hostName?.trim() ||
+      hostRecord?.name ||
+      (input.kind === "mesh-deploy"
+        ? "WireGuard 组网"
+        : input.kind === "services-deploy"
+          ? "Nginx 网关"
+          : input.kind === "proxy-deploy"
+            ? "Mihomo 透明代理"
+            : "主机");
     const now = Date.now();
     const id = `task-${randomUUID()}`;
 
     const task: InternalTask = {
       id,
-      hostId: input.hostId,
+      hostId,
       hostName,
       title: input.title,
       kind: input.kind,
       status: "running",
       exitCode: null,
-      output: `$ 正在连接 ${hostName} 执行「${input.title}」...\n\n`,
+      output: `$ 正在启动「${input.title}」...\n\n`,
       createdAt: new Date(now).toISOString(),
       startedAt: now,
       subscribers: new Set(),
@@ -190,11 +245,30 @@ export class SoftwareTaskManager {
 
         if (runnerOverride) {
           result = await runnerOverride(onChunk);
+        } else if (input.kind === "mesh-deploy") {
+          const nextState = await deployMeshConfig(input.hostIds, onChunk);
+          const ok = Boolean(nextState.lastDeploy?.overallOk);
+          result = { ok, exitCode: ok ? 0 : 1 };
+        } else if (input.kind === "services-deploy") {
+          const nextState = await deployServicesToGateways(input.hostIds, onChunk);
+          const ok = Boolean(nextState.lastDeploy?.overallOk);
+          result = { ok, exitCode: ok ? 0 : 1 };
+        } else if (input.kind === "proxy-deploy") {
+          const { state: nextState } = await deployTransparentProxyToNodes(input.hostIds, onChunk);
+          const ok = Boolean(nextState.lastDeploy?.overallOk);
+          result = { ok, exitCode: ok ? 0 : 1 };
         } else if (input.kind === "software") {
           result = await hostSoftwareService.streamSoftwareAction(
             input.hostId,
             input.softwareId,
             input.action,
+            onChunk,
+          );
+        } else if (input.kind === "software-extra") {
+          result = await hostSoftwareService.streamSoftwareExtraAction(
+            input.hostId,
+            input.softwareId,
+            input.extraActionId,
             onChunk,
           );
         } else if (input.kind === "system-pkg") {
@@ -203,12 +277,14 @@ export class SoftwareTaskManager {
             input.packageName,
             onChunk,
           );
-        } else {
+        } else if (input.kind === "system") {
           result = await hostSoftwareService.streamSystemAction(
             input.hostId,
             input.actionId,
             onChunk,
           );
+        } else {
+          result = { ok: false, exitCode: 1 };
         }
 
         this.finishTask(task, result);

@@ -2,8 +2,10 @@ import type { SoftwareStatusProbeResult } from "../../../base";
 import type {
   HostExecutionContext,
   SoftwareDetailField,
+  SoftwareExtraAction,
   SoftwareMetadata,
   SoftwareServiceStatus,
+  StreamActionResult,
 } from "../../../types";
 import { DebianAptSoftware } from "../apt-software";
 import {
@@ -12,6 +14,7 @@ import {
   normalizeEnabledState,
   queryAptPackageStatus,
   querySystemdRuntimeMeta,
+  runAsRootScript,
 } from "../helpers";
 
 /**
@@ -169,5 +172,32 @@ export class WireGuardSoftware extends DebianAptSoftware {
       service: { unit, active, enabled },
       details,
     };
+  }
+
+  override getExtraActions(probe: SoftwareStatusProbeResult): SoftwareExtraAction[] {
+    const actions = super.getExtraActions(probe);
+    if (!probe.installed) return actions;
+    return [
+      ...actions,
+      {
+        id: "wg-show",
+        label: "查看隧道握手状态",
+        kind: "command",
+        commandHint: "wg show",
+      },
+    ];
+  }
+
+  override async executeExtraAction(
+    ctx: HostExecutionContext,
+    extraActionId: string,
+    onChunk: (chunk: string) => void,
+    signal?: AbortSignal,
+  ): Promise<StreamActionResult> {
+    if (extraActionId === "wg-show") {
+      onChunk("$ wg show\n");
+      return ctx.streamCommand(runAsRootScript("wg show"), onChunk, signal);
+    }
+    return super.executeExtraAction(ctx, extraActionId, onChunk, signal);
   }
 }

@@ -355,6 +355,42 @@ export class HostSoftwareService {
   }
 
   /**
+   * 流式执行受管软件通过统一注册机制声明的专属额外操作（如 Nginx 语法校验/重载、WireGuard 状态查询等），
+   * 并在完成后自动同步该软件最新状态到后端缓存。
+   */
+  async streamSoftwareExtraAction(
+    hostId: string,
+    softwareId: string,
+    extraActionId: string,
+    onChunk: (chunk: string) => void,
+    signal?: AbortSignal,
+    ctxOverride?: HostExecutionContext,
+  ): Promise<StreamActionResult> {
+    const current = this.getHostState(hostId);
+    if (!current.verified || !current.adapterId) {
+      throw new Error("请先为主机配置并校验系统适配器，再执行软件维护操作。");
+    }
+
+    const adapter = getSystemAdapter(current.adapterId);
+    const software = adapter.getSoftware(softwareId);
+    if (!software) {
+      throw new Error(`系统适配器「${adapter.label}」未注册软件：${softwareId}`);
+    }
+
+    const ctx = ctxOverride ?? createSshExecutionContext(hostId);
+    const result = await software.executeExtraAction(ctx, extraActionId, onChunk, signal);
+
+    try {
+      onChunk(`\n[sync] 正在同步「${software.meta.name}」最新状态到服务端缓存...\n`);
+      await this.refreshHostSoftware(hostId, { softwareId: software.meta.id }, ctx);
+    } catch {
+      // 不覆盖主动作结果
+    }
+
+    return result;
+  }
+
+  /**
    * 流式执行系统适配器特有的系统级维护操作（如 Debian 的 apt-get update / upgrade / autoremove），
    * 并在完成后自动刷新该主机的后端软件缓存。
    */

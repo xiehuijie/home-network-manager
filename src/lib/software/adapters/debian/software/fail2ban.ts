@@ -1,7 +1,13 @@
 import type { SoftwareStatusProbeResult } from "../../../base";
-import type { HostExecutionContext, SoftwareDetailField, SoftwareMetadata } from "../../../types";
+import type {
+  HostExecutionContext,
+  SoftwareDetailField,
+  SoftwareExtraAction,
+  SoftwareMetadata,
+  StreamActionResult,
+} from "../../../types";
 import { DebianAptSoftware } from "../apt-software";
-import { formatBytes, querySystemdRuntimeMeta } from "../helpers";
+import { formatBytes, querySystemdRuntimeMeta, runAsRootScript } from "../helpers";
 
 export class Fail2banSoftware extends DebianAptSoftware {
   readonly aptPackage = "fail2ban";
@@ -119,5 +125,38 @@ export class Fail2banSoftware extends DebianAptSoftware {
       ...base,
       details,
     };
+  }
+
+  override getExtraActions(probe: SoftwareStatusProbeResult): SoftwareExtraAction[] {
+    const actions = super.getExtraActions(probe);
+    if (!probe.installed) return actions;
+    return [
+      ...actions,
+      {
+        id: "fail2ban-status",
+        label: "查看防护 Jail 状态",
+        kind: "command",
+        commandHint: "fail2ban-client status",
+      },
+    ];
+  }
+
+  override async executeExtraAction(
+    ctx: HostExecutionContext,
+    extraActionId: string,
+    onChunk: (chunk: string) => void,
+    signal?: AbortSignal,
+  ): Promise<StreamActionResult> {
+    if (extraActionId === "fail2ban-status") {
+      onChunk("$ fail2ban-client status\n");
+      return ctx.streamCommand(
+        runAsRootScript(
+          'fail2ban-client status && for j in $(fail2ban-client status 2>/dev/null | sed -n "s/.*Jail list:[[:space:]]*//p" | tr "," " "); do echo ""; echo "=== Jail: $j ==="; fail2ban-client status "$j"; done',
+        ),
+        onChunk,
+        signal,
+      );
+    }
+    return super.executeExtraAction(ctx, extraActionId, onChunk, signal);
   }
 }

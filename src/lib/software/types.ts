@@ -46,7 +46,7 @@ export type SoftwareDetailField = {
 };
 
 export type SoftwareWebPreview = {
-  /** 按钮文案，默认「Web」 */
+  /** 按钮文案，默认「Web 面板」 */
   label?: string;
   /** 目标服务监听端口（远端主机本机端口，如 ddns-go 默认 9876） */
   port: number;
@@ -55,6 +55,34 @@ export type SoftwareWebPreview = {
   /** 初始路径，默认 "/" */
   path?: string;
 };
+
+/**
+ * 软件包专属额外操作统一注册模型：
+ * 任意系统适配器下的任意受管软件均可通过 ManagedSoftware.getExtraActions() 注册扩展动作，
+ * 前端 More 菜单自动按统一协议渲染与分发，无需针对具体软件硬编码。
+ */
+export type SoftwareExtraAction =
+  | {
+      /** 软件内唯一动作标识（如 web-panel） */
+      id: string;
+      /** More 菜单中显示的按钮文案 */
+      label: string;
+      /** 动作类型：通过 Node 后端同域转发打开 Web 管理面板 */
+      kind: "web-preview";
+      tone?: "default" | "primary" | "danger";
+      preview: SoftwareWebPreview;
+    }
+  | {
+      /** 软件内唯一动作标识（如 nginx-test / nginx-reload / wg-show） */
+      id: string;
+      /** More 菜单中显示的按钮文案 */
+      label: string;
+      /** 动作类型：在后端任务流窗口中执行该软件实现的专属命令 */
+      kind: "command";
+      commandHint?: string;
+      tone?: "default" | "primary" | "danger";
+      confirmMessage?: string;
+    };
 
 export type SoftwareStatusSnapshot = {
   id: string;
@@ -77,8 +105,10 @@ export type SoftwareStatusSnapshot = {
   service: SoftwareServiceStatus;
   /** 针对每款软件适配的结构化键值元数据与运行状态（在详情弹窗展示） */
   details?: SoftwareDetailField[];
-  /** 可选 Web 管理面板预览信息（供行内一键通过 Node 后端同域转发预览） */
+  /** 可选 Web 管理面板预览信息（向后兼容旧缓存；新逻辑统一收敛至 extraActions） */
   webPreview?: SoftwareWebPreview;
+  /** 该软件通过统一注册机制声明的专属额外操作（在 More 菜单内展示） */
+  extraActions?: SoftwareExtraAction[];
   /** 本条状态最近一次采集时间（ISO） */
   checkedAt?: string;
   /** 探测失败时的错误信息 */

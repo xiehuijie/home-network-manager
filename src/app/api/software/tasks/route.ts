@@ -53,15 +53,33 @@ export async function POST(request: Request) {
   const hostName = typeof body.hostName === "string" ? body.hostName.trim() : undefined;
   const title = typeof body.title === "string" ? body.title.trim() : "";
 
-  if (!hostId || !title) {
+  const kind =
+    body.kind === "system"
+      ? "system"
+      : body.kind === "system-pkg"
+        ? "system-pkg"
+        : body.kind === "software-extra"
+          ? "software-extra"
+          : body.kind === "mesh-deploy" ||
+              body.kind === "services-deploy" ||
+              body.kind === "proxy-deploy"
+            ? body.kind
+            : "software";
+
+  const isDeployKind =
+    kind === "mesh-deploy" || kind === "services-deploy" || kind === "proxy-deploy";
+
+  if ((!isDeployKind && !hostId) || !title) {
     return NextResponse.json({ ok: false, error: "缺少主机标识或任务标题。" }, { status: 400 });
   }
 
-  const kind =
-    body.kind === "system" ? "system" : body.kind === "system-pkg" ? "system-pkg" : "software";
-
   let input: CreateSoftwareTaskInput;
-  if (kind === "software") {
+  if (isDeployKind) {
+    const hostIds = Array.isArray(body.hostIds)
+      ? body.hostIds.filter((x): x is string => typeof x === "string")
+      : undefined;
+    input = { kind, hostId: hostId || kind, hostName, title, hostIds };
+  } else if (kind === "software") {
     const softwareId = typeof body.softwareId === "string" ? body.softwareId.trim() : "";
     const action =
       typeof body.action === "string" &&
@@ -75,6 +93,16 @@ export async function POST(request: Request) {
       );
     }
     input = { kind: "software", hostId, hostName, title, softwareId, action };
+  } else if (kind === "software-extra") {
+    const softwareId = typeof body.softwareId === "string" ? body.softwareId.trim() : "";
+    const extraActionId = typeof body.extraActionId === "string" ? body.extraActionId.trim() : "";
+    if (!softwareId || !extraActionId) {
+      return NextResponse.json(
+        { ok: false, error: "缺少有效的软件标识或专属操作 ID。" },
+        { status: 400 },
+      );
+    }
+    input = { kind: "software-extra", hostId, hostName, title, softwareId, extraActionId };
   } else if (kind === "system-pkg") {
     const packageName = typeof body.packageName === "string" ? body.packageName.trim() : "";
     if (!packageName) {

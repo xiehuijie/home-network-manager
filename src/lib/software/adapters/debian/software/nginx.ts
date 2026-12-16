@@ -1,7 +1,13 @@
 import type { SoftwareStatusProbeResult } from "../../../base";
-import type { HostExecutionContext, SoftwareDetailField, SoftwareMetadata } from "../../../types";
+import type {
+  HostExecutionContext,
+  SoftwareDetailField,
+  SoftwareExtraAction,
+  SoftwareMetadata,
+  StreamActionResult,
+} from "../../../types";
 import { DebianAptSoftware } from "../apt-software";
-import { formatBytes, querySystemdRuntimeMeta } from "../helpers";
+import { formatBytes, querySystemdRuntimeMeta, runAsRootScript } from "../helpers";
 
 export class NginxSoftware extends DebianAptSoftware {
   readonly aptPackage = "nginx";
@@ -97,5 +103,42 @@ export class NginxSoftware extends DebianAptSoftware {
       ...base,
       details,
     };
+  }
+
+  override getExtraActions(probe: SoftwareStatusProbeResult): SoftwareExtraAction[] {
+    const actions = super.getExtraActions(probe);
+    if (!probe.installed) return actions;
+    return [
+      ...actions,
+      {
+        id: "nginx-test",
+        label: "校验配置语法",
+        kind: "command",
+        commandHint: "nginx -t",
+      },
+      {
+        id: "nginx-reload",
+        label: "平滑重载配置",
+        kind: "command",
+        commandHint: "nginx -s reload",
+      },
+    ];
+  }
+
+  override async executeExtraAction(
+    ctx: HostExecutionContext,
+    extraActionId: string,
+    onChunk: (chunk: string) => void,
+    signal?: AbortSignal,
+  ): Promise<StreamActionResult> {
+    if (extraActionId === "nginx-test") {
+      onChunk("$ nginx -t\n");
+      return ctx.streamCommand(runAsRootScript("nginx -t"), onChunk, signal);
+    }
+    if (extraActionId === "nginx-reload") {
+      onChunk("$ nginx -t && nginx -s reload\n");
+      return ctx.streamCommand(runAsRootScript("nginx -t && nginx -s reload"), onChunk, signal);
+    }
+    return super.executeExtraAction(ctx, extraActionId, onChunk, signal);
   }
 }

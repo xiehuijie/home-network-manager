@@ -103,11 +103,17 @@ type MonitorEntry = {
   error?: string;
   telemetry?: SshHostTelemetry;
   inflight: Promise<SshHostRuntimeStatus> | null;
+  /** 建连并发去重，防止多路并发命令同时触发重复握手并互相覆盖 client */
+  connectPromise: Promise<Client> | null;
+  /** 单主机并发 SSH exec 通道计数与等待队列（严格低于 OpenSSH 默认 MaxSessions=10） */
+  activeExecs: number;
+  execWaiters: Array<() => void>;
 };
 
 const POLL_INTERVAL_MS = 60_000;
+const MAX_CONCURRENT_EXEC_PER_HOST = 4;
 
-const MONITOR_VERSION = 5;
+const MONITOR_VERSION = 6;
 
 class SshHostMonitor {
   readonly version = MONITOR_VERSION;
@@ -148,6 +154,9 @@ class SshHostMonitor {
         status: "offline",
         telemetry: record.lastTelemetry,
         inflight: null,
+        connectPromise: null,
+        activeExecs: 0,
+        execWaiters: [],
       };
       this.entries.set(record.id, entry);
     } else if (!entry.telemetry && record.lastTelemetry) {
@@ -301,9 +310,50 @@ class SshHostMonitor {
     }
   }
 
+  private async withHostExecSlot<T>(entry: MonitorEntry, fn: () => Promise<T>): Promise<T> {
+    if (entry.activeExecs >= MAX_CONCURRENT_EXEC_PER_HOST) {
+      await new Promise<void>((resolve) => {
+        entry.execWaiters.push(resolve);
+      });
+    }
+    entry.activeExecs += 1;
+    try {
+      return await fn();
+    } finally {
+      entry.activeExecs = Math.max(0, entry.activeExecs - 1);
+      const next = entry.execWaiters.shift();
+      if (next) next();
+    }
+  }
+
+  private async ensureEntryClient(entry: MonitorEntry, record: SshHostRecord): Promise<Client> {
+    if (entry.client) return entry.client;
+    if (entry.connectPromise) return entry.connectPromise;
+
+    const promise = (async (): Promise<Client> => {
+      const established = await connectSshHost(record, {
+        allowUntrustedForProbe: false,
+        timeoutMs: 10_000,
+      });
+      entry.client = established.client;
+      entry.status = "online";
+      this.attachClientLifecycle(entry, established.client);
+      return established.client;
+    })();
+
+    entry.connectPromise = promise;
+    try {
+      return await promise;
+    } finally {
+      if (entry.connectPromise === promise) {
+        entry.connectPromise = null;
+      }
+    }
+  }
+
   /**
    * 在指定主机的保活 SSH 连接上执行单条远程命令（若尚未建连则自动建立并纳入保活池）。
-   * 供 SSH 日志分析、软件包管理器等所有业务模块直接复用，避免每次操作都重新握手。
+   * 内置单主机并发信号量（最多 4 路并发 exec）与建连去重，避免批量探测时触发 OpenSSH MaxSessions=10 拒绝通道。
    */
   async runCommandOnHost(
     hostId: string,
@@ -315,30 +365,20 @@ class SshHostMonitor {
     }
 
     const entry = this.getOrCreateEntry(record);
-    if (!entry.client) {
-      const established = await connectSshHost(record, {
-        allowUntrustedForProbe: false,
-        timeoutMs: 10_000,
-      });
-      entry.client = established.client;
-      entry.status = "online";
-      this.attachClientLifecycle(entry, established.client);
-    }
 
-    try {
-      return await execSshCommand(entry.client, command);
-    } catch {
-      // 若长连接刚好闪断，清理后重试一次重连
-      this.closeEntryClient(entry);
-      const established = await connectSshHost(record, {
-        allowUntrustedForProbe: false,
-        timeoutMs: 10_000,
-      });
-      entry.client = established.client;
-      entry.status = "online";
-      this.attachClientLifecycle(entry, established.client);
-      return execSshCommand(entry.client, command);
-    }
+    return this.withHostExecSlot(entry, async () => {
+      const usedClient = await this.ensureEntryClient(entry, record);
+      try {
+        return await execSshCommand(usedClient, command);
+      } catch {
+        // 仅当出错的 client 仍是当前活跃连接时清理重连，避免误杀其他并发请求刚建好的新连接
+        if (entry.client === usedClient) {
+          this.closeEntryClient(entry);
+        }
+        const retryClient = await this.ensureEntryClient(entry, record);
+        return execSshCommand(retryClient, command);
+      }
+    });
   }
 
   /**
