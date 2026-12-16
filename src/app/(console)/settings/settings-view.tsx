@@ -1,6 +1,7 @@
 "use client";
 
 import { GlassBadge, GlassButton, GlassCard, GlassTabs } from "@home-network/liquid-glass";
+import { Checkbox } from "@home-network/liquid-glass/controls/Checkbox";
 import {
   GlassDropdownMenu,
   GlassDropdownMenuContent,
@@ -600,10 +601,11 @@ export function SettingsView() {
             <label className="flex min-w-0 flex-col gap-1.5">
               <span className="text-xs font-medium opacity-75">配置名称 *</span>
               <GlassInput
-                className="w-full min-w-0"
+                className="w-full! min-w-0"
                 placeholder="例如：主力 DeepSeek / 本地 Ollama"
                 value={name}
                 onValueChange={setName}
+                clearable={false}
                 required
               />
             </label>
@@ -611,7 +613,7 @@ export function SettingsView() {
             <GlassSelect
               label="服务运营商 *"
               placeholder="选择服务商"
-              className="w-full"
+              className="w-full! gap-1.5! [&>*:first-child]:text-xs! [&>*:first-child]:font-medium! [&>*:first-child]:opacity-75! [&_[data-glass-host]]:h-10! [&_[data-glass-host]]:text-sm!"
               value={provider}
               options={providerOptions}
               onValueChange={(val) => {
@@ -628,10 +630,11 @@ export function SettingsView() {
                 API Base URL {currentPreset.requiresBaseUrl ? "*" : "（可自定义反代网关）"}
               </span>
               <GlassInput
-                className="w-full min-w-0 font-mono"
+                className="w-full! min-w-0 font-mono"
                 placeholder={currentPreset.defaultBaseUrl || "https://your-gateway.example.com/v1"}
                 value={baseUrl}
                 onValueChange={setBaseUrl}
+                clearable={false}
                 required={currentPreset.requiresBaseUrl}
               />
             </label>
@@ -643,7 +646,7 @@ export function SettingsView() {
                 step="0.1"
                 min={0}
                 max={2}
-                className="w-full min-w-0"
+                className="w-full! min-w-0"
                 value={temperature}
                 onValueChange={setTemperature}
                 clearable={false}
@@ -657,10 +660,11 @@ export function SettingsView() {
             </span>
             <GlassInput
               type="password"
-              className="w-full min-w-0 font-mono"
+              className="w-full! min-w-0 font-mono"
               placeholder="sk-..."
               value={apiKey}
               onValueChange={setApiKey}
+              clearable={false}
               required={currentPreset.requiresApiKey}
             />
           </label>
@@ -670,7 +674,7 @@ export function SettingsView() {
               <label className="flex min-w-0 flex-1 flex-col gap-1.5">
                 <span className="text-xs font-medium opacity-75">模型 ID (Model) *</span>
                 <GlassInput
-                  className="w-full min-w-0 font-mono"
+                  className="w-full! min-w-0 font-mono"
                   placeholder="输入或点击下方常用模型名称"
                   value={model}
                   onValueChange={setModel}
@@ -680,8 +684,8 @@ export function SettingsView() {
               </label>
               <GlassButton
                 type="button"
-                size="md"
-                className="shrink-0"
+                size="sm"
+                className="h-10! shrink-0 px-4!"
                 disabled={testing}
                 onClick={() => void handleInlineTest()}
               >
@@ -727,22 +731,19 @@ export function SettingsView() {
           <label className="flex min-w-0 flex-col gap-1.5">
             <span className="text-xs font-medium opacity-75">附加角色提示词（可选）</span>
             <GlassInput
-              className="w-full min-w-0"
+              className="w-full! min-w-0"
               placeholder="仅对该模型生效的额外指令补充"
               value={systemPrompt}
               onValueChange={setSystemPrompt}
+              clearable={false}
             />
           </label>
 
-          <label className="inline-flex cursor-pointer items-center gap-2 text-xs">
-            <input
-              type="checkbox"
-              checked={setAsDefault}
-              onChange={(e) => setSetAsDefault(e.target.checked)}
-              className="size-4 rounded accent-sky-600"
-            />
-            <span>设为全站默认 AI 助手</span>
-          </label>
+          <Checkbox
+            checked={setAsDefault}
+            onChange={(checked) => setSetAsDefault(checked === true)}
+            label="设为全站默认 AI 助手"
+          />
 
           {formError ? (
             <div

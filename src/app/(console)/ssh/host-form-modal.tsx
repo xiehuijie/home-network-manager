@@ -1,11 +1,6 @@
 "use client";
 
 import { GlassButton, GlassTabs } from "@home-network/liquid-glass";
-import {
-  GlassDialog,
-  GlassDialogContent,
-  GlassDialogTitle,
-} from "@home-network/liquid-glass/glass-dialog";
 import { GlassInput } from "@home-network/liquid-glass/glass-input";
 import {
   useEffect,
@@ -14,8 +9,9 @@ import {
   type ChangeEvent,
   type DragEvent,
   type FormEvent,
-  type PointerEvent as ReactPointerEvent,
 } from "react";
+
+import { DraggableGlassDialog } from "../components/draggable-glass-dialog";
 
 import type {
   SshAuthType,
@@ -54,21 +50,9 @@ export function HostFormModal({ open, initialHost, onClose, onSaved }: HostFormM
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // 窗口拖动位移（使用独立 CSS translate，不与 GlassDialog 自身的 scale 开关动效冲突）
-  const [offset, setOffset] = useState({ x: 0, y: 0 });
-  const [dragging, setDragging] = useState(false);
-  const dragStateRef = useRef<{
-    pointerId: number;
-    startX: number;
-    startY: number;
-    originX: number;
-    originY: number;
-  } | null>(null);
-  const dialogContentRef = useRef<HTMLDivElement | null>(null);
-
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  // 每次打开弹窗时同步表单初始值并重置窗口位置（保持组件挂载，确保关闭退场动画完整播放）
+  // 每次打开弹窗时同步表单初始值（保持组件挂载，确保关闭退场动画完整播放）
   useEffect(() => {
     if (!open) return;
     setName(initialHost?.name ?? "");
@@ -86,57 +70,7 @@ export function HostFormModal({ open, initialHost, onClose, onSaved }: HostFormM
     setDescription(initialHost?.description ?? "");
     setTestResult(null);
     setError(null);
-    setOffset({ x: 0, y: 0 });
-    setDragging(false);
-    dragStateRef.current = null;
   }, [open, initialHost]);
-
-  function handleHeaderPointerDown(event: ReactPointerEvent<HTMLDivElement>) {
-    if (event.button !== 0) return;
-    // 点击标题栏内的按钮时不触发拖动
-    if ((event.target as HTMLElement).closest("button, a, input")) {
-      return;
-    }
-    event.currentTarget.setPointerCapture(event.pointerId);
-    dragStateRef.current = {
-      pointerId: event.pointerId,
-      startX: event.clientX,
-      startY: event.clientY,
-      originX: offset.x,
-      originY: offset.y,
-    };
-    setDragging(true);
-  }
-
-  function handleHeaderPointerMove(event: ReactPointerEvent<HTMLDivElement>) {
-    const state = dragStateRef.current;
-    if (!state || state.pointerId !== event.pointerId) return;
-
-    const rawX = state.originX + (event.clientX - state.startX);
-    const rawY = state.originY + (event.clientY - state.startY);
-
-    // 限制窗口不完全拖出视口外
-    const maxX = Math.max(120, Math.floor(window.innerWidth * 0.42));
-    const maxY = Math.max(80, Math.floor(window.innerHeight * 0.36));
-    const clampedX = Math.max(-maxX, Math.min(maxX, rawX));
-    const clampedY = Math.max(-maxY, Math.min(maxY, rawY));
-
-    setOffset({ x: clampedX, y: clampedY });
-
-    // 通知 Liquid Glass 引擎在下一帧重采窗口后方折射位置
-    dialogContentRef.current?.dispatchEvent(new Event("glass-measure"));
-  }
-
-  function handleHeaderPointerUp(event: ReactPointerEvent<HTMLDivElement>) {
-    const state = dragStateRef.current;
-    if (!state || state.pointerId !== event.pointerId) return;
-    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
-      event.currentTarget.releasePointerCapture(event.pointerId);
-    }
-    dragStateRef.current = null;
-    setDragging(false);
-    dialogContentRef.current?.dispatchEvent(new Event("glass-measure"));
-  }
 
   async function loadKeyFile(file: File) {
     if (file.size > 128 * 1024) {
@@ -285,384 +219,346 @@ export function HostFormModal({ open, initialHost, onClose, onSaved }: HostFormM
   }
 
   return (
-    <GlassDialog
+    <DraggableGlassDialog
       open={open}
-      modal
       onOpenChange={(nextOpen) => {
         if (!nextOpen) {
           onClose();
         }
       }}
-    >
-      <GlassDialogContent
-        ref={dialogContentRef}
-        dim={0.45}
-        style={{
-          translate: `${offset.x}px ${offset.y}px`,
-        }}
-        className="w-[min(40rem,calc(100vw-2rem))] max-h-[88dvh] gap-0! rounded-[28px] px-0! pt-0! pb-0!"
-      >
-        <form
-          onSubmit={(e) => void handleSubmit(e)}
-          className="flex max-h-[88dvh] min-w-0 flex-col overflow-hidden rounded-[inherit]"
-        >
-          {/* 可拖动标题栏（双击归位） */}
-          <div
-            onPointerDown={handleHeaderPointerDown}
-            onPointerMove={handleHeaderPointerMove}
-            onPointerUp={handleHeaderPointerUp}
-            onPointerCancel={handleHeaderPointerUp}
-            onDoubleClick={() => setOffset({ x: 0, y: 0 })}
-            title="按住拖动窗口，双击居中归位"
-            className={`flex shrink-0 select-none items-center justify-between gap-3 border-b border-black/6 px-5 py-3 dark:border-white/10 ${
-              dragging ? "cursor-grabbing" : "cursor-grab"
-            }`}
+      title={isEdit ? `编辑主机 · ${initialHost.name}` : "添加 SSH 主机"}
+      widthClassName="w-[min(40rem,calc(100vw-2rem))]"
+      maxHeightClassName="max-h-[88dvh]"
+      bodyClassName="px-5 py-3.5"
+      footer={
+        <div className="flex items-center justify-end gap-2.5">
+          <GlassButton type="button" onClick={onClose}>
+            取消
+          </GlassButton>
+          <GlassButton
+            type="submit"
+            form="ssh-host-form"
+            material="tinted"
+            className="bg-sky-600 text-white"
+            disabled={saving}
           >
-            <div className="flex min-w-0 items-center gap-2">
-              <span aria-hidden="true" className="flex shrink-0 flex-col gap-1 opacity-40">
-                <span className="h-0.5 w-3 rounded-full bg-current" />
-                <span className="h-0.5 w-3 rounded-full bg-current" />
-              </span>
-              <GlassDialogTitle className="truncate text-base font-semibold tracking-tight">
-                {isEdit ? `编辑主机 · ${initialHost.name}` : "添加 SSH 主机"}
-              </GlassDialogTitle>
-            </div>
-            <GlassButton type="button" size="sm" onClick={onClose}>
-              关闭
-            </GlassButton>
-          </div>
+            {saving ? "保存中…" : isEdit ? "保存修改" : "创建主机"}
+          </GlassButton>
+        </div>
+      }
+    >
+      <form
+        id="ssh-host-form"
+        onSubmit={(e) => void handleSubmit(e)}
+        className="flex min-w-0 flex-col gap-3.5"
+      >
+        <div className="grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-2">
+          <label className="flex min-w-0 flex-col gap-1.5">
+            <span className="text-xs font-medium opacity-75">主机名称 *</span>
+            <GlassInput
+              className="w-full min-w-0"
+              placeholder="例如：主路由 OpenWrt / PVE 宿主机"
+              value={name}
+              onValueChange={setName}
+              required
+            />
+          </label>
 
-          {/* 内部独立滚动区：滚动条紧贴弹窗最右侧边缘 */}
-          <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-3.5 overflow-x-hidden overflow-y-auto px-5 py-3.5">
-            <div className="grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-2">
-              <label className="flex min-w-0 flex-col gap-1.5">
-                <span className="text-xs font-medium opacity-75">主机名称 *</span>
-                <GlassInput
-                  className="w-full min-w-0"
-                  placeholder="例如：主路由 OpenWrt / PVE 宿主机"
-                  value={name}
-                  onValueChange={setName}
-                  required
-                />
-              </label>
+          <label className="flex min-w-0 flex-col gap-1.5">
+            <span className="text-xs font-medium opacity-75">标签（逗号分隔）</span>
+            <GlassInput
+              className="w-full min-w-0"
+              placeholder="例如：router, openwrt, core"
+              value={tagsText}
+              onValueChange={setTagsText}
+            />
+          </label>
 
-              <label className="flex min-w-0 flex-col gap-1.5">
-                <span className="text-xs font-medium opacity-75">标签（逗号分隔）</span>
-                <GlassInput
-                  className="w-full min-w-0"
-                  placeholder="例如：router, openwrt, core"
-                  value={tagsText}
-                  onValueChange={setTagsText}
-                />
-              </label>
+          <label className="flex min-w-0 flex-col gap-1.5">
+            <span className="text-xs font-medium opacity-75">主机地址（IP 或域名）*</span>
+            <GlassInput
+              className="w-full min-w-0"
+              placeholder="例如：192.168.1.1"
+              value={host}
+              onValueChange={setHost}
+              required
+            />
+          </label>
 
-              <label className="flex min-w-0 flex-col gap-1.5">
-                <span className="text-xs font-medium opacity-75">主机地址（IP 或域名）*</span>
-                <GlassInput
-                  className="w-full min-w-0"
-                  placeholder="例如：192.168.1.1"
-                  value={host}
-                  onValueChange={setHost}
-                  required
-                />
-              </label>
-
-              <div className="grid min-w-0 grid-cols-12 gap-3">
-                <label className="col-span-4 flex min-w-0 flex-col gap-1.5">
-                  <span className="text-xs font-medium opacity-75">端口 *</span>
-                  <GlassInput
-                    className="w-full min-w-0"
-                    type="number"
-                    min={1}
-                    max={65535}
-                    value={port}
-                    onValueChange={setPort}
-                    clearable={false}
-                    required
-                  />
-                </label>
-
-                <label className="col-span-8 flex min-w-0 flex-col gap-1.5">
-                  <span className="text-xs font-medium opacity-75">SSH 用户名 *</span>
-                  <GlassInput
-                    className="w-full min-w-0"
-                    placeholder="root"
-                    value={username}
-                    onValueChange={setUsername}
-                    clearable={false}
-                    required
-                  />
-                </label>
-              </div>
-            </div>
-
-            <div className="flex min-w-0 flex-col gap-2.5 rounded-2xl bg-black/[0.03] p-3 dark:bg-white/[0.04]">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-xs font-medium opacity-80">身份认证方式</span>
-                <GlassTabs
-                  aria-label="身份认证方式"
-                  size="sm"
-                  value={authType}
-                  onValueChange={(value) => setAuthType(value as SshAuthType)}
-                  options={[
-                    { value: "password", label: "密码认证" },
-                    { value: "privateKey", label: "私钥认证" },
-                  ]}
-                />
-              </div>
-
-              {authType === "password" ? (
-                <label className="flex min-w-0 flex-col gap-1.5">
-                  <span className="text-xs font-medium opacity-75">
-                    SSH 登录密码{" "}
-                    {isEdit && initialHost.hasPassword ? "（留空则保持原密码不变）" : "*"}
-                  </span>
-                  <GlassInput
-                    type="password"
-                    className="w-full min-w-0"
-                    placeholder={
-                      isEdit && initialHost.hasPassword ? "••••••••（已配置）" : "输入 SSH 密码"
-                    }
-                    value={password}
-                    onValueChange={setPassword}
-                    required={!isEdit || !initialHost.hasPassword}
-                  />
-                </label>
-              ) : (
-                <div className="flex min-w-0 flex-col gap-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-xs font-medium opacity-75">PEM / OpenSSH 私钥 *</span>
-
-                    <div className="flex items-center gap-2">
-                      <input
-                        ref={fileInputRef}
-                        type="file"
-                        accept=".pem,.key,.ppk,.txt,id_rsa,id_ed25519,id_ecdsa,*"
-                        onChange={handleKeyFileChange}
-                        className="hidden"
-                      />
-                      <GlassButton
-                        type="button"
-                        size="sm"
-                        onClick={() => fileInputRef.current?.click()}
-                      >
-                        选择密钥文件
-                      </GlassButton>
-                      {privateKey ? (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setPrivateKey("");
-                            setKeyFileName(null);
-                          }}
-                          className="text-xs opacity-65 transition hover:opacity-100"
-                        >
-                          清空
-                        </button>
-                      ) : null}
-                    </div>
-                  </div>
-
-                  <div
-                    onDragOver={(e) => {
-                      e.preventDefault();
-                      setIsDraggingKey(true);
-                    }}
-                    onDragLeave={() => setIsDraggingKey(false)}
-                    onDrop={handleKeyDrop}
-                    className={`group relative overflow-hidden rounded-2xl border transition-colors ${
-                      isDraggingKey
-                        ? "border-sky-400/80 bg-sky-500/12"
-                        : "border-black/12 bg-white/55 focus-within:border-sky-500/60 dark:border-white/14 dark:bg-black/40 dark:focus-within:border-sky-400/60"
-                    }`}
-                  >
-                    {keyFileName ? (
-                      <div className="flex items-center justify-between border-b border-black/8 bg-black/[0.03] px-3.5 py-1.5 text-[11px] dark:border-white/10 dark:bg-white/[0.04]">
-                        <span className="truncate font-mono text-sky-700 dark:text-sky-300">
-                          已导入：{keyFileName}
-                        </span>
-                        <span className="shrink-0 opacity-60">{privateKey.length} 字符</span>
-                      </div>
-                    ) : null}
-                    <textarea
-                      rows={4}
-                      value={privateKey}
-                      onChange={(e) => {
-                        setPrivateKey(e.target.value);
-                        if (keyFileName) setKeyFileName(null);
-                      }}
-                      placeholder="粘贴私钥内容，或将本地密钥文件（如 id_ed25519 / .pem）拖拽至此…"
-                      required={!isEdit || !initialHost.hasPrivateKey}
-                      className="block w-full resize-none bg-transparent px-3.5 py-3 font-mono text-xs leading-relaxed text-neutral-900 placeholder:text-neutral-500 focus:outline-none dark:text-neutral-100 dark:placeholder:text-neutral-400"
-                    />
-                  </div>
-
-                  <label className="flex min-w-0 flex-col gap-1.5">
-                    <span className="text-xs font-medium opacity-75">
-                      私钥口令 Passphrase（可选）
-                    </span>
-                    <GlassInput
-                      type="password"
-                      className="w-full min-w-0"
-                      placeholder={
-                        isEdit && initialHost.hasPassphrase
-                          ? "••••••••（已配置）"
-                          : "若私钥无口令可留空"
-                      }
-                      value={passphrase}
-                      onValueChange={setPassphrase}
-                    />
-                  </label>
-                </div>
-              )}
-            </div>
-
-            <div className="flex min-w-0 flex-col gap-2.5 rounded-2xl bg-black/[0.03] p-3 dark:bg-white/[0.04]">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="min-w-0">
-                  <span className="text-xs font-medium opacity-80">连接测试与可信指纹</span>
-                  <p className="text-[11px] opacity-60">
-                    可直接测试连通性并获取远端 SHA256 指纹，一键填入后保存。
-                  </p>
-                </div>
-                <GlassTabs
-                  aria-label="主机公钥指纹策略"
-                  size="sm"
-                  value={fingerprintPolicy}
-                  onValueChange={(value) => setFingerprintPolicy(value as SshFingerprintPolicy)}
-                  options={[
-                    { value: "strict", label: "严格校验" },
-                    { value: "tofu", label: "首次信任 (TOFU)" },
-                  ]}
-                />
-              </div>
-
-              <div className="flex min-w-0 flex-col gap-2 sm:flex-row sm:items-end">
-                <label className="flex min-w-0 flex-1 flex-col gap-1.5">
-                  <span className="text-xs font-medium opacity-75">可信 SHA256 指纹</span>
-                  <GlassInput
-                    className="w-full min-w-0 font-mono"
-                    placeholder="SHA256:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
-                    value={trustedFingerprint}
-                    onValueChange={setTrustedFingerprint}
-                    clearable={false}
-                  />
-                </label>
-
-                <GlassButton
-                  type="button"
-                  size="md"
-                  className="shrink-0"
-                  disabled={testing}
-                  onClick={() => void handleInlineTest()}
-                >
-                  {testing ? "测试中…" : "连接测试"}
-                </GlassButton>
-              </div>
-
-              {testResult ? (
-                <div
-                  className={`flex min-w-0 flex-col gap-2 rounded-2xl border px-3.5 py-3 text-xs ${
-                    testResult.ok
-                      ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-900 dark:text-emerald-100"
-                      : "border-amber-500/35 bg-amber-500/10 text-amber-950 dark:text-amber-100"
-                  }`}
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="font-medium">
-                      {testResult.ok ? "连接测试通过" : "已收到远端响应"} · 耗时{" "}
-                      {testResult.latencyMs}ms
-                    </span>
-                    {testResult.remoteInfo ? (
-                      <span className="font-mono text-[11px] opacity-80">
-                        {testResult.remoteInfo}
-                      </span>
-                    ) : null}
-                  </div>
-
-                  {testResult.error ? (
-                    <p className="leading-relaxed opacity-90">{testResult.error}</p>
-                  ) : null}
-
-                  {testResult.fingerprint ? (
-                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                      <div className="min-w-0 flex-1">
-                        <span className="opacity-75">远端指纹：</span>
-                        <code className="break-all font-mono text-[11px]">
-                          {testResult.fingerprint}
-                        </code>
-                      </div>
-                      {trustedFingerprint.trim() !== testResult.fingerprint ? (
-                        <GlassButton
-                          type="button"
-                          size="sm"
-                          material="tinted"
-                          className="shrink-0 bg-emerald-600 text-white"
-                          onClick={() => {
-                            const fp = testResult.fingerprint ?? "";
-                            setTrustedFingerprint(fp);
-                            setTestResult((prev) =>
-                              prev
-                                ? {
-                                    ...prev,
-                                    ok: true,
-                                    expectedFingerprint: fp,
-                                    fingerprintStatus: "matched",
-                                    error: undefined,
-                                  }
-                                : null,
-                            );
-                          }}
-                        >
-                          填入可信指纹
-                        </GlassButton>
-                      ) : (
-                        <span className="shrink-0 text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
-                          已匹配当前可信指纹
-                        </span>
-                      )}
-                    </div>
-                  ) : null}
-                </div>
-              ) : null}
-            </div>
-
-            <label className="flex min-w-0 flex-col gap-1.5">
-              <span className="text-xs font-medium opacity-75">备注说明（可选）</span>
+          <div className="grid min-w-0 grid-cols-12 gap-3">
+            <label className="col-span-4 flex min-w-0 flex-col gap-1.5">
+              <span className="text-xs font-medium opacity-75">端口 *</span>
               <GlassInput
                 className="w-full min-w-0"
-                placeholder="例如：客厅主路由，负责拨号与 DHCP"
-                value={description}
-                onValueChange={setDescription}
+                type="number"
+                min={1}
+                max={65535}
+                value={port}
+                onValueChange={setPort}
+                clearable={false}
+                required
               />
             </label>
 
-            {error ? (
-              <div
-                role="alert"
-                className="rounded-2xl border border-rose-500/30 bg-rose-500/12 px-4 py-2.5 text-xs font-medium text-rose-700 dark:text-rose-200"
-              >
-                {error}
-              </div>
-            ) : null}
+            <label className="col-span-8 flex min-w-0 flex-col gap-1.5">
+              <span className="text-xs font-medium opacity-75">SSH 用户名 *</span>
+              <GlassInput
+                className="w-full min-w-0"
+                placeholder="root"
+                value={username}
+                onValueChange={setUsername}
+                clearable={false}
+                required
+              />
+            </label>
+          </div>
+        </div>
+
+        <div className="flex min-w-0 flex-col gap-2.5 rounded-2xl bg-black/[0.03] p-3 dark:bg-white/[0.04]">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs font-medium opacity-80">身份认证方式</span>
+            <GlassTabs
+              aria-label="身份认证方式"
+              size="sm"
+              value={authType}
+              onValueChange={(value) => setAuthType(value as SshAuthType)}
+              options={[
+                { value: "password", label: "密码认证" },
+                { value: "privateKey", label: "私钥认证" },
+              ]}
+            />
           </div>
 
-          {/* 固定底部操作栏 */}
-          <div className="flex shrink-0 items-center justify-end gap-2.5 border-t border-black/6 px-5 py-3 dark:border-white/10">
-            <GlassButton type="button" onClick={onClose}>
-              取消
-            </GlassButton>
+          {authType === "password" ? (
+            <label className="flex min-w-0 flex-col gap-1.5">
+              <span className="text-xs font-medium opacity-75">
+                SSH 登录密码 {isEdit && initialHost.hasPassword ? "（留空则保持原密码不变）" : "*"}
+              </span>
+              <GlassInput
+                type="password"
+                className="w-full min-w-0"
+                placeholder={
+                  isEdit && initialHost.hasPassword ? "••••••••（已配置）" : "输入 SSH 密码"
+                }
+                value={password}
+                onValueChange={setPassword}
+                required={!isEdit || !initialHost.hasPassword}
+              />
+            </label>
+          ) : (
+            <div className="flex min-w-0 flex-col gap-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-medium opacity-75">PEM / OpenSSH 私钥 *</span>
+
+                <div className="flex items-center gap-2">
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept=".pem,.key,.ppk,.txt,id_rsa,id_ed25519,id_ecdsa,*"
+                    onChange={handleKeyFileChange}
+                    className="hidden"
+                  />
+                  <GlassButton
+                    type="button"
+                    size="sm"
+                    onClick={() => fileInputRef.current?.click()}
+                  >
+                    选择密钥文件
+                  </GlassButton>
+                  {privateKey ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPrivateKey("");
+                        setKeyFileName(null);
+                      }}
+                      className="text-xs opacity-65 transition hover:opacity-100"
+                    >
+                      清空
+                    </button>
+                  ) : null}
+                </div>
+              </div>
+
+              <div
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setIsDraggingKey(true);
+                }}
+                onDragLeave={() => setIsDraggingKey(false)}
+                onDrop={handleKeyDrop}
+                className={`group relative overflow-hidden rounded-2xl border transition-colors ${
+                  isDraggingKey
+                    ? "border-sky-400/80 bg-sky-500/12"
+                    : "border-black/12 bg-white/55 focus-within:border-sky-500/60 dark:border-white/14 dark:bg-black/40 dark:focus-within:border-sky-400/60"
+                }`}
+              >
+                {keyFileName ? (
+                  <div className="flex items-center justify-between border-b border-black/8 bg-black/[0.03] px-3.5 py-1.5 text-[11px] dark:border-white/10 dark:bg-white/[0.04]">
+                    <span className="truncate font-mono text-sky-700 dark:text-sky-300">
+                      已导入：{keyFileName}
+                    </span>
+                    <span className="shrink-0 opacity-60">{privateKey.length} 字符</span>
+                  </div>
+                ) : null}
+                <textarea
+                  rows={4}
+                  value={privateKey}
+                  onChange={(e) => {
+                    setPrivateKey(e.target.value);
+                    if (keyFileName) setKeyFileName(null);
+                  }}
+                  placeholder="粘贴私钥内容，或将本地密钥文件（如 id_ed25519 / .pem）拖拽至此…"
+                  required={!isEdit || !initialHost.hasPrivateKey}
+                  className="block w-full resize-none bg-transparent px-3.5 py-3 font-mono text-xs leading-relaxed text-neutral-900 placeholder:text-neutral-500 focus:outline-none dark:text-neutral-100 dark:placeholder:text-neutral-400"
+                />
+              </div>
+
+              <label className="flex min-w-0 flex-col gap-1.5">
+                <span className="text-xs font-medium opacity-75">私钥口令 Passphrase（可选）</span>
+                <GlassInput
+                  type="password"
+                  className="w-full min-w-0"
+                  placeholder={
+                    isEdit && initialHost.hasPassphrase
+                      ? "••••••••（已配置）"
+                      : "若私钥无口令可留空"
+                  }
+                  value={passphrase}
+                  onValueChange={setPassphrase}
+                />
+              </label>
+            </div>
+          )}
+        </div>
+
+        <div className="flex min-w-0 flex-col gap-2.5 rounded-2xl bg-black/[0.03] p-3 dark:bg-white/[0.04]">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="min-w-0">
+              <span className="text-xs font-medium opacity-80">连接测试与可信指纹</span>
+              <p className="text-[11px] opacity-60">
+                可直接测试连通性并获取远端 SHA256 指纹，一键填入后保存。
+              </p>
+            </div>
+            <GlassTabs
+              aria-label="主机公钥指纹策略"
+              size="sm"
+              value={fingerprintPolicy}
+              onValueChange={(value) => setFingerprintPolicy(value as SshFingerprintPolicy)}
+              options={[
+                { value: "strict", label: "严格校验" },
+                { value: "tofu", label: "首次信任 (TOFU)" },
+              ]}
+            />
+          </div>
+
+          <div className="flex min-w-0 flex-col gap-2 sm:flex-row sm:items-end">
+            <label className="flex min-w-0 flex-1 flex-col gap-1.5">
+              <span className="text-xs font-medium opacity-75">可信 SHA256 指纹</span>
+              <GlassInput
+                className="w-full min-w-0 font-mono"
+                placeholder="SHA256:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+                value={trustedFingerprint}
+                onValueChange={setTrustedFingerprint}
+                clearable={false}
+              />
+            </label>
+
             <GlassButton
-              type="submit"
-              material="tinted"
-              className="bg-sky-600 text-white"
-              disabled={saving}
+              type="button"
+              size="md"
+              className="shrink-0"
+              disabled={testing}
+              onClick={() => void handleInlineTest()}
             >
-              {saving ? "保存中…" : isEdit ? "保存修改" : "创建主机"}
+              {testing ? "测试中…" : "连接测试"}
             </GlassButton>
           </div>
-        </form>
-      </GlassDialogContent>
-    </GlassDialog>
+
+          {testResult ? (
+            <div
+              className={`flex min-w-0 flex-col gap-2 rounded-2xl border px-3.5 py-3 text-xs ${
+                testResult.ok
+                  ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-900 dark:text-emerald-100"
+                  : "border-amber-500/35 bg-amber-500/10 text-amber-950 dark:text-amber-100"
+              }`}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-medium">
+                  {testResult.ok ? "连接测试通过" : "已收到远端响应"} · 耗时 {testResult.latencyMs}
+                  ms
+                </span>
+                {testResult.remoteInfo ? (
+                  <span className="font-mono text-[11px] opacity-80">{testResult.remoteInfo}</span>
+                ) : null}
+              </div>
+
+              {testResult.error ? (
+                <p className="leading-relaxed opacity-90">{testResult.error}</p>
+              ) : null}
+
+              {testResult.fingerprint ? (
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                  <div className="min-w-0 flex-1">
+                    <span className="opacity-75">远端指纹：</span>
+                    <code className="break-all font-mono text-[11px]">
+                      {testResult.fingerprint}
+                    </code>
+                  </div>
+                  {trustedFingerprint.trim() !== testResult.fingerprint ? (
+                    <GlassButton
+                      type="button"
+                      size="sm"
+                      material="tinted"
+                      className="shrink-0 bg-emerald-600 text-white"
+                      onClick={() => {
+                        const fp = testResult.fingerprint ?? "";
+                        setTrustedFingerprint(fp);
+                        setTestResult((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                ok: true,
+                                expectedFingerprint: fp,
+                                fingerprintStatus: "matched",
+                                error: undefined,
+                              }
+                            : null,
+                        );
+                      }}
+                    >
+                      填入可信指纹
+                    </GlassButton>
+                  ) : (
+                    <span className="shrink-0 text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
+                      已匹配当前可信指纹
+                    </span>
+                  )}
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+
+        <label className="flex min-w-0 flex-col gap-1.5">
+          <span className="text-xs font-medium opacity-75">备注说明（可选）</span>
+          <GlassInput
+            className="w-full min-w-0"
+            placeholder="例如：客厅主路由，负责拨号与 DHCP"
+            value={description}
+            onValueChange={setDescription}
+          />
+        </label>
+
+        {error ? (
+          <div
+            role="alert"
+            className="rounded-2xl border border-rose-500/30 bg-rose-500/12 px-4 py-2.5 text-xs font-medium text-rose-700 dark:text-rose-200"
+          >
+            {error}
+          </div>
+        ) : null}
+      </form>
+    </DraggableGlassDialog>
   );
 }

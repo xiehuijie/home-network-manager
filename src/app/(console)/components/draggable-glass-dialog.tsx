@@ -1,6 +1,7 @@
 "use client";
 
 import { GlassButton } from "@home-network/liquid-glass";
+import { COHESION, getGlassEngine } from "@home-network/liquid-glass/engine";
 import {
   GlassDialog,
   GlassDialogContent,
@@ -8,11 +9,45 @@ import {
 } from "@home-network/liquid-glass/glass-dialog";
 import {
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from "react";
+
+const useIsomorphicLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
+
+let openDialogCount = 0;
+let restoreCohesionTimer: ReturnType<typeof setTimeout> | null = null;
+
+function suspendGlassCohesion() {
+  if (restoreCohesionTimer !== null) {
+    clearTimeout(restoreCohesionTimer);
+    restoreCohesionTimer = null;
+  }
+  openDialogCount += 1;
+  if (COHESION.on) {
+    COHESION.on = false;
+    getGlassEngine()?.wake();
+  }
+}
+
+function releaseGlassCohesion() {
+  openDialogCount = Math.max(0, openDialogCount - 1);
+  if (openDialogCount > 0) return;
+  if (restoreCohesionTimer !== null) {
+    clearTimeout(restoreCohesionTimer);
+  }
+  // 等弹窗关闭过渡动画（约 150ms）结束后再恢复内聚融合，避免退场瞬间闪现跨层粘连
+  restoreCohesionTimer = setTimeout(() => {
+    restoreCohesionTimer = null;
+    if (openDialogCount === 0 && !COHESION.on) {
+      COHESION.on = true;
+      getGlassEngine()?.wake();
+    }
+  }, 200);
+}
 
 export type DraggableGlassDialogProps = {
   open: boolean;
@@ -74,6 +109,14 @@ export function DraggableGlassDialog({
     }
   }, [open]);
 
+  useIsomorphicLayoutEffect(() => {
+    if (!open) return;
+    suspendGlassCohesion();
+    return () => {
+      releaseGlassCohesion();
+    };
+  }, [open]);
+
   const handleHeaderPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
     if (e.button !== 0) return;
     const target = e.target as HTMLElement | null;
@@ -121,7 +164,9 @@ export function DraggableGlassDialog({
           translate: `${offset.x}px ${offset.y}px`,
         }}
       >
-        <div className={`flex w-full min-w-0 ${maxHeightClassName} flex-col`}>
+        <div
+          className={`isolate flex w-full min-w-0 ${maxHeightClassName} flex-col overflow-hidden rounded-[38px]`}
+        >
           <div
             onPointerDown={handleHeaderPointerDown}
             onPointerMove={handleHeaderPointerMove}
