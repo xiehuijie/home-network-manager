@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import type { Client, ClientChannel } from "ssh2";
 
 import { connectSshHost } from "./client";
@@ -31,8 +31,53 @@ type ManagedTerminalSession = {
   listeners: Set<SessionListener>;
 };
 
+export type TerminalCommandExecutionResult = {
+  command: string;
+  output: string;
+  exitCode: number | null;
+  durationMs: number;
+  timedOut: boolean;
+  aborted: boolean;
+  truncated: boolean;
+};
+
 const MAX_BUFFER_CHARS = 64 * 1024;
+const MAX_CAPTURE_CHARS = 64 * 1024;
+const MAX_AI_OUTPUT_CHARS = 12_000;
 const IDLE_TIMEOUT_MS = 1000 * 60 * 60 * 2; // 2 小时无活动自动清理
+
+/**
+ * 去除终端输出中的 ANSI 转义序列（CSI / OSC / 控制字符），便于 AI 准确读取命令结果。
+ */
+export function stripAnsiSequences(input: string): string {
+  return (
+    input
+      // OSC sequences: ESC ] ... BEL or ESC \
+      // eslint-disable-next-line no-control-regex
+      .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
+      // CSI sequences: ESC [ ... final byte
+      // eslint-disable-next-line no-control-regex
+      .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")
+      // 2-byte ESC sequences
+      // eslint-disable-next-line no-control-regex
+      .replace(/\x1b[@-Z\\-_]/g, "")
+      .replace(/\r\n/g, "\n")
+      .replace(/\r/g, "\n")
+  );
+}
+
+function truncateForAi(text: string): { text: string; truncated: boolean } {
+  if (text.length <= MAX_AI_OUTPUT_CHARS) {
+    return { text, truncated: false };
+  }
+  const head = text.slice(0, 4_000);
+  const tail = text.slice(-7_500);
+  const omitted = text.length - head.length - tail.length;
+  return {
+    text: `${head}\n\n... [输出过长，已省略中间 ${omitted} 个字符] ...\n\n${tail}`,
+    truncated: true,
+  };
+}
 
 class SshTerminalSessionManager {
   private readonly sessions = new Map<string, ManagedTerminalSession>();
@@ -225,6 +270,151 @@ class SshTerminalSessionManager {
     return true;
   }
 
+  /**
+   * 在已建立的真实交互式 SSH 终端会话中执行一条命令并捕获其输出与退出码。
+   * 用户在前端 xterm.js 中可实时看到 AI 输入的命令与完整执行过程。
+   */
+  async runCommandInSession(
+    sessionId: string,
+    command: string,
+    options?: {
+      timeoutMs?: number;
+      signal?: AbortSignal;
+      onChunk?: (cleanChunk: string) => void;
+    },
+  ): Promise<TerminalCommandExecutionResult> {
+    const session = this.sessions.get(sessionId);
+    if (!session || session.status !== "ready") {
+      throw new Error("目标终端会话尚未就绪或已关闭，请重新打开终端。");
+    }
+
+    const trimmedCommand = command.trim();
+    if (!trimmedCommand) {
+      throw new Error("执行命令不能为空。");
+    }
+
+    const timeoutMs = Math.max(3_000, Math.min(120_000, options?.timeoutMs ?? 25_000));
+    const token = randomBytes(5).toString("hex");
+    const doneRegex = new RegExp(`__HNC_DONE_${token}:(-?\\d+)__`);
+    const markerLineRegex = new RegExp(`.*__HNC_DONE_${token}[^\\n]*\\n?`, "g");
+    const startedAt = Date.now();
+
+    return new Promise<TerminalCommandExecutionResult>((resolve, reject) => {
+      let rawCaptured = "";
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+
+      const finish = (result: { exitCode: number | null; timedOut: boolean; aborted: boolean }) => {
+        if (settled) return;
+        settled = true;
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        options?.signal?.removeEventListener("abort", handleAbort);
+        session.listeners.delete(listener);
+
+        let cleaned = stripAnsiSequences(rawCaptured).replace(markerLineRegex, "");
+        // 清理首行命令回显（若存在）
+        const firstLine = trimmedCommand.split("\n")[0]?.trim() ?? "";
+        const lines = cleaned.split("\n");
+        if (lines.length > 0 && firstLine && lines[0]?.includes(firstLine)) {
+          lines.shift();
+        }
+        // 清理末尾可能紧跟的空行与孤立 shell 提示符行
+        while (lines.length > 0 && !lines[lines.length - 1]?.trim()) {
+          lines.pop();
+        }
+        cleaned = lines.join("\n").trim();
+
+        const { text, truncated } = truncateForAi(cleaned);
+        resolve({
+          command: trimmedCommand,
+          output: text,
+          exitCode: result.exitCode,
+          durationMs: Date.now() - startedAt,
+          timedOut: result.timedOut,
+          aborted: result.aborted,
+          truncated,
+        });
+      };
+
+      const handleAbort = () => {
+        try {
+          if (session.status === "ready") {
+            session.channel.write("\x03");
+          }
+        } catch {
+          // ignore
+        }
+        finish({ exitCode: null, timedOut: false, aborted: true });
+      };
+
+      const listener: SessionListener = (event) => {
+        if (settled) return;
+        if (event.type === "closed") {
+          finish({ exitCode: null, timedOut: false, aborted: true });
+          return;
+        }
+        if (event.type !== "output") return;
+
+        rawCaptured += event.data;
+        if (rawCaptured.length > MAX_CAPTURE_CHARS) {
+          rawCaptured = rawCaptured.slice(rawCaptured.length - MAX_CAPTURE_CHARS);
+        }
+
+        const cleanChunk = stripAnsiSequences(event.data).replace(markerLineRegex, "");
+        if (cleanChunk) {
+          options?.onChunk?.(cleanChunk);
+        }
+
+        const cleanSoFar = stripAnsiSequences(rawCaptured);
+        const match = doneRegex.exec(cleanSoFar);
+        if (match) {
+          const parsedCode = Number.parseInt(match[1] ?? "0", 10);
+          finish({
+            exitCode: Number.isFinite(parsedCode) ? parsedCode : 0,
+            timedOut: false,
+            aborted: false,
+          });
+        }
+      };
+
+      if (options?.signal?.aborted) {
+        reject(new Error("命令执行已被取消。"));
+        return;
+      }
+
+      options?.signal?.addEventListener("abort", handleAbort, { once: true });
+      session.listeners.add(listener);
+
+      timer = setTimeout(() => {
+        if (settled) return;
+        try {
+          if (session.status === "ready") {
+            session.channel.write("\x03");
+          }
+        } catch {
+          // ignore
+        }
+        setTimeout(() => {
+          finish({ exitCode: null, timedOut: true, aborted: false });
+        }, 300);
+      }, timeoutMs);
+
+      try {
+        session.lastActivityAt = new Date().toISOString();
+        const payload = `${trimmedCommand}\nprintf '\\n__HNC_DONE_${token}:%d__\\n' "$?"\n`;
+        session.channel.write(payload);
+      } catch (err) {
+        session.listeners.delete(listener);
+        if (timer !== null) clearTimeout(timer);
+        options?.signal?.removeEventListener("abort", handleAbort);
+        reject(err instanceof Error ? err : new Error("写入终端会话失败。"));
+      }
+    });
+  }
+
   resize(sessionId: string, cols: number, rows: number): boolean {
     const session = this.sessions.get(sessionId);
     if (!session || session.status !== "ready") {
@@ -267,10 +457,36 @@ class SshTerminalSessionManager {
   }
 }
 
+const SESSION_MANAGER_VERSION = 2;
+
 declare global {
   var __hncSshSessionManager: SshTerminalSessionManager | undefined;
+  var __hncSshSessionManagerVersion: number | undefined;
 }
 
-export const sshSessionManager: SshTerminalSessionManager =
-  globalThis.__hncSshSessionManager ??
-  (globalThis.__hncSshSessionManager = new SshTerminalSessionManager());
+function resolveSessionManager(): SshTerminalSessionManager {
+  if (
+    globalThis.__hncSshSessionManager &&
+    globalThis.__hncSshSessionManagerVersion === SESSION_MANAGER_VERSION
+  ) {
+    return globalThis.__hncSshSessionManager;
+  }
+  const fresh = new SshTerminalSessionManager();
+  // HMR 升级时迁移旧实例里的活跃终端会话，避免断开已打开的终端
+  const prev = globalThis.__hncSshSessionManager as
+    | { sessions?: Map<string, ManagedTerminalSession> }
+    | undefined;
+  if (prev?.sessions) {
+    for (const [id, sess] of prev.sessions.entries()) {
+      (fresh as unknown as { sessions: Map<string, ManagedTerminalSession> }).sessions.set(
+        id,
+        sess,
+      );
+    }
+  }
+  globalThis.__hncSshSessionManager = fresh;
+  globalThis.__hncSshSessionManagerVersion = SESSION_MANAGER_VERSION;
+  return fresh;
+}
+
+export const sshSessionManager: SshTerminalSessionManager = resolveSessionManager();

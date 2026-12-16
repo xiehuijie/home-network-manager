@@ -7,6 +7,7 @@ import { TerminalPane } from "./terminal-pane";
 
 export type TerminalWindowState = FloatingWindowRect & {
   session: SshTerminalSessionInfo;
+  mode?: "terminal" | "ai-terminal";
 };
 
 type TerminalWindowProps = {

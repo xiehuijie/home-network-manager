@@ -46,6 +46,7 @@ export function SshManager() {
     lastError,
     clearError,
     openHostTerminal,
+    openHostAiTerminal,
     removeHostSessionsLocally,
     refreshSessions,
     registerHosts,
@@ -215,6 +216,13 @@ export function SshManager() {
     }
   }
 
+  async function handleOpenAiTerminal(host: SshHostPublic) {
+    const ok = await openHostAiTerminal(host);
+    if (ok && !host.trustedFingerprint && host.fingerprintPolicy === "tofu") {
+      void fetchHosts();
+    }
+  }
+
   const isGlobalRefreshing = syncingList || refreshingIds.size > 0;
 
   return (
@@ -331,6 +339,7 @@ export function SshManager() {
               }}
               onDeleted={handleHostDeleted}
               onOpenTerminal={(target) => void handleOpenTerminal(target)}
+              onOpenAiTerminal={(target) => void handleOpenAiTerminal(target)}
             />
           ))}
         </div>
