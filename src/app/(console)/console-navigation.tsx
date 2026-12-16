@@ -185,6 +185,50 @@ function WindowDockIcon({ entry }: { entry: DockWindowEntry }) {
             <path d="M12 12v9" />
           </svg>
         )
+      ) : entry.kind === "ai-terminal" ? (
+        /* AI 终端窗口图标（星芒终端） */
+        <svg
+          aria-hidden="true"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth={isFocused ? 2.1 : 1.75}
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          className={`size-4.5 transition-opacity ${
+            entry.minimized
+              ? "text-violet-600/70 dark:text-violet-400/70"
+              : isFocused
+                ? "text-violet-600 dark:text-violet-400"
+                : "text-indigo-600/85 dark:text-indigo-300/90"
+          }`}
+        >
+          <path d="m12 3-1.7 4.8L5.5 9.5l4.8 1.7L12 16l1.7-4.8 4.8-1.7-4.8-1.7L12 3Z" />
+          <path d="M5 17.5 7 19.5 5 21.5" />
+          <path d="M9.5 21.5h5" />
+        </svg>
+      ) : entry.kind === "preview" ? (
+        /* 内网服务 Web 转发预览窗口图标 */
+        <svg
+          aria-hidden="true"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth={isFocused ? 2.1 : 1.75}
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          className={`size-4.5 transition-opacity ${
+            entry.minimized
+              ? "text-emerald-600/70 dark:text-emerald-400/70"
+              : isFocused
+                ? "text-emerald-600 dark:text-emerald-400"
+                : "text-teal-600/85 dark:text-teal-300/90"
+          }`}
+        >
+          <circle cx="12" cy="12" r="9" />
+          <path d="M3.6 9h16.8M3.6 15h16.8" />
+          <path d="M12 3a13.5 13.5 0 0 0 0 18M12 3a13.5 13.5 0 0 1 0 18" />
+        </svg>
       ) : (
         /* 终端窗口图标 */
         <svg

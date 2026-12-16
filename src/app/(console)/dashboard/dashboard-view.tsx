@@ -19,10 +19,6 @@ import {
 
 import type { DashboardOverview } from "@/lib/dashboard/overview";
 
-import {
-  ServicePreviewDialog,
-  type ServicePreviewTarget,
-} from "../components/service-preview-dialog";
 import { useTerminalDesktop } from "../terminal-desktop-context";
 import { MeshRadar } from "./mesh-radar";
 
@@ -107,7 +103,7 @@ function HealthRing({ score, level }: { score: number; level: DashboardOverview[
 
 export function DashboardView() {
   const router = useRouter();
-  const { openHostTerminal } = useTerminalDesktop();
+  const { openHostTerminal, openServicePreview } = useTerminalDesktop();
 
   const [overview, setOverview] = useState<DashboardOverview | null>(null);
   const [loading, setLoading] = useState(true);
@@ -118,10 +114,6 @@ export function DashboardView() {
   );
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-
-  // 同域可视化面板弹窗（可直接从仪表盘打开 Mihomo 面板）
-  const [previewOpen, setPreviewOpen] = useState(false);
-  const [previewTarget, setPreviewTarget] = useState<ServicePreviewTarget | null>(null);
 
   const loadOverview = useCallback(async () => {
     try {
@@ -812,7 +804,7 @@ export function DashboardView() {
                       material="tinted"
                       className="h-7! shrink-0 bg-sky-600 px-2.5! text-[11px]! text-white"
                       onClick={() => {
-                        setPreviewTarget({
+                        openServicePreview({
                           title: `Mihomo 可视化面板 · ${pn.hostName}`,
                           subtitle: data.proxy.secret
                             ? `Node 后端 SSH 隧道同域转发 · 127.0.0.1:${data.proxy.controllerPort}/ui/ · Secret: ${data.proxy.secret}`
@@ -824,7 +816,6 @@ export function DashboardView() {
                           scheme: "http",
                           initialPath: "/ui/",
                         });
-                        setPreviewOpen(true);
                       }}
                     >
                       面板
@@ -918,11 +909,6 @@ export function DashboardView() {
       </div>
 
       {/* 通用服务预览弹窗（从仪表盘一键打开 Mihomo 面板） */}
-      <ServicePreviewDialog
-        open={previewOpen}
-        onOpenChange={setPreviewOpen}
-        target={previewTarget}
-      />
     </div>
   );
 }

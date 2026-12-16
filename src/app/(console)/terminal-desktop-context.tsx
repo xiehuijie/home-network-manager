@@ -17,16 +17,22 @@ import type { SoftwareActionKind } from "@/lib/software/types";
 import type { SshHostPublic, SshTerminalSessionInfo } from "@/lib/ssh/types";
 
 import type { FloatingWindowRect, FloatingWindowStatus } from "./components/floating-window-frame";
+import {
+  ServicePreviewWindow,
+  type PreviewWindowState,
+  type ServicePreviewTarget,
+} from "./components/service-preview-window";
 import { TaskOutputWindow, type TaskWindowState } from "./components/task-output-window";
+import { AiTerminalWindow } from "./ssh/ai-terminal-window";
 import { TerminalWindow, type TerminalWindowState } from "./ssh/terminal-window";
 
 /**
  * 注册到 Dock 栏的统一窗口摘要：
- * 任何类型的桌面浮动窗口（终端、软件包任务、未来的日志追踪器等）都可通过此结构向 Dock 栏注册自身状态。
+ * 任何类型的桌面浮动窗口（终端、AI 终端、内网服务预览、软件包任务等）都可通过此结构向 Dock 栏注册自身状态。
  */
 export type DockWindowEntry = {
   id: string;
-  kind: "terminal" | "task";
+  kind: "terminal" | "ai-terminal" | "preview" | "task";
   title: string;
   status: FloatingWindowStatus;
   minimized: boolean;
@@ -46,6 +52,15 @@ export type LaunchPackageTaskInput =
       onFinished?: (ok: boolean) => void;
     }
   | {
+      kind: "software-extra";
+      hostId: string;
+      hostName: string;
+      title: string;
+      softwareId: string;
+      extraActionId: string;
+      onFinished?: (ok: boolean) => void;
+    }
+  | {
       kind: "system";
       hostId: string;
       hostName: string;
@@ -60,23 +75,38 @@ export type LaunchPackageTaskInput =
       title: string;
       packageName: string;
       onFinished?: (ok: boolean) => void;
+    }
+  | {
+      kind: "mesh-deploy" | "services-deploy" | "proxy-deploy";
+      hostId?: string;
+      hostName: string;
+      title: string;
+      hostIds?: string[];
+      onFinished?: (ok: boolean) => void;
     };
 
 type TerminalDesktopContextValue = {
   windows: TerminalWindowState[];
   taskWindows: TaskWindowState[];
+  previewWindows: PreviewWindowState[];
   dockWindows: DockWindowEntry[];
   focusedId: string | null;
   openingHostId: string | null;
   lastError: string | null;
   clearError: () => void;
-  openHostTerminal: (host: SshHostPublic) => Promise<boolean>;
+  openHostTerminal: (
+    host: SshHostPublic,
+    options?: { mode?: "terminal" | "ai-terminal" },
+  ) => Promise<boolean>;
+  openHostAiTerminal: (host: SshHostPublic) => Promise<boolean>;
+  openServicePreview: (target: ServicePreviewTarget) => void;
   launchPackageTask: (input: LaunchPackageTaskInput) => void;
   focusWindow: (windowId: string) => void;
   toggleMinimize: (windowId: string) => void;
   toggleMaximize: (windowId: string) => void;
   closeSession: (sessionId: string) => Promise<void>;
   closeTaskWindow: (taskId: string) => void;
+  closePreviewWindow: (previewId: string) => void;
   removeHostSessionsLocally: (hostId: string) => void;
   refreshSessions: () => Promise<void>;
   registerHosts: (hosts: SshHostPublic[]) => void;
@@ -86,17 +116,24 @@ const TerminalDesktopContext = createContext<TerminalDesktopContextValue | null>
 
 function computeDefaultRect(
   index: number,
+  mode: "terminal" | "ai-terminal" | "preview" = "terminal",
 ): Omit<FloatingWindowRect, "zIndex" | "minimized" | "maximized"> {
   const vw = typeof window !== "undefined" ? window.innerWidth : 1280;
   const vh = typeof window !== "undefined" ? window.innerHeight : 800;
-  const width = Math.min(820, Math.max(480, vw - 96));
-  const height = Math.min(500, Math.max(320, vh - 180));
+  const width =
+    mode === "ai-terminal" || mode === "preview"
+      ? Math.min(1160, Math.max(760, vw - 64))
+      : Math.min(820, Math.max(480, vw - 96));
+  const height =
+    mode === "ai-terminal" || mode === "preview"
+      ? Math.min(680, Math.max(440, vh - 136))
+      : Math.min(500, Math.max(320, vh - 180));
   const step = (index % 6) * 28;
   const baseX = Math.max(24, Math.floor((vw - width) / 2) - 40 + step);
-  const baseY = Math.max(56, Math.floor((vh - height) / 2) - 40 + step);
+  const baseY = Math.max(48, Math.floor((vh - height) / 2) - 36 + step);
   return {
     x: Math.min(baseX, Math.max(24, vw - width - 24)),
-    y: Math.min(baseY, Math.max(48, vh - height - 104)),
+    y: Math.min(baseY, Math.max(40, vh - height - 104)),
     width,
     height,
   };
@@ -105,6 +142,7 @@ function computeDefaultRect(
 export function TerminalDesktopProvider({ children }: { children: ReactNode }) {
   const [windows, setWindows] = useState<TerminalWindowState[]>([]);
   const [taskWindows, setTaskWindows] = useState<TaskWindowState[]>([]);
+  const [previewWindows, setPreviewWindows] = useState<PreviewWindowState[]>([]);
   const [focusedId, setFocusedId] = useState<string | null>(null);
   const [openingHostId, setOpeningHostId] = useState<string | null>(null);
   const [lastError, setLastError] = useState<string | null>(null);
@@ -242,6 +280,7 @@ export function TerminalDesktopProvider({ children }: { children: ReactNode }) {
             const rect = computeDefaultRect(idx);
             next.push({
               id: task.id,
+              kind: task.kind,
               hostId: task.hostId,
               hostName: task.hostName,
               title: task.title,
@@ -362,14 +401,22 @@ export function TerminalDesktopProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const openHostTerminal = useCallback(
-    async (host: SshHostPublic): Promise<boolean> => {
+    async (
+      host: SshHostPublic,
+      options?: { mode?: "terminal" | "ai-terminal" },
+    ): Promise<boolean> => {
+      const mode = options?.mode ?? "terminal";
       setOpeningHostId(host.id);
       setLastError(null);
       try {
         const response = await fetch("/api/ssh/sessions", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ hostId: host.id, cols: 120, rows: 32 }),
+          body: JSON.stringify({
+            hostId: host.id,
+            cols: mode === "ai-terminal" ? 90 : 120,
+            rows: 32,
+          }),
         });
         const data = (await response.json().catch(() => null)) as {
           ok?: boolean;
@@ -387,11 +434,12 @@ export function TerminalDesktopProvider({ children }: { children: ReactNode }) {
         const nextZ = zCounterRef.current;
 
         setWindows((prev) => {
-          const rect = computeDefaultRect(prev.length + taskWindows.length);
+          const rect = computeDefaultRect(prev.length + taskWindows.length, mode);
           return [
             ...prev,
             {
               session: newSession,
+              mode,
               ...rect,
               zIndex: nextZ,
               minimized: false,
@@ -411,36 +459,112 @@ export function TerminalDesktopProvider({ children }: { children: ReactNode }) {
     [taskWindows.length],
   );
 
+  const openHostAiTerminal = useCallback(
+    async (host: SshHostPublic): Promise<boolean> => {
+      return openHostTerminal(host, { mode: "ai-terminal" });
+    },
+    [openHostTerminal],
+  );
+
+  const openServicePreview = useCallback(
+    (target: ServicePreviewTarget) => {
+      const targetKey = [
+        target.mode,
+        target.hostId ?? "",
+        target.scheme ?? "http",
+        target.targetHost ?? "127.0.0.1",
+        target.targetPort,
+        target.initialPath ?? "/",
+      ].join("|");
+
+      zCounterRef.current += 1;
+      const nextZ = zCounterRef.current;
+
+      setPreviewWindows((prev) => {
+        const existing = prev.find((p) => p.targetKey === targetKey);
+        if (existing) {
+          setFocusedId(existing.id);
+          return prev.map((p) =>
+            p.id === existing.id ? { ...p, target, minimized: false, zIndex: nextZ } : p,
+          );
+        }
+
+        const id = `preview-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        const rect = computeDefaultRect(
+          windows.length + taskWindows.length + prev.length,
+          "preview",
+        );
+        setFocusedId(id);
+        return [
+          ...prev,
+          {
+            id,
+            targetKey,
+            target,
+            ...rect,
+            zIndex: nextZ,
+            minimized: false,
+            maximized: false,
+          },
+        ];
+      });
+    },
+    [taskWindows.length, windows.length],
+  );
+
   const launchPackageTask = useCallback(
     (input: LaunchPackageTaskInput) => {
       setLastError(null);
       void (async () => {
         try {
-          const payload =
-            input.kind === "software"
-              ? {
+          const payload = (() => {
+            switch (input.kind) {
+              case "software":
+                return {
                   kind: "software",
                   hostId: input.hostId,
                   hostName: input.hostName,
                   title: input.title,
                   softwareId: input.softwareId,
                   action: input.action,
-                }
-              : input.kind === "system-pkg"
-                ? {
-                    kind: "system-pkg",
-                    hostId: input.hostId,
-                    hostName: input.hostName,
-                    title: input.title,
-                    packageName: input.packageName,
-                  }
-                : {
-                    kind: "system",
-                    hostId: input.hostId,
-                    hostName: input.hostName,
-                    title: input.title,
-                    actionId: input.actionId,
-                  };
+                };
+              case "software-extra":
+                return {
+                  kind: "software-extra",
+                  hostId: input.hostId,
+                  hostName: input.hostName,
+                  title: input.title,
+                  softwareId: input.softwareId,
+                  extraActionId: input.extraActionId,
+                };
+              case "system-pkg":
+                return {
+                  kind: "system-pkg",
+                  hostId: input.hostId,
+                  hostName: input.hostName,
+                  title: input.title,
+                  packageName: input.packageName,
+                };
+              case "mesh-deploy":
+              case "services-deploy":
+              case "proxy-deploy":
+                return {
+                  kind: input.kind,
+                  hostId: input.hostId ?? input.kind,
+                  hostName: input.hostName,
+                  title: input.title,
+                  hostIds: input.hostIds,
+                };
+              case "system":
+                return {
+                  kind: "system",
+                  hostId: input.hostId,
+                  hostName: input.hostName,
+                  title: input.title,
+                  actionId: input.actionId,
+                };
+            }
+          })();
 
           const response = await fetch("/api/software/tasks", {
             method: "POST",
@@ -472,6 +596,7 @@ export function TerminalDesktopProvider({ children }: { children: ReactNode }) {
             ...prev.filter((t) => t.id !== task.id),
             {
               id: task.id,
+              kind: task.kind,
               hostId: task.hostId,
               hostName: task.hostName,
               title: task.title,
@@ -534,6 +659,9 @@ export function TerminalDesktopProvider({ children }: { children: ReactNode }) {
       setTaskWindows((prev) =>
         prev.map((t) => (t.id === windowId ? { ...t, zIndex: nextZ, minimized: false } : t)),
       );
+      setPreviewWindows((prev) =>
+        prev.map((p) => (p.id === windowId ? { ...p, zIndex: nextZ, minimized: false } : p)),
+      );
     },
     [clearUnread],
   );
@@ -545,6 +673,7 @@ export function TerminalDesktopProvider({ children }: { children: ReactNode }) {
     ) => {
       setWindows((prev) => prev.map((w) => (w.session.id === windowId ? { ...w, ...patch } : w)));
       setTaskWindows((prev) => prev.map((t) => (t.id === windowId ? { ...t, ...patch } : t)));
+      setPreviewWindows((prev) => prev.map((p) => (p.id === windowId ? { ...p, ...patch } : p)));
     },
     [],
   );
@@ -576,6 +705,18 @@ export function TerminalDesktopProvider({ children }: { children: ReactNode }) {
           return { ...t, minimized: true };
         }),
       );
+      setPreviewWindows((prev) =>
+        prev.map((p) => {
+          if (p.id !== windowId) return p;
+          const nextMinimized = !p.minimized;
+          if (!nextMinimized) {
+            zCounterRef.current += 1;
+            setFocusedId(windowId);
+            return { ...p, minimized: false, zIndex: zCounterRef.current };
+          }
+          return { ...p, minimized: true };
+        }),
+      );
     },
     [clearUnread],
   );
@@ -594,6 +735,11 @@ export function TerminalDesktopProvider({ children }: { children: ReactNode }) {
     setTaskWindows((prev) =>
       prev.map((t) =>
         t.id === windowId ? { ...t, maximized: !t.maximized, minimized: false, zIndex: nextZ } : t,
+      ),
+    );
+    setPreviewWindows((prev) =>
+      prev.map((p) =>
+        p.id === windowId ? { ...p, maximized: !p.maximized, minimized: false, zIndex: nextZ } : p,
       ),
     );
   }, []);
@@ -619,6 +765,11 @@ export function TerminalDesktopProvider({ children }: { children: ReactNode }) {
     [closeTaskStream],
   );
 
+  const closePreviewWindow = useCallback((previewId: string) => {
+    setPreviewWindows((prev) => prev.filter((p) => p.id !== previewId));
+    setFocusedId((curr) => (curr === previewId ? null : curr));
+  }, []);
+
   const removeHostSessionsLocally = useCallback((hostId: string) => {
     setWindows((prev) => prev.filter((w) => w.session.hostId !== hostId));
   }, []);
@@ -641,8 +792,11 @@ export function TerminalDesktopProvider({ children }: { children: ReactNode }) {
   const dockWindows = useMemo<DockWindowEntry[]>(() => {
     const termEntries: DockWindowEntry[] = windows.map((w, idx) => ({
       id: w.session.id,
-      kind: "terminal",
-      title: `#${idx + 1} ${w.session.hostName}`,
+      kind: w.mode === "ai-terminal" ? "ai-terminal" : "terminal",
+      title:
+        w.mode === "ai-terminal"
+          ? `AI 终端 · ${w.session.hostName}`
+          : `#${idx + 1} ${w.session.hostName}`,
       status:
         w.session.status === "ready"
           ? "ready"
@@ -666,8 +820,18 @@ export function TerminalDesktopProvider({ children }: { children: ReactNode }) {
       hasUnreadOutput: false,
     }));
 
-    return [...termEntries, ...taskEntries];
-  }, [windows, taskWindows, focusedId, unreadIds]);
+    const previewEntries: DockWindowEntry[] = previewWindows.map((p) => ({
+      id: p.id,
+      kind: "preview",
+      title: p.target.title,
+      status: "ready",
+      minimized: p.minimized,
+      focused: !p.minimized && focusedId === p.id,
+      hasUnreadOutput: false,
+    }));
+
+    return [...termEntries, ...previewEntries, ...taskEntries];
+  }, [windows, previewWindows, taskWindows, focusedId, unreadIds]);
 
   const portalTarget = typeof document !== "undefined" ? document.body : null;
 
@@ -676,18 +840,22 @@ export function TerminalDesktopProvider({ children }: { children: ReactNode }) {
       value={{
         windows,
         taskWindows,
+        previewWindows,
         dockWindows,
         focusedId,
         openingHostId,
         lastError,
         clearError,
         openHostTerminal,
+        openHostAiTerminal,
+        openServicePreview,
         launchPackageTask,
         focusWindow,
         toggleMinimize,
         toggleMaximize,
         closeSession,
         closeTaskWindow,
+        closePreviewWindow,
         removeHostSessionsLocally,
         refreshSessions,
         registerHosts,
@@ -695,11 +863,27 @@ export function TerminalDesktopProvider({ children }: { children: ReactNode }) {
     >
       {children}
 
-      {portalTarget && (windows.length > 0 || taskWindows.length > 0)
+      {portalTarget && (windows.length > 0 || taskWindows.length > 0 || previewWindows.length > 0)
         ? createPortal(
             <>
               {windows.map((win) => {
                 const matchingHost = hostsMap.get(win.session.hostId);
+                if (win.mode === "ai-terminal") {
+                  return (
+                    <AiTerminalWindow
+                      key={win.session.id}
+                      win={win}
+                      isFocused={focusedId === win.session.id}
+                      onFocus={focusWindow}
+                      onUpdateRect={updateRect}
+                      onToggleMinimize={toggleMinimize}
+                      onToggleMaximize={toggleMaximize}
+                      onClose={(id) => void closeSession(id)}
+                      onStatusChange={handleStatusChange}
+                      onOutput={handleSessionOutput}
+                    />
+                  );
+                }
                 return (
                   <TerminalWindow
                     key={win.session.id}
@@ -718,6 +902,19 @@ export function TerminalDesktopProvider({ children }: { children: ReactNode }) {
                   />
                 );
               })}
+
+              {previewWindows.map((preview) => (
+                <ServicePreviewWindow
+                  key={preview.id}
+                  win={preview}
+                  isFocused={focusedId === preview.id}
+                  onFocus={focusWindow}
+                  onUpdateRect={updateRect}
+                  onToggleMinimize={toggleMinimize}
+                  onToggleMaximize={toggleMaximize}
+                  onClose={closePreviewWindow}
+                />
+              ))}
 
               {taskWindows.map((task) => (
                 <TaskOutputWindow

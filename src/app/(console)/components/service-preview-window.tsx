@@ -1,0 +1,254 @@
+"use client";
+
+import { useCallback, useEffect, useRef, useState } from "react";
+
+import {
+  FloatingWindowFrame,
+  type FloatingWindowRect,
+  type FloatingWindowStatus,
+} from "./floating-window-frame";
+
+export type ServicePreviewTarget = {
+  /** 窗口标题，例如「DDNS-Go Web 管理 · 长兴」 */
+  title: string;
+  /** 可选自定义副标题；未指定时自动显示实际工作模式（内网直连 / 泛域名安全隧道） */
+  subtitle?: string;
+  /** 转发方式：ssh = 通过目标主机 SSH 隧道访问本机端口；direct = 后端直接访问内网 IP:Port */
+  mode: "ssh" | "direct";
+  /** mode=ssh 时的目标主机 ID */
+  hostId?: string;
+  /** 目标地址（ssh 模式默认 127.0.0.1；direct 模式为内网 IP/域名） */
+  targetHost?: string;
+  /** 目标端口 */
+  targetPort: number;
+  /** 协议（默认 http） */
+  scheme?: "http" | "https";
+  /** 初始访问路径（默认 "/"） */
+  initialPath?: string;
+};
+
+export type PreviewWindowState = FloatingWindowRect & {
+  id: string;
+  targetKey: string;
+  target: ServicePreviewTarget;
+};
+
+type ServicePreviewWindowProps = {
+  win: PreviewWindowState;
+  isFocused: boolean;
+  onFocus: (id: string) => void;
+  onUpdateRect: (
+    id: string,
+    patch: Partial<Pick<FloatingWindowRect, "x" | "y" | "width" | "height">>,
+  ) => void;
+  onToggleMinimize: (id: string) => void;
+  onToggleMaximize: (id: string) => void;
+  onClose: (id: string) => void;
+};
+
+/**
+ * 悬浮桌面式内网服务预览窗口：
+ * - 复用 FloatingWindowFrame，与 SSH 终端窗口拥有完全一致的拖拽、缩放、双击最大化、最大化锁定与 Dock 最小化能力
+ * - HTTPS + 域名访问时自动签发泛域名子域票据并经由 3001 端口隧道透传（含 WebSocket）
+ * - 内网 IP + 端口访问时直接直连目标内网服务，无需代理与鉴权
+ */
+export function ServicePreviewWindow({
+  win,
+  isFocused,
+  onFocus,
+  onUpdateRect,
+  onToggleMinimize,
+  onToggleMaximize,
+  onClose,
+}: ServicePreviewWindowProps) {
+  const { target } = win;
+  const [connecting, setConnecting] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  const [displayUrl, setDisplayUrl] = useState<string | null>(null);
+  const [resolvedSubtitle, setResolvedSubtitle] = useState<string | null>(null);
+  const [reloadNonce, setReloadNonce] = useState(0);
+  const [iframeLoaded, setIframeLoaded] = useState(false);
+  const activeTokenRef = useRef<string | null>(null);
+
+  const initSession = useCallback(async (t: ServicePreviewTarget) => {
+    setConnecting(true);
+    setError(null);
+    setIframeLoaded(false);
+
+    try {
+      const res = await fetch("/api/preview/sessions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          title: t.title,
+          mode: t.mode,
+          hostId: t.hostId,
+          targetHost: t.targetHost ?? "127.0.0.1",
+          targetPort: t.targetPort,
+          scheme: t.scheme ?? "http",
+          initialPath: t.initialPath ?? "/",
+        }),
+      });
+      const data = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        deliveryMode?: "subdomain" | "direct-lan";
+        token?: string;
+        previewUrl?: string;
+        displayUrl?: string;
+        subtitle?: string;
+        error?: string;
+      } | null;
+
+      if (!res.ok || !data?.ok || !data.previewUrl) {
+        setError(data?.error ?? "无法创建内网服务预览连接。");
+        setPreviewUrl(null);
+        setDisplayUrl(null);
+        return;
+      }
+
+      activeTokenRef.current = data.token ?? null;
+      setPreviewUrl(data.previewUrl);
+      setDisplayUrl(data.displayUrl ?? data.previewUrl);
+      setResolvedSubtitle(data.subtitle ?? null);
+      setReloadNonce((n) => n + 1);
+    } catch {
+      setError("请求预览入口时发生网络错误。");
+      setPreviewUrl(null);
+      setDisplayUrl(null);
+    } finally {
+      setConnecting(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void initSession(target);
+  }, [target, initSession]);
+
+  const handleClose = useCallback(
+    (id: string) => {
+      const token = activeTokenRef.current;
+      if (token) {
+        activeTokenRef.current = null;
+        void fetch(`/api/preview/sessions?token=${encodeURIComponent(token)}`, {
+          method: "DELETE",
+        }).catch(() => {});
+      }
+      onClose(id);
+    },
+    [onClose],
+  );
+
+  const subtitle = resolvedSubtitle ?? target.subtitle ?? "正在初始化预览连接…";
+
+  const frameStatus: FloatingWindowStatus = error
+    ? "error"
+    : connecting || !iframeLoaded
+      ? "running"
+      : "ready";
+
+  const openTargetUrl = displayUrl ?? previewUrl;
+
+  return (
+    <FloatingWindowFrame
+      id={win.id}
+      title={target.title}
+      subtitle={subtitle}
+      status={frameStatus}
+      rect={win}
+      isFocused={isFocused}
+      closeTitle="关闭内网服务预览窗口"
+      onFocus={onFocus}
+      onUpdateRect={onUpdateRect}
+      onToggleMinimize={onToggleMinimize}
+      onToggleMaximize={onToggleMaximize}
+      onClose={handleClose}
+      extraTitleActions={
+        <>
+          <button
+            type="button"
+            title="刷新页面"
+            disabled={connecting}
+            onClick={() => void initSession(target)}
+            className="inline-flex size-7 cursor-pointer items-center justify-center rounded-lg text-slate-300 transition hover:bg-white/10 hover:text-white disabled:cursor-not-allowed disabled:opacity-35"
+          >
+            <svg
+              aria-hidden="true"
+              viewBox="0 0 20 20"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.7"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              className={`size-3.5 ${connecting ? "animate-spin" : ""}`}
+            >
+              <path d="M16.5 10a6.5 6.5 0 1 1-1.6-4.27" />
+              <path d="M16.5 3.5v3.2h-3.2" />
+            </svg>
+          </button>
+
+          {openTargetUrl ? (
+            <button
+              type="button"
+              title="在新标签页打开"
+              onClick={() => {
+                // 泛域名模式下新标签页打开时使用带票据 URL 以确保鉴权有效
+                window.open(previewUrl ?? openTargetUrl, "_blank", "noopener,noreferrer");
+              }}
+              className="inline-flex size-7 cursor-pointer items-center justify-center rounded-lg text-slate-300 transition hover:bg-white/10 hover:text-white"
+            >
+              <svg
+                aria-hidden="true"
+                viewBox="0 0 16 16"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.5"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                className="size-3.5"
+              >
+                <path d="M9.5 2.5h4v4" />
+                <path d="M6.5 9.5 13.5 2.5" />
+                <path d="M12.5 9v3.5a1 1 0 0 1-1 1h-8a1 1 0 0 1-1-1v-8a1 1 0 0 1 1-1H7" />
+              </svg>
+            </button>
+          ) : null}
+        </>
+      }
+    >
+      {error ? (
+        <div className="flex h-full w-full flex-col items-center justify-center gap-3 bg-slate-950 p-8 text-center text-slate-200">
+          <p className="max-w-md text-sm font-medium text-rose-400">{error}</p>
+          <button
+            type="button"
+            onClick={() => void initSession(target)}
+            className="cursor-pointer rounded-lg bg-sky-600 px-3.5 py-1.5 text-xs font-medium text-white transition hover:bg-sky-500"
+          >
+            重试连接
+          </button>
+        </div>
+      ) : (
+        <div className="relative h-full w-full bg-white dark:bg-slate-950">
+          {(connecting || !iframeLoaded) && (
+            <div className="pointer-events-none absolute inset-0 z-10 flex flex-col items-center justify-center gap-2.5 bg-white/88 backdrop-blur-sm dark:bg-slate-950/88">
+              <span className="size-6 animate-spin rounded-full border-2 border-sky-500/30 border-t-sky-500" />
+              <span className="text-xs text-slate-600 dark:text-slate-300">
+                {connecting ? "正在初始化预览通道…" : "正在加载目标服务页面…"}
+              </span>
+            </div>
+          )}
+
+          {previewUrl ? (
+            <iframe
+              key={`${previewUrl}-${reloadNonce}`}
+              src={previewUrl}
+              title={target.title}
+              onLoad={() => setIframeLoaded(true)}
+              className="h-full w-full border-0 bg-white"
+            />
+          ) : null}
+        </div>
+      )}
+    </FloatingWindowFrame>
+  );
+}

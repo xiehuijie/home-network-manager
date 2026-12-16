@@ -1,112 +1,139 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import {
-  rewriteCssForPreview,
-  rewriteHtmlForPreview,
-  rewriteLocationHeader,
-  rewriteSetCookieHeader,
-} from "./proxy-handler";
-import {
-  createOrReusePreviewSession,
+  consumePreviewTicket,
+  createSubdomainPreviewSession,
   deletePreviewSession,
+  detectPreviewAccessContext,
+  extractTokenFromHost,
   getPreviewSession,
+  PREVIEW_TICKET_QUERY_KEY,
+  resolveDirectLanPreviewUrl,
+  signPreviewAuthCookie,
+  verifyPreviewAuthCookie,
 } from "./proxy-session";
+import { normalizeUpstreamLocation, normalizeUpstreamSetCookie } from "./wildcard-proxy-server";
 
-describe("preview / proxy-session", () => {
-  it("creates, reuses, retrieves and deletes preview proxy sessions", () => {
-    const first = createOrReusePreviewSession({
-      title: "DDNS-Go · 长兴",
-      mode: "ssh",
-      hostId: "host-cx",
-      targetHost: "127.0.0.1",
-      targetPort: 9876,
+describe("preview / access mode auto-detection", () => {
+  it("HTTPS + 域名访问自动识别为泛域名子域隧道模式", () => {
+    const req = new Request("http://127.0.0.1:3000/api/preview/sessions", {
+      headers: {
+        "x-forwarded-proto": "https",
+        "x-forwarded-host": "home-net.geek213.cn",
+      },
     });
-    expect(first.session.token).toMatch(/^pv_[a-f0-9]+$/);
-    expect(first.previewUrl).toBe(`/api/preview/${first.session.token}/`);
-
-    // 相同目标应复用会话 token（保留 Cookie 登录态）
-    const second = createOrReusePreviewSession({
-      title: "DDNS-Go · 长兴",
-      mode: "ssh",
-      hostId: "host-cx",
-      targetHost: "127.0.0.1",
-      targetPort: 9876,
+    const ctx = detectPreviewAccessContext(req);
+    expect(ctx).toEqual({
+      deliveryMode: "subdomain",
+      proto: "https",
+      domain: "home-net.geek213.cn",
     });
-    expect(second.session.token).toBe(first.session.token);
-
-    expect(getPreviewSession(first.session.token)?.targetPort).toBe(9876);
-    deletePreviewSession(first.session.token);
-    expect(getPreviewSession(first.session.token)).toBeNull();
   });
 
-  it("rejects invalid ports or missing hostId in ssh mode", () => {
-    expect(() =>
-      createOrReusePreviewSession({
-        title: "Invalid",
-        mode: "ssh",
-        targetPort: 9876,
-      }),
-    ).toThrow("缺少目标主机 ID");
+  it("内网 IP + 端口或 localhost 访问自动识别为内网直连模式", () => {
+    const lanReq = new Request("http://192.168.10.118:3000/api/preview/sessions", {
+      headers: { host: "192.168.10.118:3000" },
+    });
+    expect(detectPreviewAccessContext(lanReq).deliveryMode).toBe("direct-lan");
 
-    expect(() =>
-      createOrReusePreviewSession({
-        title: "Invalid Port",
-        mode: "direct",
-        targetHost: "192.168.10.20",
-        targetPort: 70000,
-      }),
-    ).toThrow("目标服务端口无效");
+    const httpsIpReq = new Request("https://192.168.10.118:3000/api/preview/sessions", {
+      headers: { "x-forwarded-proto": "https", host: "192.168.10.118:3000" },
+    });
+    expect(detectPreviewAccessContext(httpsIpReq).deliveryMode).toBe("direct-lan");
+
+    const localReq = new Request("https://localhost:3000/api/preview/sessions", {
+      headers: { "x-forwarded-proto": "https", host: "localhost:3000" },
+    });
+    expect(detectPreviewAccessContext(localReq).deliveryMode).toBe("direct-lan");
   });
 });
 
-describe("preview / proxy-handler rewriters", () => {
-  const prefix = "/api/preview/pv_abc123";
+describe("preview / subdomain session, ticket & cookie auth", () => {
+  it("签发 DNS 合法子域 token、一次性票据与 HMAC Cookie 并防重放", () => {
+    const created = createSubdomainPreviewSession({
+      title: "DDNS-Go · 长兴",
+      mode: "ssh",
+      hostId: "host-cx",
+      targetHost: "127.0.0.1",
+      targetPort: 9876,
+      scheme: "http",
+      initialPath: "/",
+      parentDomain: "home-net.geek213.cn",
+    });
 
-  it("rewrites Location headers for relative and upstream absolute URLs", () => {
-    expect(rewriteLocationHeader("/login", prefix, "http://127.0.0.1:9876")).toBe(
-      `${prefix}/login`,
+    expect(created.session.token).toMatch(/^pv-[a-f0-9]{12}$/);
+    expect(created.subdomainHost).toBe(`${created.session.token}.home-net.geek213.cn`);
+    expect(created.previewUrl).toContain(
+      `https://${created.subdomainHost}/?${PREVIEW_TICKET_QUERY_KEY}=`,
     );
+    expect(getPreviewSession(created.session.token)?.targetPort).toBe(9876);
+
+    // 同一目标复用已有会话并签发新票据
+    const reused = createSubdomainPreviewSession({
+      mode: "ssh",
+      hostId: "host-cx",
+      targetHost: "127.0.0.1",
+      targetPort: 9876,
+      scheme: "http",
+      parentDomain: "home-net.geek213.cn",
+    });
+    expect(reused.session.token).toBe(created.session.token);
+
+    // 一次性票据仅能消费一次，且仅对所属 token 生效
+    expect(consumePreviewTicket(created.ticket, "pv-000000000000")).toBe(false);
+    expect(consumePreviewTicket(reused.ticket, reused.session.token)).toBe(true);
+    expect(consumePreviewTicket(reused.ticket, reused.session.token)).toBe(false);
+
+    // 子域 Cookie HMAC 签名与防跨子域盗用校验
+    const now = Date.now();
+    const cookieVal = signPreviewAuthCookie(created.session.token, now);
+    expect(verifyPreviewAuthCookie(cookieVal, created.session.token, now + 1000)).toBe(true);
+    expect(verifyPreviewAuthCookie(cookieVal, "pv-ffffffffffff", now + 1000)).toBe(false);
     expect(
-      rewriteLocationHeader(
-        "http://127.0.0.1:9876/dashboard?tab=1",
-        prefix,
-        "http://127.0.0.1:9876",
-      ),
-    ).toBe(`${prefix}/dashboard?tab=1`);
-    expect(rewriteLocationHeader(`${prefix}/login`, prefix, "http://127.0.0.1:9876")).toBe(
-      `${prefix}/login`,
+      verifyPreviewAuthCookie(cookieVal, created.session.token, now + 9 * 60 * 60 * 1000),
+    ).toBe(false);
+
+    // Host 提取 token
+    expect(extractTokenFromHost(`${created.subdomainHost}:3001`)).toBe(created.session.token);
+    expect(extractTokenFromHost("home-net.geek213.cn")).toBeNull();
+
+    deletePreviewSession(created.session.token);
+    expect(getPreviewSession(created.session.token)).toBeNull();
+  });
+
+  it("内网直连模式能正确拼装直连 URL", () => {
+    const res = resolveDirectLanPreviewUrl({
+      mode: "direct",
+      targetHost: "192.168.100.10",
+      targetPort: 9876,
+      scheme: "http",
+      initialPath: "/ui/",
+    });
+    expect(res.previewUrl).toBe("http://192.168.100.10:9876/ui/");
+  });
+});
+
+describe("preview / wildcard proxy header normalizers", () => {
+  it("规范化上游 Set-Cookie 与 127.0.0.1 Location 重定向", () => {
+    const cookie = normalizeUpstreamSetCookie(
+      "token=abc; Path=/; Domain=127.0.0.1; HttpOnly; SameSite=Lax",
     );
-    expect(
-      rewriteLocationHeader("https://github.com/jeessy2/ddns-go", prefix, "http://127.0.0.1:9876"),
-    ).toBe("https://github.com/jeessy2/ddns-go");
-  });
+    expect(cookie).not.toMatch(/Domain=/i);
+    expect(cookie).toContain("SameSite=None");
+    expect(cookie).toContain("Secure");
 
-  it("rewrites Set-Cookie Path and strips Domain/Secure", () => {
-    const cookie = "token=xyz; Path=/; Domain=127.0.0.1; HttpOnly; Secure; SameSite=None";
-    const out = rewriteSetCookieHeader(cookie, prefix);
-    expect(out).toContain(`Path=${prefix}/`);
-    expect(out).not.toMatch(/Domain=/i);
-    expect(out).not.toMatch(/;\s*Secure\b/i);
-    expect(out).toContain("SameSite=Lax");
-  });
-
-  it("rewrites HTML root-relative links and injects base + fetch/XHR shim", () => {
-    const html = `<!doctype html><html><head><link rel="stylesheet" href="/static/app.css"></head><body><form action="/login"><img src="/static/logo.png"><script src="//cdn.example.com/a.js"></script></form></body></html>`;
-    const out = rewriteHtmlForPreview(html, prefix);
-    expect(out).toContain(`<base href="${prefix}/">`);
-    expect(out).toContain('data-hnc-preview-shim="1"');
-    expect(out).toContain(`href="${prefix}/static/app.css"`);
-    expect(out).toContain(`action="${prefix}/login"`);
-    expect(out).toContain(`src="${prefix}/static/logo.png"`);
-    // 协议相对路径 //cdn... 保持不变
-    expect(out).toContain('src="//cdn.example.com/a.js"');
-  });
-
-  it("rewrites CSS root-relative url() references", () => {
-    const css = `body { background: url(/static/bg.png); } @font-face { src: url('/fonts/a.woff2'); } .ext { background: url(//cdn.example.com/x.png); }`;
-    const out = rewriteCssForPreview(css, prefix);
-    expect(out).toContain(`url(${prefix}/static/bg.png)`);
-    expect(out).toContain(`url('${prefix}/fonts/a.woff2')`);
-    expect(out).toContain("url(//cdn.example.com/x.png)");
+    const loc = normalizeUpstreamLocation("http://127.0.0.1:9876/login?next=/", {
+      token: "pv-1234567890ab",
+      title: "DDNS-Go",
+      mode: "ssh",
+      hostId: "h1",
+      targetHost: "127.0.0.1",
+      targetPort: 9876,
+      scheme: "http",
+      initialPath: "/",
+      createdAt: 0,
+      lastAccessAt: 0,
+    });
+    expect(loc).toBe("/login?next=/");
   });
 });

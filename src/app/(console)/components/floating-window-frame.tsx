@@ -304,8 +304,12 @@ export function FloatingWindowFrame({
         </div>
       </div>
 
-      {/* 内容区 */}
-      <div className="min-h-0 flex-1 overflow-hidden">{children}</div>
+      {/* 内容区（拖拽或缩放窗口时临时屏蔽内部 iframe 捕获指针事件，保证丝滑跟手） */}
+      <div
+        className={`min-h-0 flex-1 overflow-hidden ${dragging || resizing ? "pointer-events-none select-none" : ""}`}
+      >
+        {children}
+      </div>
 
       {/* 右下角自由缩放手柄 */}
       {!rect.maximized ? (
