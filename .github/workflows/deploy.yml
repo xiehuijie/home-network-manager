@@ -1,0 +1,113 @@
+name: Build and Deploy (Docker)
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+
+jobs:
+  build-and-push:
+    name: Build & Push x86 Docker Image
+    runs-on: ubuntu-latest
+    outputs:
+      image_tag: ${{ steps.meta.outputs.tags }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=sha,prefix=sha-
+
+      - name: Build and push Docker image (linux/amd64)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy:
+    name: Deploy to Home Server
+    needs: build-and-push
+    runs-on: self-hosted
+    steps:
+      - name: Checkout compose config
+        uses: actions/checkout@v4
+
+      - name: Sync compose file & ensure data directory
+        env:
+          DEPLOY_DIR: ${{ vars.DEPLOY_DIR || '/opt/home-network-manager' }}
+        run: |
+          mkdir -p "$DEPLOY_DIR/data"
+          cp docker-compose.yml "$DEPLOY_DIR/docker-compose.yml"
+          cp .env.example "$DEPLOY_DIR/.env.example"
+          if [ ! -f "$DEPLOY_DIR/.env" ]; then
+            echo "⚠️ 未检测到 $DEPLOY_DIR/.env，请先参考 .env.example 创建并配置 INITIAL_ADMIN_PASSWORD。"
+          fi
+
+      - name: Log in to GHCR on home server
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login "${{ env.REGISTRY }}" -u "${{ github.actor }}" --password-stdin
+
+      - name: Pull image and restart container
+        env:
+          DEPLOY_DIR: ${{ vars.DEPLOY_DIR || '/opt/home-network-manager' }}
+        run: |
+          cd "$DEPLOY_DIR"
+          docker compose pull
+          docker compose up -d --remove-orphans
+          docker image prune -f
+
+      - name: Verify service health
+        env:
+          DEPLOY_DIR: ${{ vars.DEPLOY_DIR || '/opt/home-network-manager' }}
+        run: |
+          PORT=3000
+          if [ -f "$DEPLOY_DIR/.env" ]; then
+            ENV_PORT=$(grep -E '^PORT=' "$DEPLOY_DIR/.env" | tail -n 1 | cut -d'=' -f2- | tr -d '\r')
+            if [ -n "$ENV_PORT" ]; then
+              PORT="$ENV_PORT"
+            fi
+          fi
+          for i in $(seq 1 30); do
+            if curl -fsS "http://127.0.0.1:${PORT}/login" >/dev/null 2>&1; then
+              echo "✅ Home Network Manager is healthy on port ${PORT}"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "❌ Health check timed out on port ${PORT}"
+          docker logs --tail 60 home-network-manager || true
+          exit 1

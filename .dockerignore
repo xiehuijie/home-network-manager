@@ -1,0 +1,32 @@
+# Git & IDE
+.git
+.gitignore
+.github
+.vscode
+.idea
+
+# Dependencies & build caches
+node_modules
+**/node_modules
+.next
+out
+coverage
+*.tsbuildinfo
+
+# Local runtime data & secrets (never bake into image)
+data
+.env
+.env.*
+!.env.example
+
+# Generated UI workspace sources (synced cleanly inside Docker build)
+packages/liquid-glass/src
+packages/aceternity-ui/src
+packages/magic-ui/src
+
+# Logs & misc archives
+*.log
+*.tar
+*.tar.gz
+npm-debug.log*
+pnpm-debug.log*
