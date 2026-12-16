@@ -32,6 +32,7 @@ export function buildMihomoConfigYaml(state: TransparentProxyWorkspaceState): st
   const enabledSubs = subscriptions.filter((s) => s.enabled && s.url.trim().length > 0);
   const providerKeys: string[] = [];
   const proxyProviders: Record<string, Record<string, unknown>> = {};
+  const subscriptionHosts: string[] = [];
 
   enabledSubs.forEach((sub, idx) => {
     let key = sanitizeProviderKey(sub, idx);
@@ -39,11 +40,26 @@ export function buildMihomoConfigYaml(state: TransparentProxyWorkspaceState): st
       key = `${key}_${idx + 1}`;
     }
     providerKeys.push(key);
+    try {
+      const parsedSubUrl = new URL(sub.url.trim());
+      if (parsedSubUrl.hostname && !subscriptionHosts.includes(parsedSubUrl.hostname)) {
+        subscriptionHosts.push(parsedSubUrl.hostname);
+      }
+    } catch {
+      // ignore invalid URL hostname extraction
+    }
     proxyProviders[key] = {
       type: "http",
       url: sub.url.trim(),
       path: `./providers/${key}.yaml`,
       interval: Math.max(300, Math.trunc(sub.intervalSeconds || 3600)),
+      proxy: "DIRECT",
+      header: {
+        "User-Agent": ["clash.meta"],
+      },
+      // 自动过滤机场订阅中的流量/到期/官网等非代理信息占位节点，避免 url-test 误选导致无法访问外网
+      "exclude-filter":
+        "(?i)剩余|到期|套餐|官网|网址|流量|过期|重置|更新|订阅|客服|群组|频道|通知|教程|失联|维护|expire|traffic|reset",
       "health-check": {
         enable: true,
         url: sub.healthCheckUrl.trim() || "https://www.gstatic.com/generate_204",
@@ -52,7 +68,7 @@ export function buildMihomoConfigYaml(state: TransparentProxyWorkspaceState): st
     };
   });
 
-  const controllerBind = config.externalControllerBind.trim() || "127.0.0.1";
+  const controllerBind = config.externalControllerBind.trim() || "0.0.0.0";
   const controllerPort = Math.trunc(config.externalControllerPort || 9090);
 
   const customRules = config.customRulesText
@@ -93,7 +109,10 @@ export function buildMihomoConfigYaml(state: TransparentProxyWorkspaceState): st
     },
   ];
 
+  const subscriptionDirectRules = subscriptionHosts.map((host) => `DOMAIN,${host},DIRECT`);
+
   const rules: string[] = [
+    ...subscriptionDirectRules,
     ...customRules,
     "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve",
     "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve",
@@ -107,6 +126,24 @@ export function buildMihomoConfigYaml(state: TransparentProxyWorkspaceState): st
     "MATCH,🐟 漏网之鱼",
   ];
 
+  const directDns =
+    config.directNameservers.length > 0 ? config.directNameservers : ["223.5.5.5", "119.29.29.29"];
+  const defaultDns =
+    config.defaultNameservers.length > 0
+      ? config.defaultNameservers
+      : ["223.5.5.5", "119.29.29.29"];
+  const proxyDns =
+    config.proxyNameservers.length > 0
+      ? config.proxyNameservers
+      : ["https://dns.cloudflare.com/dns-query", "https://dns.google/dns-query"];
+
+  const nameserverPolicy: Record<string, string[]> = {
+    "geosite:cn,private": directDns,
+  };
+  for (const subHost of subscriptionHosts) {
+    nameserverPolicy[subHost] = directDns;
+  }
+
   const doc: Record<string, unknown> = {
     "mixed-port": Math.trunc(config.mixedPort || 7890),
     "allow-lan": config.allowLan,
@@ -117,7 +154,13 @@ export function buildMihomoConfigYaml(state: TransparentProxyWorkspaceState): st
     "unified-delay": true,
     "tcp-concurrent": true,
     "find-process-mode": "strict",
-    "global-client-fingerprint": "chrome",
+    "geodata-mode": true,
+    "geodata-loader": "memconservative",
+    "geox-url": {
+      geoip: "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geoip.dat",
+      geosite: "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geosite.dat",
+      mmdb: "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geoip.metadb",
+    },
     "external-controller": `${controllerBind}:${controllerPort}`,
     "external-ui": MIHOMO_UI_DIR,
     ...(config.secret.trim() ? { secret: config.secret.trim() } : {}),
@@ -159,25 +202,19 @@ export function buildMihomoConfigYaml(state: TransparentProxyWorkspaceState): st
         "time.*.com",
         "ntp.*.com",
         "+.pool.ntp.org",
+        ...subscriptionHosts,
       ],
-      "default-nameserver":
-        config.defaultNameservers.length > 0
-          ? config.defaultNameservers
-          : ["223.5.5.5", "119.29.29.29"],
-      nameserver:
-        config.proxyNameservers.length > 0
-          ? config.proxyNameservers
-          : ["https://dns.cloudflare.com/dns-query", "https://dns.google/dns-query"],
-      "proxy-server-nameserver":
-        config.directNameservers.length > 0
-          ? config.directNameservers
-          : ["223.5.5.5", "119.29.29.29"],
-      "nameserver-policy": {
-        "geosite:cn,private":
-          config.directNameservers.length > 0
-            ? config.directNameservers
-            : ["223.5.5.5", "119.29.29.29"],
+      "default-nameserver": defaultDns,
+      // 主解析使用国内可直连 DNS（fake-ip 模式下海外域名由代理节点远端解析），避免无代理启动时裸连海外 DoH 死锁
+      nameserver: directDns,
+      "direct-nameserver": directDns,
+      "proxy-server-nameserver": directDns,
+      fallback: proxyDns.map((u) => (u.includes("#") ? u : `${u}#🚀 节点选择`)),
+      "fallback-filter": {
+        geoip: true,
+        "geoip-code": "CN",
       },
+      "nameserver-policy": nameserverPolicy,
     },
     ...(providerKeys.length > 0 ? { "proxy-providers": proxyProviders } : {}),
     "proxy-groups": proxyGroups,

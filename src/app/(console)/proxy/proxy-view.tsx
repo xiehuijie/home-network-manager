@@ -3,13 +3,14 @@
 import { GlassButton, GlassCard, GlassTabs } from "@home-network/liquid-glass";
 import { Checkbox as GlassCheckbox } from "@home-network/liquid-glass/controls/Checkbox";
 import { GlassInput } from "@home-network/liquid-glass/glass-input";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+
+import type { DeployJobState } from "@/lib/deploy/deploy-job-manager";
 
 import type {
   ProxyDnsEnhancedMode,
   ProxyGlobalConfig,
   ProxyLogLevel,
-  ProxyNodeCapability,
   ProxyRunMode,
   ProxySubscriptionProvider,
   ProxyTunStack,
@@ -19,10 +20,7 @@ import type {
 import type { SshHostPublic } from "@/lib/ssh/types";
 
 import { DraggableGlassDialog } from "../components/draggable-glass-dialog";
-import {
-  ServicePreviewDialog,
-  type ServicePreviewTarget,
-} from "../components/service-preview-dialog";
+import { useTerminalDesktop } from "../terminal-desktop-context";
 
 type ActiveTab = "subscriptions" | "core" | "rules";
 
@@ -46,7 +44,9 @@ export function ProxyView() {
   const [selectedHostIds, setSelectedHostIds] = useState<string[]>([]);
   const [savingHosts, setSavingHosts] = useState(false);
   const [verifying, setVerifying] = useState(false);
-  const [deploying, setDeploying] = useState(false);
+  const [deployJob, setDeployJob] = useState<DeployJobState | null>(null);
+  const [verifyJob, setVerifyJob] = useState<DeployJobState | null>(null);
+  const lastFinishedJobIdsRef = useRef<Record<string, string | null>>({});
   const [controllingHostId, setControllingHostId] = useState<string | null>(null);
   const [savingConfig, setSavingConfig] = useState(false);
 
@@ -68,14 +68,18 @@ export function ProxyView() {
   // YAML 预览弹窗
   const [previewYamlOpen, setPreviewYamlOpen] = useState(false);
 
-  // 可视化面板同域 iframe 弹窗（复用通用 ServicePreviewDialog）
-  const [panelOpen, setPanelOpen] = useState(false);
-  const [panelTarget, setPanelTarget] = useState<ServicePreviewTarget | null>(null);
+  const { openServicePreview, launchPackageTask, taskWindows } = useTerminalDesktop();
 
   const applyPayload = useCallback(
     (
-      data: { state?: TransparentProxyWorkspaceState; configYaml?: string },
+      data: {
+        state?: TransparentProxyWorkspaceState;
+        configYaml?: string;
+        deployJob?: DeployJobState;
+        verifyJob?: DeployJobState;
+      },
       preserveDraft = false,
+      options?: { silentFinishNotice?: boolean },
     ) => {
       if (data.state) {
         setState(data.state);
@@ -90,6 +94,23 @@ export function ProxyView() {
       if (typeof data.configYaml === "string") {
         setConfigYaml(data.configYaml);
       }
+
+      const syncJob = (key: "deploy" | "verify", job?: DeployJobState) => {
+        if (!job) return;
+        if (key === "deploy") setDeployJob(job);
+        else setVerifyJob(job);
+        if (job.status !== "running" && job.jobId) {
+          const isNewFinish = lastFinishedJobIdsRef.current[key] !== job.jobId;
+          lastFinishedJobIdsRef.current[key] = job.jobId;
+          if (isNewFinish && !options?.silentFinishNotice) {
+            if (job.error) setError(job.error);
+            else if (job.summary) setNotice(job.summary);
+          }
+        }
+      };
+
+      syncJob("deploy", data.deployJob);
+      syncJob("verify", data.verifyJob);
     },
     [],
   );
@@ -117,7 +138,7 @@ export function ProxyView() {
         setHosts(hostsJson.hosts);
       }
       if (proxyJson?.ok && proxyJson.state) {
-        applyPayload(proxyJson);
+        applyPayload(proxyJson, false, { silentFinishNotice: true });
       } else if (proxyJson?.error) {
         setError(proxyJson.error);
       }
@@ -131,6 +152,43 @@ export function ProxyView() {
   useEffect(() => {
     void loadAll();
   }, [loadAll]);
+
+  const hasRunningProxyDeployTask = useMemo(
+    () => taskWindows.some((t) => t.kind === "proxy-deploy" && t.status === "running"),
+    [taskWindows],
+  );
+  const isDeployRunning = deployJob?.status === "running" || hasRunningProxyDeployTask;
+  const isVerifyRunning = verifying || verifyJob?.status === "running";
+  const hasActiveBackendJob = deployJob?.status === "running" || verifyJob?.status === "running";
+
+  // 后端透明代理下发或环境检测进行中时，定时轮询后端最新状态，刷新页面不丢失进度
+  useEffect(() => {
+    if (!hasActiveBackendJob) return;
+    let active = true;
+    const timer = setInterval(() => {
+      void fetch("/api/proxy")
+        .then((res) => res.json())
+        .then(
+          (
+            data: {
+              ok?: boolean;
+              state?: TransparentProxyWorkspaceState;
+              configYaml?: string;
+              deployJob?: DeployJobState;
+              verifyJob?: DeployJobState;
+            } | null,
+          ) => {
+            if (!active || !data?.ok) return;
+            applyPayload(data, true);
+          },
+        )
+        .catch(() => {});
+    }, 2000);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [hasActiveBackendJob, applyPayload]);
 
   const savedHostKey = useMemo(
     () => [...(state?.targetHostIds ?? [])].toSorted().join(","),
@@ -185,6 +243,7 @@ export function ProxyView() {
     }
 
     if (runVerify && selectedHostIds.length > 0) {
+      if (isVerifyRunning) return true;
       setVerifying(true);
       try {
         const res = await fetch("/api/proxy/verify", {
@@ -194,22 +253,22 @@ export function ProxyView() {
         });
         const data = (await res.json().catch(() => null)) as {
           ok?: boolean;
+          alreadyRunning?: boolean;
           state?: TransparentProxyWorkspaceState;
           configYaml?: string;
-          capabilities?: Record<string, ProxyNodeCapability>;
+          deployJob?: DeployJobState;
+          verifyJob?: DeployJobState;
           error?: string;
         } | null;
         if (!res.ok || !data?.ok) {
           setError(data?.error ?? "检测透明代理节点环境失败。");
           return false;
         }
-        applyPayload(data, configDirty);
-        const caps = Object.values(data.capabilities ?? {});
-        const ready = caps.filter((c) => c.ok).length;
+        applyPayload(data, configDirty, { silentFinishNotice: true });
         setNotice(
-          ready === caps.length
-            ? `环境检测完成：全部 ${ready} 台目标节点均已就绪。`
-            : `环境检测完成：${ready}/${caps.length} 台就绪，未安装 Mihomo 的节点请前往「软件管理」一键安装。`,
+          data.alreadyRunning
+            ? "后端正在检测透明代理节点环境，已同步当前进度…"
+            : "已启动后台环境检测，正在探测 Mihomo、TUN 与面板状态（刷新页面不中断）…",
         );
       } finally {
         setVerifying(false);
@@ -259,6 +318,7 @@ export function ProxyView() {
   };
 
   const handleDeployAll = async () => {
+    if (isDeployRunning) return;
     if (hostsChanged) {
       const ok = await handleSaveAndVerifyHosts(false);
       if (!ok) return;
@@ -267,36 +327,22 @@ export function ProxyView() {
       const ok = await handleSaveConfig();
       if (!ok) return;
     }
-    setDeploying(true);
     setError(null);
     setNotice(null);
-    try {
-      const res = await fetch("/api/proxy/deploy", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ hostIds: selectedHostIds }),
-      });
-      const data = (await res.json().catch(() => null)) as {
-        ok?: boolean;
-        state?: TransparentProxyWorkspaceState;
-        configYaml?: string;
-        error?: string;
-      } | null;
-      if (!res.ok || !data?.ok || !data.state) {
-        setError(data?.error ?? "下发透明代理配置失败。");
-        return;
-      }
-      applyPayload(data, false);
-      setNotice(
-        data.state.lastDeploy?.overallOk
-          ? "透明代理配置已下发至全部目标节点并成功启动 Mihomo。"
-          : "部分节点下发失败，请查看页面底部执行日志。",
-      );
-    } catch {
-      setError("下发配置时发生网络错误。");
-    } finally {
-      setDeploying(false);
-    }
+    launchPackageTask({
+      kind: "proxy-deploy",
+      hostName: "Mihomo 透明代理",
+      title: `下发透明代理配置 (${selectedHostIds.length} 节点)`,
+      hostIds: selectedHostIds,
+      onFinished: (ok) => {
+        void loadAll();
+        setNotice(
+          ok
+            ? "透明代理配置已下发至全部目标节点并成功启动 Mihomo。"
+            : "部分节点下发失败，请在任务终端窗口中查看详细日志。",
+        );
+      },
+    });
   };
 
   const handleControlService = async (hostId: string, action: "start" | "stop" | "restart") => {
@@ -329,7 +375,7 @@ export function ProxyView() {
     const secret = draft?.secret ?? state?.config.secret ?? "";
     const uiLabel =
       (draft?.uiChoice ?? state?.config.uiChoice) === "metacubexd" ? "MetaCubeXD" : "Zashboard";
-    setPanelTarget({
+    openServicePreview({
       title: `Mihomo 可视化面板 (${uiLabel}) · ${host.name}`,
       subtitle: secret
         ? `Node 后端 SSH 隧道同域转发 · 127.0.0.1:${port}/ui/ · Secret: ${secret}`
@@ -341,7 +387,6 @@ export function ProxyView() {
       scheme: "http",
       initialPath: "/ui/",
     });
-    setPanelOpen(true);
   };
 
   // 订阅弹窗操作
@@ -417,7 +462,7 @@ export function ProxyView() {
 
   const subscriptions = state?.subscriptions ?? [];
   const capabilities = state?.capabilities ?? {};
-  const busy = savingHosts || verifying || deploying || savingConfig;
+  const busy = savingHosts || isVerifyRunning || isDeployRunning || savingConfig;
 
   return (
     <div className="flex flex-col gap-6">
@@ -454,7 +499,7 @@ export function ProxyView() {
             disabled={busy || selectedHostIds.length === 0}
             onClick={() => void handleDeployAll()}
           >
-            {deploying ? "正在下发…" : `一键下发 (${selectedHostIds.length} 节点)`}
+            {isDeployRunning ? "正在下发…" : `一键下发 (${selectedHostIds.length} 节点)`}
           </GlassButton>
         </div>
       </div>
@@ -521,7 +566,7 @@ export function ProxyView() {
                   disabled={busy || selectedHostIds.length === 0}
                   onClick={() => void handleSaveAndVerifyHosts(true)}
                 >
-                  {verifying ? "正在检测…" : hostsChanged ? "保存并检测环境" : "检测所选节点"}
+                  {isVerifyRunning ? "正在检测…" : hostsChanged ? "保存并检测环境" : "检测所选节点"}
                 </GlassButton>
               </div>
             </div>
@@ -956,8 +1001,8 @@ export function ProxyView() {
                 <h3 className="text-xs font-semibold opacity-75">
                   可视化控制面板 (External Controller)
                 </h3>
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-4">
-                  <div className="flex min-w-0 flex-col gap-1.5 sm:col-span-2">
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                  <div className="flex min-w-0 flex-col gap-1.5">
                     <span className="text-xs opacity-65">内置面板版本</span>
                     <GlassTabs
                       aria-label="面板版本"
@@ -968,6 +1013,17 @@ export function ProxyView() {
                         { value: "zashboard", label: "Zashboard（推荐）" },
                         { value: "metacubexd", label: "MetaCubeXD" },
                       ]}
+                    />
+                  </div>
+                  <div className="flex min-w-0 flex-col gap-1">
+                    <span className="text-xs opacity-65">控制器监听地址</span>
+                    <GlassInput
+                      size="sm"
+                      clearable={false}
+                      className="w-full! font-mono"
+                      value={draft.externalControllerBind}
+                      onValueChange={(v) => updateDraft({ externalControllerBind: v })}
+                      placeholder="0.0.0.0"
                     />
                   </div>
                   <div className="flex min-w-0 flex-col gap-1">
@@ -1183,9 +1239,6 @@ export function ProxyView() {
           {configYaml}
         </pre>
       </DraggableGlassDialog>
-
-      {/* Mihomo 可视化管理面板同域 iframe 弹窗 */}
-      <ServicePreviewDialog open={panelOpen} onOpenChange={setPanelOpen} target={panelTarget} />
     </div>
   );
 }

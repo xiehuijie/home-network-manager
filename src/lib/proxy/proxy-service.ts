@@ -111,6 +111,8 @@ export async function verifyProxyNodes(hostIds?: string[]): Promise<{
   const state = readTransparentProxyWorkspace();
   const targetIds = hostIds && hostIds.length > 0 ? hostIds : state.targetHostIds;
   const ctrlPort = Math.trunc(state.config.externalControllerPort || 9090);
+  const safeSecret = state.config.secret.trim().replace(/'/g, "'\\''");
+  const authHeaderArg = safeSecret ? `-H 'Authorization: Bearer ${safeSecret}' ` : "";
 
   const probeScript = [
     `if [ -x "${MIHOMO_BIN_PATH}" ] || command -v mihomo >/dev/null 2>&1; then`,
@@ -126,7 +128,7 @@ export async function verifyProxyNodes(hostIds?: string[]): Promise<{
     `ACTIVE=$(systemctl is-active ${MIHOMO_SERVICE_NAME} 2>/dev/null || echo "inactive")`,
     'echo "__MIHOMO_ACTIVE__=$ACTIVE"',
     `if [ -f "${MIHOMO_UI_DIR}/index.html" ]; then echo "__UI_INSTALLED__=1"; else echo "__UI_INSTALLED__=0"; fi`,
-    `if curl -fsS --max-time 2 "http://127.0.0.1:${ctrlPort}/version" >/dev/null 2>&1; then echo "__CTRL_OK__=1"; else echo "__CTRL_OK__=0"; fi`,
+    `if curl -fsS --max-time 2 ${authHeaderArg}"http://127.0.0.1:${ctrlPort}/version" >/dev/null 2>&1; then echo "__CTRL_OK__=1"; else echo "__CTRL_OK__=0"; fi`,
     `HOLDER=$(ss -tulnp 2>/dev/null | awk '$5 ~ /:53$/ {print $NF}' | head -n1 | sed -n 's/.*users:(("\\([^"]*\\)".*/\\1/p')`,
     'echo "__PORT53_HOLDER__=$HOLDER"',
   ].join("\n");
@@ -170,6 +172,7 @@ export async function verifyProxyNodes(hostIds?: string[]): Promise<{
  */
 export async function deployTransparentProxyToNodes(
   hostIds?: string[],
+  onLog?: (chunk: string) => void,
 ): Promise<{ state: TransparentProxyWorkspaceState; results: ProxyNodeDeployResult[] }> {
   const state = readTransparentProxyWorkspace();
   const targetIds = hostIds && hostIds.length > 0 ? hostIds : state.targetHostIds;
@@ -177,9 +180,15 @@ export async function deployTransparentProxyToNodes(
     throw new Error("请先勾选至少一台目标节点主机。");
   }
 
+  onLog?.(
+    `[proxy] 已生成 Mihomo 配置（模式: ${state.config.mode}，控制面板: ${state.config.externalControllerBind}:${state.config.externalControllerPort}），准备推送至 ${targetIds.length} 台节点...\n`,
+  );
+
   const configYaml = buildMihomoConfigYaml(state);
   const configB64 = Buffer.from(configYaml, "utf8").toString("base64");
   const ctrlPort = Math.trunc(state.config.externalControllerPort || 9090);
+  const safeSecret = state.config.secret.trim().replace(/'/g, "'\\''");
+  const authHeaderArg = safeSecret ? `-H 'Authorization: Bearer ${safeSecret}' ` : "";
 
   const deployScript = [
     "set -e",
@@ -187,6 +196,28 @@ export async function deployTransparentProxyToNodes(
     '  echo "目标主机尚未安装 Mihomo，请先前往「软件管理」一键安装" >&2; exit 1',
     "fi",
     `mkdir -p "${MIHOMO_WORK_DIR}" "${MIHOMO_WORK_DIR}/providers"`,
+    // 预拉取 GeoIP / GeoSite 数据文件（优先国内镜像源，避免首次启动无代理时直连 GitHub 超时导致 mihomo -t 失败）
+    "download_geodata() {",
+    '  FILE="$1"; NAME="$2"',
+    '  if [ -s "$FILE" ]; then return 0; fi',
+    '  echo "[geodata] 缺少 $NAME，正在从镜像源预下载..."',
+    "  for URL in \\",
+    '    "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/$NAME" \\',
+    '    "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/$NAME" \\',
+    '    "https://gcore.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/$NAME" \\',
+    '    "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/$NAME"; do',
+    '    if curl -fsSL --connect-timeout 8 --max-time 35 "$URL" -o "$FILE.tmp" && [ -s "$FILE.tmp" ]; then',
+    '      mv -f "$FILE.tmp" "$FILE"',
+    '      echo "[geodata] 已就绪: $FILE"',
+    "      return 0",
+    "    fi",
+    '    rm -f "$FILE.tmp"',
+    "  done",
+    '  echo "[geodata] 警告: 未能下载 $NAME，将交由 Mihomo 自行尝试" >&2',
+    "}",
+    `download_geodata "${MIHOMO_WORK_DIR}/geoip.metadb" "geoip.metadb"`,
+    `download_geodata "${MIHOMO_WORK_DIR}/geoip.dat" "geoip.dat"`,
+    `download_geodata "${MIHOMO_WORK_DIR}/geosite.dat" "geosite.dat"`,
     // 开启内核 IPv4 转发（网关透明代理必需）
     "cat > /etc/sysctl.d/99-hnc-transparent-proxy.conf <<EOF",
     "net.ipv4.ip_forward = 1",
@@ -199,14 +230,22 @@ export async function deployTransparentProxyToNodes(
     `"$BIN" -t -d "${MIHOMO_WORK_DIR}" -f "${MIHOMO_CONFIG_PATH}"`,
     `systemctl enable ${MIHOMO_SERVICE_NAME} >/dev/null 2>&1 || true`,
     `systemctl restart ${MIHOMO_SERVICE_NAME}`,
-    "sleep 1",
+    // Mihomo 加载 GeoSite/GeoIP 规则通常需要 2~4 秒，轮询等待控制器端口就绪
+    "CTRL_READY=0",
+    "for i in 1 2 3 4 5 6 7 8; do",
+    `  if curl -fsS --max-time 2 ${authHeaderArg}"http://127.0.0.1:${ctrlPort}/version" >/dev/null 2>&1; then`,
+    "    CTRL_READY=1",
+    "    break",
+    "  fi",
+    "  sleep 1",
+    "done",
     `ACTIVE=$(systemctl is-active ${MIHOMO_SERVICE_NAME} || true)`,
     'echo "[service] mihomo.service 状态: $ACTIVE"',
     'if [ "$ACTIVE" != "active" ]; then',
     `  journalctl -u ${MIHOMO_SERVICE_NAME} -n 20 --no-pager >&2 || true`,
     "  exit 1",
     "fi",
-    `if curl -fsS --max-time 3 "http://127.0.0.1:${ctrlPort}/version" >/dev/null 2>&1; then`,
+    'if [ "$CTRL_READY" = "1" ]; then',
     `  echo "[controller] External Controller (127.0.0.1:${ctrlPort}) 响应正常"`,
     "fi",
   ].join("\n");
@@ -215,10 +254,33 @@ export async function deployTransparentProxyToNodes(
     targetIds.map(async (hostId): Promise<ProxyNodeDeployResult> => {
       const hostName = getSshHostRecord(hostId)?.name ?? hostId;
       const deployedAt = new Date().toISOString();
+      onLog?.(`\n=== [${hostName}] 开始推送 Mihomo 透明代理配置并重启服务 ===\n`);
       try {
-        const res = await sshHostMonitor.runCommandOnHost(hostId, runAsRootScript(deployScript));
-        const output = [res.stdout.trim(), res.stderr.trim()].filter(Boolean).join("\n");
+        let collected = "";
+        const res = onLog
+          ? await sshHostMonitor.runCommandStreamOnHost(
+              hostId,
+              runAsRootScript(deployScript),
+              (chunk) => {
+                collected += chunk;
+                onLog(chunk);
+              },
+            )
+          : await sshHostMonitor.runCommandOnHost(hostId, runAsRootScript(deployScript));
+        const output = onLog
+          ? collected.trim()
+          : [
+              ((res as { stdout?: string }).stdout ?? "").trim(),
+              ((res as { stderr?: string }).stderr ?? "").trim(),
+            ]
+              .filter(Boolean)
+              .join("\n");
         const ok = res.code === 0;
+        if (ok) {
+          onLog?.(`\x1b[32m[OK] ${hostName} Mihomo 配置下发并启动成功\x1b[0m\n`);
+        } else {
+          onLog?.(`\x1b[31m[FAIL] ${hostName} 退出码 ${res.code ?? "unknown"}\x1b[0m\n`);
+        }
         return {
           hostId,
           hostName,
@@ -229,13 +291,17 @@ export async function deployTransparentProxyToNodes(
         };
       } catch (err) {
         const msg = err instanceof Error ? err.message : "下发失败";
+        onLog?.(`\x1b[31m[FAIL] ${hostName}: ${msg}\x1b[0m\n`);
         return { hostId, hostName, ok: false, deployedAt, log: msg, error: msg };
       }
     }),
   );
 
   saveProxyDeployResults(results);
+  onLog?.("\n[proxy] 正在复检目标节点 Mihomo 运行状态与面板连通性...\n");
   const verified = await verifyProxyNodes(targetIds);
+  const okCount = results.filter((r) => r.ok).length;
+  onLog?.(`[proxy] 下发汇总：成功 ${okCount}/${results.length} 台节点。\n`);
   return { state: verified.state, results };
 }
 

@@ -39,7 +39,7 @@ export function createDefaultProxyConfig(): ProxyGlobalConfig {
     defaultNameservers: ["223.5.5.5", "119.29.29.29"],
     directNameservers: ["223.5.5.5", "119.29.29.29"],
     proxyNameservers: ["https://dns.cloudflare.com/dns-query", "https://dns.google/dns-query"],
-    externalControllerBind: "127.0.0.1",
+    externalControllerBind: "0.0.0.0",
     externalControllerPort: 9090,
     secret: randomBytes(12).toString("hex"),
     uiChoice: "zashboard",

@@ -58,7 +58,7 @@ describe("proxy / config-builder", () => {
     const parsed = parseYaml(yamlText) as Record<string, unknown>;
 
     expect(parsed.mode).toBe("rule");
-    expect(parsed["external-controller"]).toBe("127.0.0.1:9090");
+    expect(parsed["external-controller"]).toBe("0.0.0.0:9090");
     expect(parsed["external-ui"]).toBe(MIHOMO_UI_DIR);
     expect(parsed.secret).toBe("my-secret-123");
 
@@ -74,9 +74,12 @@ describe("proxy / config-builder", () => {
     const providers = parsed["proxy-providers"] as Record<string, Record<string, unknown>>;
     expect(Object.keys(providers)).toEqual(["主力订阅"]);
     expect(providers["主力订阅"].url).toBe("https://sub.example.com/clash.yaml");
+    expect(providers["主力订阅"].proxy).toBe("DIRECT");
+    expect(typeof providers["主力订阅"]["exclude-filter"]).toBe("string");
 
     const rules = parsed.rules as string[];
-    expect(rules[0]).toBe("DOMAIN-SUFFIX,openai.com,🚀 节点选择");
+    expect(rules[0]).toBe("DOMAIN,sub.example.com,DIRECT");
+    expect(rules[1]).toBe("DOMAIN-SUFFIX,openai.com,🚀 节点选择");
     expect(rules).toContain("MATCH,🐟 漏网之鱼");
   });
 
