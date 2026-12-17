@@ -4,7 +4,7 @@ import "@xterm/xterm/css/xterm.css";
 
 import { FitAddon } from "@xterm/addon-fit";
 import { Terminal } from "@xterm/xterm";
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import type { SoftwareTaskKind } from "@/lib/software/task-manager";
 
@@ -33,6 +33,7 @@ type TaskOutputWindowProps = {
   ) => void;
   onToggleMinimize: (id: string) => void;
   onToggleMaximize: (id: string) => void;
+  onCancel?: (id: string) => void;
   onClose: (id: string) => void;
 };
 
@@ -43,8 +44,10 @@ export function TaskOutputWindow({
   onUpdateRect,
   onToggleMinimize,
   onToggleMaximize,
+  onCancel,
   onClose,
 }: TaskOutputWindowProps) {
+  const [cancelling, setCancelling] = useState(false);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const terminalRef = useRef<Terminal | null>(null);
   const fitAddonRef = useRef<FitAddon | null>(null);
@@ -173,13 +176,32 @@ export function TaskOutputWindow({
         <div className="flex shrink-0 items-center justify-between border-t border-white/10 bg-slate-900/70 px-4 py-2 text-[11px] text-slate-300">
           <span>
             {isRunning
-              ? "正在实时接收远端输出（可最小化到 Dock 后台运行）…"
+              ? "正在实时接收远端输出（可最小化到 Dock 后台运行，或点击右侧强制终止）…"
               : win.status === "success"
                 ? `任务执行成功 (exit ${win.exitCode ?? 0})`
-                : `任务执行失败 (exit ${win.exitCode ?? 1})`}
+                : win.exitCode === 130
+                  ? "任务已被手动强制终止 (exit 130)"
+                  : `任务执行失败 (exit ${win.exitCode ?? 1})`}
           </span>
 
-          {!isRunning ? (
+          {isRunning ? (
+            onCancel ? (
+              <button
+                type="button"
+                disabled={cancelling}
+                onClick={() => {
+                  if (!window.confirm(`确定要强制终止正在执行的任务「${win.title}」吗？`)) {
+                    return;
+                  }
+                  setCancelling(true);
+                  onCancel(win.id);
+                }}
+                className="rounded-lg bg-rose-600/90 px-2.5 py-1 text-xs font-medium text-white transition hover:bg-rose-500 disabled:opacity-50"
+              >
+                {cancelling ? "正在终止…" : "强制终止"}
+              </button>
+            ) : null
+          ) : (
             <button
               type="button"
               onClick={() => onClose(win.id)}
@@ -187,7 +209,7 @@ export function TaskOutputWindow({
             >
               关闭窗口
             </button>
-          ) : null}
+          )}
         </div>
       </div>
     </FloatingWindowFrame>

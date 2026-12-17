@@ -110,6 +110,7 @@ type TerminalDesktopContextValue = {
   closeSession: (sessionId: string) => Promise<void>;
   closeFileWindow: (fileWindowId: string) => void;
   closeTaskWindow: (taskId: string) => void;
+  cancelTaskWindow: (taskId: string) => Promise<void>;
   closePreviewWindow: (previewId: string) => void;
   removeHostSessionsLocally: (hostId: string) => void;
   refreshSessions: () => Promise<void>;
@@ -826,6 +827,14 @@ export function TerminalDesktopProvider({ children }: { children: ReactNode }) {
     [closeTaskStream],
   );
 
+  const cancelTaskWindow = useCallback(async (taskId: string) => {
+    try {
+      await fetch(`/api/software/tasks/${taskId}/cancel`, { method: "POST" });
+    } catch {
+      // ignore
+    }
+  }, []);
+
   const closePreviewWindow = useCallback((previewId: string) => {
     setPreviewWindows((prev) => prev.filter((p) => p.id !== previewId));
     setFocusedId((curr) => (curr === previewId ? null : curr));
@@ -935,6 +944,7 @@ export function TerminalDesktopProvider({ children }: { children: ReactNode }) {
         closeSession,
         closeFileWindow,
         closeTaskWindow,
+        cancelTaskWindow,
         closePreviewWindow,
         removeHostSessionsLocally,
         refreshSessions,
@@ -1022,6 +1032,7 @@ export function TerminalDesktopProvider({ children }: { children: ReactNode }) {
                   onUpdateRect={updateRect}
                   onToggleMinimize={toggleMinimize}
                   onToggleMaximize={toggleMaximize}
+                  onCancel={(id) => void cancelTaskWindow(id)}
                   onClose={closeTaskWindow}
                 />
               ))}
