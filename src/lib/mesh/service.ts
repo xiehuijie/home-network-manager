@@ -11,6 +11,7 @@ import {
   buildHubRoamingWireGuardConfig,
   buildNodeWireGuardConfig,
   stripCidrMask,
+  usesDedicatedRoamingInterface,
 } from "./config-builder";
 import {
   readMeshWorkspace,
@@ -19,6 +20,7 @@ import {
   saveMeshDeployResults,
 } from "./store";
 import type {
+  MeshClientConfig,
   MeshConnectivityReport,
   MeshNodeCapability,
   MeshNodeConfig,
@@ -26,6 +28,9 @@ import type {
   MeshNodeRuntimePeer,
   MeshNodeRuntimeStatus,
   MeshPingCheckItem,
+  MeshRoamingClientStatus,
+  MeshRoamingInterfaceRuntime,
+  MeshRoamingNodeLatency,
   MeshWorkspaceState,
 } from "./types";
 
@@ -54,10 +59,11 @@ async function probeSingleNodeCapability(
 
   const script = [
     "LC_ALL=C",
+    'export PATH="/usr/local/sbin:/usr/sbin:/sbin:$PATH"',
     'if [ "$(id -u)" = "0" ] || sudo -n true 2>/dev/null; then echo "ELEVATE=1"; else echo "ELEVATE=0"; fi',
     'if command -v wg >/dev/null 2>&1; then echo "WG=1"; echo "WG_VER=$(wg --version 2>/dev/null | head -n1)"; else echo "WG=0"; fi',
     'if command -v wg-quick >/dev/null 2>&1; then echo "WG_QUICK=1"; else echo "WG_QUICK=0"; fi',
-    'if [ -d /sys/module/wireguard ] || modinfo wireguard >/dev/null 2>&1; then echo "KMOD=1"; else echo "KMOD=0"; fi',
+    'if [ -d /sys/module/wireguard ] || modinfo wireguard >/dev/null 2>&1 || [ -n "$(find /lib/modules/"$(uname -r)" -name "wireguard.ko*" 2>/dev/null | head -n1)" ]; then echo "KMOD=1"; else echo "KMOD=0"; fi',
     'echo "IP_FWD=$(cat /proc/sys/net/ipv4/ip_forward 2>/dev/null || echo 0)"',
     `if ip link show dev "${safeIface}" >/dev/null 2>&1; then echo "WG_ACTIVE=1"; else echo "WG_ACTIVE=0"; fi`,
     "DEF_ROUTE=$(ip -4 route show default 2>/dev/null | head -n1)",
@@ -250,6 +256,13 @@ async function deploySingleNode(
 
   const rootScript = [
     "set -eu",
+    'export PATH="/usr/local/sbin:/usr/sbin:/sbin:$PATH"',
+    "if ! command -v iptables >/dev/null 2>&1; then",
+    '  echo "[mesh] 检测到缺少 iptables，正在自动安装..."',
+    "  if command -v apt-get >/dev/null 2>&1; then",
+    "    DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq iptables",
+    "  fi",
+    "fi",
     "mkdir -p /etc/wireguard",
     "chmod 700 /etc/wireguard",
     `printf '%s' '${confB64}' | base64 -d > /etc/wireguard/${iface}.conf`,
@@ -473,7 +486,7 @@ export function parseWgDump(
   return { listenPort, peers };
 }
 
-function parsePingLatency(output: string): { latencyMs?: number; packetLoss?: string } {
+export function parsePingLatency(output: string): { latencyMs?: number; packetLoss?: string } {
   const lossMatch = /(\d+(?:\.\d+)?%)\s+packet loss/i.exec(output);
   const rttMatch =
     /(?:rtt|round-trip)\s+min\/avg\/max(?:\/mdev)?\s*=\s*[\d.]+\/([\d.]+)\//i.exec(output) ??
@@ -485,8 +498,104 @@ function parsePingLatency(output: string): { latencyMs?: number; packetLoss?: st
   };
 }
 
+const WG_PATH_PREFIX = 'export PATH="/usr/local/sbin:/usr/sbin:/sbin:$PATH"\n';
+
+async function collectWgInterfaceDump(
+  hostId: string,
+  ifaceName: string,
+  labelByPubKey: Map<string, string>,
+  reason: string,
+): Promise<MeshRoamingInterfaceRuntime> {
+  try {
+    const res = await sshHostMonitor.runCommandOnHost(
+      hostId,
+      runAsRootScript(`${WG_PATH_PREFIX}wg show ${ifaceName} dump`),
+      {
+        category: "mesh",
+        kind: "task",
+        reason,
+        metadata: { action: "状态采集", target: ifaceName },
+      },
+    );
+    if (res.code !== 0) {
+      return {
+        interfaceName: ifaceName,
+        active: false,
+        peers: [],
+        error: res.stderr.trim() || `接口 ${ifaceName} 未启动`,
+      };
+    }
+    const parsed = parseWgDump(res.stdout, labelByPubKey);
+    return {
+      interfaceName: ifaceName,
+      active: true,
+      listenPort: parsed.listenPort,
+      peers: parsed.peers,
+    };
+  } catch (err) {
+    return {
+      interfaceName: ifaceName,
+      active: false,
+      peers: [],
+      error: err instanceof Error ? err.message : "查询 WireGuard 状态失败",
+    };
+  }
+}
+
+export function summarizeRoamingClients(
+  nodes: MeshNodeConfig[],
+  enabledClients: MeshClientConfig[],
+  hubRuntime: MeshNodeRuntimeStatus | undefined,
+  dedicatedRoaming: boolean,
+  pings: MeshPingCheckItem[],
+): MeshRoamingClientStatus[] {
+  const roamingPeers = dedicatedRoaming
+    ? (hubRuntime?.roamingInterface?.peers ?? [])
+    : (hubRuntime?.peers ?? []);
+  const peerByPubKey = new Map(roamingPeers.map((p) => [p.publicKey, p]));
+  const sortedNodes = [...nodes].sort((a, b) => Number(b.isHub) - Number(a.isHub));
+
+  return enabledClients.map((client) => {
+    const peer = peerByPubKey.get(client.publicKey);
+    const handshakeOnline = Boolean(
+      peer?.latestHandshakeSec !== undefined && peer.latestHandshakeSec < 300,
+    );
+    const toClientId = `client-${client.id}`;
+    const nodeLatencies: MeshRoamingNodeLatency[] = sortedNodes.map((node) => {
+      const ping = pings.find(
+        (p) =>
+          p.targetType === "roaming" && p.fromHostId === node.hostId && p.toHostId === toClientId,
+      );
+      return {
+        fromHostId: node.hostId,
+        fromName: node.name,
+        isHub: node.isHub,
+        ok: Boolean(ping?.ok),
+        latencyMs: ping?.latencyMs,
+        packetLoss: ping?.packetLoss,
+        error: ping?.error,
+      };
+    });
+
+    return {
+      clientId: client.id,
+      name: client.name,
+      wgAddress: stripCidrMask(client.wgAddress),
+      routeMode: client.routeMode,
+      endpoint: peer?.endpoint,
+      latestHandshakeSec: peer?.latestHandshakeSec,
+      rxBytes: peer?.rxBytes ?? 0,
+      txBytes: peer?.txBytes ?? 0,
+      handshakeOnline,
+      reachable: nodeLatencies.some((n) => n.ok),
+      nodeLatencies,
+    };
+  });
+}
+
 /**
- * 步骤 4b：全网互联互通测试 —— 并发采集各节点 `wg show` 状态并在节点间交叉测试隧道 IP 与局域网互通。
+ * 步骤 4b：全网互联互通测试 —— 并发采集各节点（含 Hub 漫游接口）`wg show` 状态，
+ * 并在节点间交叉测试隧道 IP、局域网互通，以及各节点到已启用漫游设备的连通性与延迟。
  */
 export async function testMeshConnectivity(): Promise<MeshWorkspaceState> {
   const state = readMeshWorkspace();
@@ -495,6 +604,10 @@ export async function testMeshConnectivity(): Promise<MeshWorkspaceState> {
   }
 
   const iface = state.global.interfaceName.trim() || "wg0";
+  const dedicatedRoaming = usesDedicatedRoamingInterface(state.global, state.roaming);
+  const roamIface = state.roaming.interfaceName.trim() || "wg-roam";
+  const enabledClients = state.clients.filter((c) => c.enabled);
+
   const labelByPubKey = new Map<string, string>();
   for (const n of state.nodes) {
     labelByPubKey.set(n.publicKey, `节点 · ${n.name}`);
@@ -503,121 +616,165 @@ export async function testMeshConnectivity(): Promise<MeshWorkspaceState> {
     labelByPubKey.set(c.publicKey, `客户端 · ${c.name}`);
   }
 
-  // 1. 采集每个节点的 wg show dump
+  // 1. 采集每个节点的 wg show dump（若 Hub 启用独立漫游接口，同时采集漫游接口）
   const nodeStatuses: MeshNodeRuntimeStatus[] = await Promise.all(
     state.nodes.map(async (node) => {
-      try {
-        const res = await sshHostMonitor.runCommandOnHost(
+      const [mainDump, roamDump] = await Promise.all([
+        collectWgInterfaceDump(
           node.hostId,
-          runAsRootScript(`wg show ${iface} dump`),
-          {
-            category: "mesh",
-            kind: "task",
-            reason: `采集 Mesh 隧道握手状态 (${iface})`,
-            metadata: { action: "状态采集", target: iface },
-          },
-        );
-        if (res.code !== 0) {
-          return {
-            hostId: node.hostId,
-            nodeName: node.name,
-            interfaceName: iface,
-            active: false,
-            peers: [],
-            error: res.stderr.trim() || `接口 ${iface} 未启动`,
-          };
-        }
-        const parsed = parseWgDump(res.stdout, labelByPubKey);
-        return {
-          hostId: node.hostId,
-          nodeName: node.name,
-          interfaceName: iface,
-          active: true,
-          listenPort: parsed.listenPort,
-          peers: parsed.peers,
-        };
-      } catch (err) {
-        return {
-          hostId: node.hostId,
-          nodeName: node.name,
-          interfaceName: iface,
-          active: false,
-          peers: [],
-          error: err instanceof Error ? err.message : "查询 WireGuard 状态失败",
-        };
-      }
+          iface,
+          labelByPubKey,
+          `采集 Mesh 隧道握手状态 (${iface})`,
+        ),
+        node.isHub && dedicatedRoaming
+          ? collectWgInterfaceDump(
+              node.hostId,
+              roamIface,
+              labelByPubKey,
+              `采集 Hub 漫游接口握手状态 (${roamIface})`,
+            )
+          : Promise.resolve(undefined),
+      ]);
+
+      return {
+        hostId: node.hostId,
+        nodeName: node.name,
+        interfaceName: mainDump.interfaceName,
+        active: mainDump.active,
+        listenPort: mainDump.listenPort,
+        peers: mainDump.peers,
+        roamingInterface: roamDump,
+        error: mainDump.error,
+      };
     }),
   );
 
-  // 2. 交叉 Ping 测试（节点间隧道 IP + 跨站点 LAN 地址）
+  // 2. 交叉 Ping 测试（节点间隧道 IP + 跨站点 LAN 地址 + 各节点到已启用漫游设备 IP）
   const pingTasks: Array<Promise<MeshPingCheckItem>> = [];
+
+  const enqueuePing = (params: {
+    from: MeshNodeConfig;
+    toHostId: string;
+    toName: string;
+    targetType: "tunnel" | "lan" | "roaming";
+    targetIp: string;
+  }) => {
+    if (!/^[0-9.]+$/.test(params.targetIp)) return;
+    pingTasks.push(
+      (async (): Promise<MeshPingCheckItem> => {
+        try {
+          const res = await sshHostMonitor.runCommandOnHost(
+            params.from.hostId,
+            `LC_ALL=C ping -c 2 -W 2 ${params.targetIp}`,
+            {
+              category: "mesh",
+              kind: "task",
+              reason:
+                params.targetType === "roaming"
+                  ? `漫游设备连通性与延迟测试 (${params.from.name} → ${params.toName} ${params.targetIp})`
+                  : `Mesh 互联互通测试 (${params.from.name} → ${params.targetIp})`,
+              metadata: {
+                action: params.targetType === "roaming" ? "漫游延迟测试" : "连通性测试",
+                target: params.targetIp,
+              },
+            },
+          );
+          const { latencyMs, packetLoss } = parsePingLatency(`${res.stdout}\n${res.stderr}`);
+          const ok = res.code === 0;
+          return {
+            fromHostId: params.from.hostId,
+            fromName: params.from.name,
+            toHostId: params.toHostId,
+            toName: params.toName,
+            targetType: params.targetType,
+            targetIp: params.targetIp,
+            ok,
+            latencyMs,
+            packetLoss,
+            error: ok ? undefined : "目标不可达或超时",
+          };
+        } catch (err) {
+          return {
+            fromHostId: params.from.hostId,
+            fromName: params.from.name,
+            toHostId: params.toHostId,
+            toName: params.toName,
+            targetType: params.targetType,
+            targetIp: params.targetIp,
+            ok: false,
+            error: err instanceof Error ? err.message : "Ping 执行失败",
+          };
+        }
+      })(),
+    );
+  };
+
   for (const from of state.nodes) {
+    // 2a. 站点两两之间：隧道 IP + LAN IP
     for (const to of state.nodes) {
       if (from.hostId === to.hostId) continue;
 
-      const targets: Array<{ type: "tunnel" | "lan"; ip: string }> = [
-        { type: "tunnel", ip: stripCidrMask(to.wgAddress) },
-      ];
+      enqueuePing({
+        from,
+        toHostId: to.hostId,
+        toName: to.name,
+        targetType: "tunnel",
+        targetIp: stripCidrMask(to.wgAddress),
+      });
+
       const lanTarget = stripCidrMask(to.staticAddress) || to.routerGateway.trim();
       if (lanTarget) {
-        targets.push({ type: "lan", ip: lanTarget });
+        enqueuePing({
+          from,
+          toHostId: to.hostId,
+          toName: to.name,
+          targetType: "lan",
+          targetIp: lanTarget,
+        });
       }
+    }
 
-      for (const target of targets) {
-        if (!/^[0-9.]+$/.test(target.ip)) continue;
-        pingTasks.push(
-          (async (): Promise<MeshPingCheckItem> => {
-            try {
-              const res = await sshHostMonitor.runCommandOnHost(
-                from.hostId,
-                `LC_ALL=C ping -c 2 -W 2 ${target.ip}`,
-                {
-                  category: "mesh",
-                  kind: "task",
-                  reason: `Mesh 互联互通测试 (${from.name} → ${target.ip})`,
-                  metadata: { action: "连通性测试", target: target.ip },
-                },
-              );
-              const { latencyMs, packetLoss } = parsePingLatency(`${res.stdout}\n${res.stderr}`);
-              const ok = res.code === 0;
-              return {
-                fromHostId: from.hostId,
-                fromName: from.name,
-                toHostId: to.hostId,
-                toName: to.name,
-                targetType: target.type,
-                targetIp: target.ip,
-                ok,
-                latencyMs,
-                packetLoss,
-                error: ok ? undefined : "目标不可达或超时",
-              };
-            } catch (err) {
-              return {
-                fromHostId: from.hostId,
-                fromName: from.name,
-                toHostId: to.hostId,
-                toName: to.name,
-                targetType: target.type,
-                targetIp: target.ip,
-                ok: false,
-                error: err instanceof Error ? err.message : "Ping 执行失败",
-              };
-            }
-          })(),
-        );
-      }
+    // 2b. 各节点 → 已启用漫游设备隧道 IP
+    for (const client of enabledClients) {
+      enqueuePing({
+        from,
+        toHostId: `client-${client.id}`,
+        toName: client.name,
+        targetType: "roaming",
+        targetIp: stripCidrMask(client.wgAddress),
+      });
     }
   }
 
   const pings = await Promise.all(pingTasks);
-  const overallOk = nodeStatuses.every((n) => n.active) && pings.every((p) => p.ok);
+
+  const hubNode = state.nodes.find((n) => n.isHub) ?? state.nodes[0];
+  const hubRuntime = hubNode ? nodeStatuses.find((n) => n.hostId === hubNode.hostId) : undefined;
+  const roamingClients = summarizeRoamingClients(
+    state.nodes,
+    enabledClients,
+    hubRuntime,
+    dedicatedRoaming,
+    pings,
+  );
+
+  const sitePings = pings.filter((p) => p.targetType !== "roaming");
+  const allNodesActive = nodeStatuses.every(
+    (n) => n.active && (!n.roamingInterface || n.roamingInterface.active),
+  );
+  // 若漫游设备当前可达（至少被某台节点 Ping 通），则期望全部节点都能转发连通它；离线漫游设备不误报站点故障
+  const reachableRoamingAllNodesOk = roamingClients
+    .filter((c) => c.reachable)
+    .every((c) => c.nodeLatencies.every((l) => l.ok));
+
+  const overallOk = allNodesActive && sitePings.every((p) => p.ok) && reachableRoamingAllNodesOk;
 
   const report: MeshConnectivityReport = {
     testedAt: new Date().toISOString(),
     overallOk,
     pings,
     nodes: nodeStatuses,
+    roamingClients,
   };
 
   return saveMeshConnectivityReport(report);

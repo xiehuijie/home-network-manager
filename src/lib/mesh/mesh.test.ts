@@ -14,7 +14,8 @@ import {
   generateWireGuardKeyPair,
   generateWireGuardPresharedKey,
 } from "./crypto";
-import { computeIpv4NetworkCidr, parseWgDump } from "./service";
+import { formatWireGuardEndpoint, parseMeshEndpoint } from "./endpoint";
+import { computeIpv4NetworkCidr, parseWgDump, summarizeRoamingClients } from "./service";
 import {
   readMeshWorkspace,
   saveMeshGlobalAndNodes,
@@ -175,5 +176,177 @@ describe("WireGuard mesh module", () => {
     expect(parsed.peers[0].label).toBe("节点 · 长兴");
     expect(parsed.peers[0].rxBytes).toBe(1048576);
     expect(parsed.peers[0].txBytes).toBe(2097152);
+  });
+
+  it("parses IPv4, IPv6, and domain endpoints and brackets IPv6 in WireGuard configs", () => {
+    expect(parseMeshEndpoint("2409:8a28:c10:abd1::925")).toEqual({
+      host: "2409:8a28:c10:abd1::925",
+      type: "ipv6",
+    });
+    expect(parseMeshEndpoint("[2409:8a28:c10:abd1::925]:51821")).toEqual({
+      host: "2409:8a28:c10:abd1::925",
+      type: "ipv6",
+      port: 51821,
+    });
+    expect(parseMeshEndpoint("192.168.10.10:51820")).toEqual({
+      host: "192.168.10.10",
+      type: "ipv4",
+      port: 51820,
+    });
+    expect(parseMeshEndpoint("DDNS.Example.com")).toEqual({
+      host: "ddns.example.com",
+      type: "domain",
+    });
+
+    expect(() => parseMeshEndpoint("http://example.com")).toThrow();
+    expect(() => parseMeshEndpoint("2409::1::2")).toThrow();
+    expect(() => parseMeshEndpoint("not a host")).toThrow();
+    expect(() => parseMeshEndpoint("1.2.3.4:99999")).toThrow();
+
+    expect(formatWireGuardEndpoint("2409:8a28:c10:abd1::925", 51821)).toBe(
+      "[2409:8a28:c10:abd1::925]:51821",
+    );
+    expect(formatWireGuardEndpoint("[2409:8a28:c10:abd1::925]:51822", 51821)).toBe(
+      "[2409:8a28:c10:abd1::925]:51822",
+    );
+    expect(formatWireGuardEndpoint("ddns.example.com", 51821)).toBe("ddns.example.com:51821");
+  });
+
+  it("summarizes roaming clients from dedicated wg-roam interface and per-node ping latencies", () => {
+    const nodes = [
+      {
+        hostId: "host-cx",
+        name: "长兴",
+        isHub: false,
+        endpoint: "ddns-cx.example.com",
+        remoteInterface: "ens3",
+        wgAddress: "10.10.0.2",
+        lanCidr: "192.168.100.0/24",
+        routerGateway: "192.168.100.1",
+        staticAddress: "192.168.100.10/24",
+        dnsPrimary: "223.5.5.5",
+        dnsSecondary: "114.114.114.114",
+        privateKey: "priv-cx",
+        publicKey: "pub-cx",
+      },
+      {
+        hostId: "host-hz",
+        name: "杭州",
+        isHub: true,
+        endpoint: "ddns-hz.example.com",
+        remoteInterface: "ens3",
+        wgAddress: "10.10.0.1",
+        lanCidr: "192.168.10.0/24",
+        routerGateway: "192.168.10.1",
+        staticAddress: "192.168.10.10/24",
+        dnsPrimary: "223.5.5.5",
+        dnsSecondary: "114.114.114.114",
+        privateKey: "priv-hz",
+        publicKey: "pub-hz",
+      },
+    ];
+
+    const clients = [
+      {
+        id: "phone-1",
+        name: "iPhone",
+        enabled: true,
+        wgAddress: "10.20.0.2",
+        dns: "223.5.5.5",
+        routeMode: "lan" as const,
+        privateKey: "priv-phone",
+        publicKey: "pub-phone",
+        createdAt: "2026-12-18T00:00:00.000Z",
+        updatedAt: "2026-12-18T00:00:00.000Z",
+      },
+      {
+        id: "ipad-2",
+        name: "iPad",
+        enabled: true,
+        wgAddress: "10.20.0.3",
+        dns: "223.5.5.5",
+        routeMode: "all" as const,
+        privateKey: "priv-ipad",
+        publicKey: "pub-ipad",
+        createdAt: "2026-12-18T00:00:00.000Z",
+        updatedAt: "2026-12-18T00:00:00.000Z",
+      },
+    ];
+
+    const hubRuntime = {
+      hostId: "host-hz",
+      nodeName: "杭州",
+      interfaceName: "wg0",
+      active: true,
+      listenPort: 51820,
+      peers: [],
+      roamingInterface: {
+        interfaceName: "wg-roam",
+        active: true,
+        listenPort: 51821,
+        peers: [
+          {
+            publicKey: "pub-phone",
+            label: "客户端 · iPhone",
+            endpoint: "203.0.113.8:54321",
+            latestHandshakeSec: 18,
+            rxBytes: 20480,
+            txBytes: 40960,
+          },
+        ],
+      },
+    };
+
+    const pings = [
+      {
+        fromHostId: "host-hz",
+        fromName: "杭州",
+        toHostId: "client-phone-1",
+        toName: "iPhone",
+        targetType: "roaming" as const,
+        targetIp: "10.20.0.2",
+        ok: true,
+        latencyMs: 16.4,
+        packetLoss: "0%",
+      },
+      {
+        fromHostId: "host-cx",
+        fromName: "长兴",
+        toHostId: "client-phone-1",
+        toName: "iPhone",
+        targetType: "roaming" as const,
+        targetIp: "10.20.0.2",
+        ok: true,
+        latencyMs: 32.8,
+        packetLoss: "0%",
+      },
+      {
+        fromHostId: "host-hz",
+        fromName: "杭州",
+        toHostId: "client-ipad-2",
+        toName: "iPad",
+        targetType: "roaming" as const,
+        targetIp: "10.20.0.3",
+        ok: false,
+        error: "目标不可达或超时",
+      },
+    ];
+
+    const summary = summarizeRoamingClients(nodes, clients, hubRuntime, true, pings);
+    expect(summary).toHaveLength(2);
+
+    expect(summary[0].name).toBe("iPhone");
+    expect(summary[0].handshakeOnline).toBe(true);
+    expect(summary[0].reachable).toBe(true);
+    expect(summary[0].endpoint).toBe("203.0.113.8:54321");
+    expect(summary[0].nodeLatencies.map((l) => [l.fromName, l.isHub, l.latencyMs])).toEqual([
+      ["杭州", true, 16.4],
+      ["长兴", false, 32.8],
+    ]);
+
+    expect(summary[1].name).toBe("iPad");
+    expect(summary[1].handshakeOnline).toBe(false);
+    expect(summary[1].reachable).toBe(false);
+    expect(summary[1].nodeLatencies.every((l) => !l.ok)).toBe(true);
   });
 });

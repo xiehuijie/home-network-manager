@@ -16,9 +16,13 @@ export async function POST() {
   }
 
   const current = readMeshWorkspace();
-  if (current.nodes.length < 2) {
+  const enabledClientCount = current.clients.filter((c) => c.enabled).length;
+  if (current.nodes.length === 0 || (current.nodes.length < 2 && enabledClientCount === 0)) {
     return NextResponse.json(
-      { ok: false, error: "至少需要 2 台组网节点才能执行互联互通测试。" },
+      {
+        ok: false,
+        error: "至少需要 2 台组网节点，或 1 台节点搭配已启用的漫游客户端才能执行互联互通测试。",
+      },
       { status: 400 },
     );
   }
@@ -26,11 +30,19 @@ export async function POST() {
   const { alreadyRunning } = startDeployJob("mesh:test", async () => {
     const nextState = await testMeshConnectivity();
     const overallOk = Boolean(nextState.lastTest?.overallOk);
+    const roamingClients = nextState.lastTest?.roamingClients ?? [];
+    const onlineRoamingCount = roamingClients.filter(
+      (c) => c.reachable || c.handshakeOnline,
+    ).length;
+    const roamingSuffix =
+      roamingClients.length > 0
+        ? `（漫游设备在线 ${onlineRoamingCount}/${roamingClients.length} 台）`
+        : "";
     return {
       ok: overallOk,
       summary: overallOk
-        ? "全网互联互通测试通过，各节点隧道与局域网均已连通。"
-        : "测试完成，部分链路异常，请查看互联拓扑测试报告。",
+        ? `全网互联互通测试通过，各节点隧道与局域网均已连通${roamingSuffix}。`
+        : `测试完成，部分链路异常，请查看互联拓扑测试报告${roamingSuffix}。`,
     };
   });
 
