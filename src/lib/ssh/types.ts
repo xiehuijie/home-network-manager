@@ -24,6 +24,7 @@ export type SshActivityCategory =
   | "service_ops"
   | "log_audit"
   | "tcp_tunnel"
+  | "file_transfer"
   | "connection_test"
   | "other";
 

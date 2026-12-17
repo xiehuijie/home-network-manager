@@ -33,6 +33,7 @@ const CATEGORY_LABELS: Record<SshActivityCategory, string> = {
   service_ops: "服务网关",
   log_audit: "日志审计",
   tcp_tunnel: "内网转发",
+  file_transfer: "文件传输",
   connection_test: "连接测试",
   other: "其他任务",
 };
@@ -42,6 +43,7 @@ const FILTER_TABS: Array<{ id: SshActivityCategory | "all"; label: string }> = [
   { id: "host_keepalive", label: "长连接探活" },
   { id: "terminal_manual", label: "手动终端" },
   { id: "terminal_ai", label: "AI 终端" },
+  { id: "file_transfer", label: "文件传输" },
   { id: "software_install", label: "应用安装" },
   { id: "software_uninstall", label: "应用卸载" },
   { id: "software_probe", label: "软件探测" },
