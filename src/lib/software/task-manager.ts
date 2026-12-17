@@ -93,7 +93,11 @@ const FINISHED_TASK_TTL_MS = 2 * 60 * 60 * 1000;
  */
 export class SoftwareTaskManager {
   readonly version = TASK_MANAGER_VERSION;
-  private readonly tasks = new Map<string, InternalTask>();
+  private readonly tasks: Map<string, InternalTask>;
+
+  constructor(tasks?: Map<string, InternalTask>) {
+    this.tasks = tasks ?? new Map();
+  }
 
   private pruneExpired(): void {
     const now = Date.now();
@@ -333,14 +337,14 @@ export class SoftwareTaskManager {
 }
 
 const globalForTasks = globalThis as unknown as {
-  __hncSoftwareTaskManager?: SoftwareTaskManager;
+  __hncSoftwareTasksMap?: Map<string, InternalTask>;
 };
 
-if (
-  !globalForTasks.__hncSoftwareTaskManager ||
-  globalForTasks.__hncSoftwareTaskManager.version !== TASK_MANAGER_VERSION
-) {
-  globalForTasks.__hncSoftwareTaskManager = new SoftwareTaskManager();
-}
+const sharedTasksMap =
+  globalForTasks.__hncSoftwareTasksMap ?? (globalForTasks.__hncSoftwareTasksMap = new Map());
 
-export const softwareTaskManager = globalForTasks.__hncSoftwareTaskManager;
+/**
+ * 仅将任务状态 Map 存在 globalThis，管理器实例随模块热更新自动重建，
+ * 避免开发态 HMR 时旧实例闭包继续调用旧版软件适配器或配置下发逻辑。
+ */
+export const softwareTaskManager = new SoftwareTaskManager(sharedTasksMap);

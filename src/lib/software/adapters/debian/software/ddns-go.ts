@@ -1,3 +1,5 @@
+import { fetchGitHubLatestReleaseVersion, resolveGitHubUrl } from "../../../../github/access";
+
 import { ManagedSoftware, type SoftwareStatusProbeResult } from "../../../base";
 import type {
   HostExecutionContext,
@@ -16,10 +18,6 @@ import {
 } from "../helpers";
 
 const DDNS_GO_REPO = "jeessy2/ddns-go";
-const GITHUB_LATEST_API = `https://api.github.com/repos/${DDNS_GO_REPO}/releases/latest`;
-const LATEST_CACHE_TTL_MS = 10 * 60 * 1000;
-
-let cachedLatest: { version: string; fetchedAt: number } | null = null;
 
 /** 从 `ddns-go -v` 输出中解析版本号（如 `v6.9.1` / `ddns-go version 6.9.1`） */
 export function parseDdnsGoVersion(raw: string): string | undefined {
@@ -36,35 +34,6 @@ export function mapUnameToDdnsGoArch(unameM: string): string | null {
   if (m.startsWith("armv6")) return "armv6";
   if (m === "i386" || m === "i686") return "i386";
   return null;
-}
-
-async function fetchLatestFromServer(): Promise<string | undefined> {
-  if (cachedLatest && Date.now() - cachedLatest.fetchedAt < LATEST_CACHE_TTL_MS) {
-    return cachedLatest.version;
-  }
-
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 5000);
-    const res = await fetch(GITHUB_LATEST_API, {
-      headers: {
-        Accept: "application/vnd.github+json",
-        "User-Agent": "home-network-console",
-      },
-      signal: controller.signal,
-    });
-    clearTimeout(timer);
-    if (!res.ok) return undefined;
-    const data = (await res.json()) as { tag_name?: string };
-    const ver = normalizeVersion(data.tag_name);
-    if (ver) {
-      cachedLatest = { version: ver, fetchedAt: Date.now() };
-      return ver;
-    }
-  } catch {
-    // 服务端网络无法直连 GitHub 时由远端主机兜底探测
-  }
-  return undefined;
 }
 
 /**
@@ -85,17 +54,7 @@ export class DdnsGoSoftware extends ManagedSoftware {
   };
 
   async getLatestVersion(ctx: HostExecutionContext): Promise<string | undefined> {
-    const fromServer = await fetchLatestFromServer();
-    if (fromServer) return fromServer;
-
-    // 兜底：通过远端主机查询 GitHub Releases API
-    const cmd = `curl -fsSL --max-time 6 "${GITHUB_LATEST_API}" 2>/dev/null | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/\\1/p' | head -n1`;
-    const res = await ctx.runCommand(cmd);
-    const ver = normalizeVersion(res.stdout);
-    if (ver) {
-      cachedLatest = { version: ver, fetchedAt: Date.now() };
-    }
-    return ver;
+    return fetchGitHubLatestReleaseVersion(DDNS_GO_REPO, { ctx });
   }
 
   async getStatus(ctx: HostExecutionContext): Promise<SoftwareStatusProbeResult> {
@@ -243,7 +202,8 @@ export class DdnsGoSoftware extends ManagedSoftware {
       throw new Error(`暂不支持该主机 CPU 架构: ${archRes.stdout.trim() || "unknown"}`);
     }
 
-    const url = `https://github.com/${DDNS_GO_REPO}/releases/download/v${latestVersion}/ddns-go_${latestVersion}_linux_${arch}.tar.gz`;
+    const rawUrl = `https://github.com/${DDNS_GO_REPO}/releases/download/v${latestVersion}/ddns-go_${latestVersion}_linux_${arch}.tar.gz`;
+    const url = resolveGitHubUrl(rawUrl);
     onChunk(`[ddns-go] 目标版本: v${latestVersion} (${arch})\n[ddns-go] 下载地址: ${url}\n`);
     return { version: latestVersion, arch, url };
   }

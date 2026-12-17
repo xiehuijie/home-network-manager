@@ -22,12 +22,79 @@ import {
   type AiProviderKind,
   type AiSettingsConfig,
 } from "@/lib/ai/types";
+import type {
+  GitHubAccessMode,
+  GitHubAccessSettings,
+  GitHubMirrorPreset,
+  GitHubMirrorPresetId,
+  GitHubMirrorStyle,
+} from "@/lib/github/access";
 import { applyThemePreference, getStoredThemePreference, type ThemePreference } from "@/lib/theme";
 
-type SettingsSection = "appearance" | "security" | "ai";
+type SettingsSection = "appearance" | "network" | "security" | "ai";
+
+const SAMPLE_GITHUB_URL =
+  "https://github.com/jeessy2/ddns-go/releases/download/v6.18.2/ddns-go_6.18.2_linux_x86_64.tar.gz";
+
+const FALLBACK_GITHUB_PRESETS: readonly GitHubMirrorPreset[] = [
+  {
+    id: "gh-proxy",
+    label: "gh-proxy.com",
+    description: "前缀代理加速（https://gh-proxy.com/https://github.com/...）",
+    baseUrl: "https://gh-proxy.com",
+    style: "prefix",
+  },
+  {
+    id: "bgithub",
+    label: "bgithub.xyz",
+    description: "GitHub 域名镜像（https://bgithub.xyz/...）",
+    baseUrl: "https://bgithub.xyz",
+    style: "replace-host",
+  },
+  {
+    id: "ghfast",
+    label: "ghfast.top",
+    description: "前缀代理加速（https://ghfast.top/https://github.com/...）",
+    baseUrl: "https://ghfast.top",
+    style: "prefix",
+  },
+  {
+    id: "kkgithub",
+    label: "kkgithub.com",
+    description: "GitHub 域名镜像（https://kkgithub.com/...）",
+    baseUrl: "https://kkgithub.com",
+    style: "replace-host",
+  },
+  {
+    id: "custom",
+    label: "自定义镜像站",
+    description: "手动指定私有或第三方 GitHub 加速镜像地址",
+    baseUrl: "",
+    style: "prefix",
+  },
+];
+
+function previewResolvedGitHubUrl(
+  mode: GitHubAccessMode,
+  presetId: GitHubMirrorPresetId,
+  customUrl: string,
+  customStyle: GitHubMirrorStyle,
+  presets: readonly GitHubMirrorPreset[],
+): string {
+  if (mode !== "mirror") return SAMPLE_GITHUB_URL;
+  const preset = presets.find((p) => p.id === presetId);
+  const rawBase = presetId === "custom" ? customUrl : (preset?.baseUrl ?? "");
+  const base = rawBase.trim().replace(/\/+$/, "");
+  if (!base) return SAMPLE_GITHUB_URL;
+  const style = presetId === "custom" ? customStyle : (preset?.style ?? "prefix");
+  if (style === "prefix") {
+    return `${base}/${SAMPLE_GITHUB_URL}`;
+  }
+  return SAMPLE_GITHUB_URL.replace(/^https:\/\/github\.com/i, base);
+}
 
 type PasswordStatusInfo = {
-  source: "custom" | "initial" | "unconfigured";
+  configured: boolean;
   updatedAt: string | null;
 };
 
@@ -88,6 +155,25 @@ export function SettingsView() {
   const [passwordError, setPasswordError] = useState<string | null>(null);
   const [passwordSuccess, setPasswordSuccess] = useState<string | null>(null);
 
+  // 网络与镜像（GitHub 访问方式）状态
+  const [githubPresets, setGithubPresets] =
+    useState<readonly GitHubMirrorPreset[]>(FALLBACK_GITHUB_PRESETS);
+  const [githubMode, setGithubMode] = useState<GitHubAccessMode>("direct");
+  const [githubPreset, setGithubPreset] = useState<GitHubMirrorPresetId>("gh-proxy");
+  const [githubCustomUrl, setGithubCustomUrl] = useState("");
+  const [githubCustomStyle, setGithubCustomStyle] = useState<GitHubMirrorStyle>("prefix");
+  const [loadingGithub, setLoadingGithub] = useState(true);
+  const [savingGithub, setSavingGithub] = useState(false);
+  const [githubError, setGithubError] = useState<string | null>(null);
+  const [githubSavedHint, setGithubSavedHint] = useState(false);
+  const [testingGithub, setTestingGithub] = useState(false);
+  const [githubTestResult, setGithubTestResult] = useState<{
+    ok: boolean;
+    latencyMs: number;
+    sampleVersion?: string;
+    error?: string;
+  } | null>(null);
+
   const fetchPasswordStatus = useCallback(async () => {
     setLoadingPasswordStatus(true);
     try {
@@ -121,10 +207,126 @@ export function SettingsView() {
     }
   }, []);
 
+  const fetchGithubSettings = useCallback(async () => {
+    setLoadingGithub(true);
+    try {
+      const res = await fetch("/api/settings/github");
+      const data = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        settings?: GitHubAccessSettings;
+        presets?: GitHubMirrorPreset[];
+      } | null;
+      if (data?.ok && data.settings) {
+        setGithubMode(data.settings.mode);
+        setGithubPreset(data.settings.mirrorPreset);
+        setGithubCustomUrl(data.settings.customMirrorUrl);
+        setGithubCustomStyle(data.settings.customMirrorStyle);
+      }
+      if (data?.ok && Array.isArray(data.presets) && data.presets.length > 0) {
+        setGithubPresets(data.presets);
+      }
+    } finally {
+      setLoadingGithub(false);
+    }
+  }, []);
+
   useEffect(() => {
     void fetchSettings();
     void fetchPasswordStatus();
-  }, [fetchSettings, fetchPasswordStatus]);
+    void fetchGithubSettings();
+  }, [fetchSettings, fetchPasswordStatus, fetchGithubSettings]);
+
+  const githubUrlPreview = useMemo(
+    () =>
+      previewResolvedGitHubUrl(
+        githubMode,
+        githubPreset,
+        githubCustomUrl,
+        githubCustomStyle,
+        githubPresets,
+      ),
+    [githubMode, githubPreset, githubCustomUrl, githubCustomStyle, githubPresets],
+  );
+
+  const persistGithubSettings = useCallback(
+    async (next: {
+      mode: GitHubAccessMode;
+      mirrorPreset: GitHubMirrorPresetId;
+      customMirrorUrl: string;
+      customMirrorStyle: GitHubMirrorStyle;
+    }) => {
+      setGithubError(null);
+      setGithubSavedHint(false);
+      setSavingGithub(true);
+      try {
+        const res = await fetch("/api/settings/github", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(next),
+        });
+        const data = (await res.json().catch(() => null)) as {
+          ok?: boolean;
+          settings?: GitHubAccessSettings;
+          error?: string;
+        } | null;
+        if (!res.ok || !data?.ok || !data.settings) {
+          setGithubError(data?.error ?? "保存 GitHub 访问配置失败。");
+          return;
+        }
+        setGithubMode(data.settings.mode);
+        setGithubPreset(data.settings.mirrorPreset);
+        setGithubCustomUrl(data.settings.customMirrorUrl);
+        setGithubCustomStyle(data.settings.customMirrorStyle);
+        setGithubSavedHint(true);
+        setTimeout(() => setGithubSavedHint(false), 2500);
+      } finally {
+        setSavingGithub(false);
+      }
+    },
+    [],
+  );
+
+  async function handleSaveGithubSettings(event?: FormEvent) {
+    event?.preventDefault();
+    await persistGithubSettings({
+      mode: githubMode,
+      mirrorPreset: githubPreset,
+      customMirrorUrl: githubCustomUrl,
+      customMirrorStyle: githubCustomStyle,
+    });
+  }
+
+  async function handleTestGithubAccess() {
+    setGithubError(null);
+    setGithubTestResult(null);
+    setTestingGithub(true);
+    try {
+      const res = await fetch("/api/settings/github/test", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          mode: githubMode,
+          mirrorPreset: githubPreset,
+          customMirrorUrl: githubCustomUrl,
+          customMirrorStyle: githubCustomStyle,
+        }),
+      });
+      const data = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        latencyMs?: number;
+        sampleVersion?: string;
+        error?: string;
+      } | null;
+      setGithubTestResult({
+        ok: Boolean(res.ok && data?.ok),
+        latencyMs: data?.latencyMs ?? 0,
+        sampleVersion: data?.sampleVersion,
+        error: data?.error,
+      });
+    } finally {
+      setTestingGithub(false);
+    }
+  }
 
   const currentPreset =
     AI_PROVIDER_PRESETS.find((p) => p.kind === provider) ?? AI_PROVIDER_PRESETS[0];
@@ -406,6 +608,7 @@ export function SettingsView() {
           {(
             [
               { id: "appearance", title: "外观与主题", desc: "浅色 / 深色 / 跟随系统" },
+              { id: "network", title: "网络与镜像", desc: "GitHub 访问方式与加速镜像" },
               { id: "security", title: "账号与安全", desc: "修改管理员登录密码" },
               { id: "ai", title: "AI 助手", desc: "服务商、密钥与模型网关" },
             ] as const
@@ -465,28 +668,213 @@ export function SettingsView() {
                 />
               </div>
             </GlassCard>
+          ) : section === "network" ? (
+            <GlassCard className="flex flex-col gap-5 p-5">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <h2 className="text-base font-semibold tracking-tight">访问 GitHub 方式</h2>
+                  <p className="mt-0.5 text-xs opacity-65">
+                    统一控制项目内所有 GitHub 请求（软件安装、版本检测、面板与 GeoData
+                    下载等）的访问路径。
+                  </p>
+                </div>
+
+                {loadingGithub ? null : githubMode === "mirror" ? (
+                  <GlassBadge tint={0.78} className="bg-sky-500 text-white">
+                    {`镜像加速 · ${githubPresets.find((p) => p.id === githubPreset)?.label ?? githubPreset}`}
+                  </GlassBadge>
+                ) : (
+                  <GlassBadge tint={0.78} className="bg-emerald-500 text-white">
+                    直连 GitHub
+                  </GlassBadge>
+                )}
+              </div>
+
+              <form
+                onSubmit={(e) => void handleSaveGithubSettings(e)}
+                className="flex flex-col gap-4"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl bg-slate-100/75 p-4 dark:bg-white/[0.04]">
+                  <div>
+                    <div className="text-xs font-medium">GitHub 访问模式</div>
+                    <div className="mt-0.5 text-[11px] opacity-60">
+                      {githubMode === "direct"
+                        ? "直接访问 github.com / api.github.com，适合海外或已具备全局代理的环境"
+                        : "通过选定的镜像站重写 GitHub 下载与版本检测地址，适合国内直连网络环境"}
+                    </div>
+                  </div>
+
+                  <GlassTabs
+                    aria-label="GitHub 访问模式"
+                    size="sm"
+                    value={githubMode}
+                    onValueChange={(v) => {
+                      setGithubMode(v as GitHubAccessMode);
+                      setGithubTestResult(null);
+                      setGithubError(null);
+                    }}
+                    options={[
+                      { value: "direct", label: "直连 GitHub" },
+                      { value: "mirror", label: "镜像站加速" },
+                    ]}
+                  />
+                </div>
+
+                {githubMode === "mirror" ? (
+                  <div className="flex flex-col gap-3">
+                    <div className="text-xs font-medium opacity-80">选择镜像站</div>
+                    <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                      {githubPresets.map((preset) => {
+                        const selected = githubPreset === preset.id;
+                        return (
+                          <button
+                            key={preset.id}
+                            type="button"
+                            onClick={() => {
+                              setGithubPreset(preset.id);
+                              setGithubTestResult(null);
+                              setGithubError(null);
+                            }}
+                            className={`flex flex-col rounded-2xl border p-3.5 text-left transition ${
+                              selected
+                                ? "border-sky-500/50 bg-sky-500/12 text-sky-900 dark:text-sky-100"
+                                : "border-black/8 bg-black/[0.02] hover:bg-black/[0.04] dark:border-white/10 dark:bg-white/[0.03] dark:hover:bg-white/[0.06]"
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-mono text-xs font-semibold">
+                                {preset.label}
+                              </span>
+                              <span className="rounded-full bg-black/[0.06] px-2 py-0.5 text-[10px] opacity-75 dark:bg-white/10">
+                                {preset.id === "custom"
+                                  ? "自定义"
+                                  : preset.style === "prefix"
+                                    ? "前缀代理"
+                                    : "域名镜像"}
+                              </span>
+                            </div>
+                            <span className="mt-1 text-[11px] leading-relaxed opacity-65">
+                              {preset.description}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {githubPreset === "custom" ? (
+                      <div className="grid grid-cols-1 items-start gap-3 rounded-2xl bg-slate-100/75 p-4 sm:grid-cols-3 dark:bg-white/[0.04]">
+                        <GlassSelect
+                          label="代理方式"
+                          aria-label="自定义镜像代理方式"
+                          className="w-full! gap-1.5! [&>*:first-child]:text-xs! [&>*:first-child]:font-medium! [&>*:first-child]:opacity-75! [&_[data-glass-host]]:h-10! [&_[data-glass-host]]:text-sm!"
+                          value={githubCustomStyle}
+                          onValueChange={(v) => {
+                            if (v) setGithubCustomStyle(v as GitHubMirrorStyle);
+                          }}
+                          options={[
+                            { value: "prefix", label: "前缀代理（/https://...）" },
+                            { value: "replace-host", label: "域名替换（替换 github.com）" },
+                          ]}
+                        />
+
+                        <label className="flex flex-col gap-1.5 sm:col-span-2">
+                          <span className="text-xs font-medium opacity-75">自定义镜像站地址 *</span>
+                          <GlassInput
+                            type="url"
+                            className="w-full! min-w-0 font-mono"
+                            placeholder="https://gh-proxy.com 或 https://bgithub.xyz"
+                            value={githubCustomUrl}
+                            onValueChange={(val) => {
+                              setGithubCustomUrl(val);
+                              setGithubError(null);
+                            }}
+                            clearable={false}
+                            required
+                          />
+                        </label>
+                      </div>
+                    ) : null}
+                  </div>
+                ) : null}
+
+                <div className="rounded-2xl bg-black/[0.03] px-4 py-3 text-xs dark:bg-white/[0.04]">
+                  <div className="text-[11px] font-medium opacity-60">生效地址预览</div>
+                  <div className="mt-1 break-all font-mono text-[11px] opacity-85">
+                    {githubUrlPreview}
+                  </div>
+                </div>
+
+                {githubError ? (
+                  <div
+                    role="alert"
+                    className="rounded-2xl border border-rose-500/30 bg-rose-500/12 px-3.5 py-2 text-xs text-rose-700 dark:text-rose-200"
+                  >
+                    {githubError}
+                  </div>
+                ) : null}
+
+                {githubTestResult ? (
+                  <div
+                    role="status"
+                    className={`rounded-2xl border px-3.5 py-2 text-xs ${
+                      githubTestResult.ok
+                        ? "border-emerald-500/30 bg-emerald-500/12 text-emerald-800 dark:text-emerald-200"
+                        : "border-rose-500/30 bg-rose-500/12 text-rose-700 dark:text-rose-200"
+                    }`}
+                  >
+                    {githubTestResult.ok
+                      ? `连通正常（耗时 ${githubTestResult.latencyMs}ms，成功探测 ddns-go 最新版本 v${githubTestResult.sampleVersion}）`
+                      : `${githubTestResult.error ?? "连通性测试失败"}（耗时 ${githubTestResult.latencyMs}ms）`}
+                  </div>
+                ) : null}
+
+                <div className="flex flex-wrap items-center gap-2.5 pt-1">
+                  <GlassButton
+                    type="submit"
+                    material="tinted"
+                    className="bg-sky-600 text-white"
+                    disabled={savingGithub || loadingGithub}
+                  >
+                    {savingGithub ? "保存中…" : "保存配置"}
+                  </GlassButton>
+                  <GlassButton
+                    type="button"
+                    onClick={() => void handleTestGithubAccess()}
+                    disabled={testingGithub || loadingGithub}
+                  >
+                    {testingGithub ? "测试中…" : "测试连通性"}
+                  </GlassButton>
+                  {githubSavedHint ? (
+                    <span className="text-xs text-emerald-600 dark:text-emerald-400">
+                      已保存并立即生效
+                    </span>
+                  ) : null}
+                </div>
+              </form>
+            </GlassCard>
           ) : section === "security" ? (
             <GlassCard className="flex flex-col gap-5 p-5">
               <div className="flex flex-wrap items-start justify-between gap-3">
                 <div>
                   <h2 className="text-base font-semibold tracking-tight">管理员密码</h2>
                   <p className="mt-0.5 text-xs opacity-65">
-                    环境变量仅用于首次启动的初始密码；在此修改后，新密码会加密持久化至服务端数据目录，初始密码随之失效。
+                    密码使用 scrypt
+                    加盐哈希加密持久化至服务端数据目录，修改后其他设备的已登录会话将立即失效。
                   </p>
                 </div>
 
-                {loadingPasswordStatus ? null : passwordStatus?.source === "custom" ? (
+                {loadingPasswordStatus ? null : passwordStatus?.configured ? (
                   <GlassBadge tint={0.78} className="bg-emerald-500 text-white">
-                    已自定义密码
+                    已配置密码
                   </GlassBadge>
                 ) : (
                   <GlassBadge tint={0.78} className="bg-amber-500 text-white">
-                    使用初始密码 · 建议修改
+                    未配置密码
                   </GlassBadge>
                 )}
               </div>
 
-              {passwordStatus?.source === "custom" && passwordStatus.updatedAt ? (
+              {passwordStatus?.configured && passwordStatus.updatedAt ? (
                 <div className="rounded-2xl bg-black/[0.03] px-4 py-2.5 text-xs opacity-75 dark:bg-white/[0.04]">
                   上次修改时间：
                   <span className="font-mono">
@@ -505,7 +893,7 @@ export function SettingsView() {
                     type="password"
                     autoComplete="current-password"
                     className="w-full! min-w-0"
-                    placeholder="输入当前管理员密码（或初始密码）"
+                    placeholder="输入当前管理员密码"
                     value={currentPassword}
                     onValueChange={setCurrentPassword}
                     clearable={false}
@@ -573,8 +961,8 @@ export function SettingsView() {
 
               <p className="border-t border-black/6 pt-3 text-[11px] leading-relaxed opacity-60 dark:border-white/8">
                 忘记密码重置方式：删除服务器持久化目录中的{" "}
-                <code className="font-mono">auth.json</code> 文件即可立即恢复使用环境变量{" "}
-                <code className="font-mono">INITIAL_ADMIN_PASSWORD</code> 中的初始密码登录。
+                <code className="font-mono">auth.json</code>{" "}
+                文件，刷新登录页后即可重新设置管理员密码并登录。
               </p>
             </GlassCard>
           ) : (
