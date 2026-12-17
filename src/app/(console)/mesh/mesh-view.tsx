@@ -18,6 +18,7 @@ import type {
 } from "@/lib/mesh/types";
 import type { SshHostPublic } from "@/lib/ssh/types";
 
+import { ConfigDiffDialog } from "../components/config-diff-dialog";
 import { DraggableGlassDialog } from "../components/draggable-glass-dialog";
 import { useTerminalDesktop } from "../terminal-desktop-context";
 import { ClientQrDialog } from "./client-qr-dialog";
@@ -63,8 +64,9 @@ export function MeshView() {
   const [savingClient, setSavingClient] = useState(false);
   const [qrClient, setQrClient] = useState<MeshClientConfig | null>(null);
 
-  // 配置预览弹窗、下发与互联测试弹窗
+  // 配置预览弹窗、下发差分确认与互联测试弹窗
   const [previewOpen, setPreviewOpen] = useState(false);
+  const [deployDiffOpen, setDeployDiffOpen] = useState(false);
   const [connectivityOpen, setConnectivityOpen] = useState(false);
   const [previewHostId, setPreviewHostId] = useState<string>("");
   const [deployJob, setDeployJob] = useState<DeployJobState | null>(null);
@@ -539,6 +541,13 @@ export function MeshView() {
       const ok = await handleSaveConfig();
       if (!ok) return;
     }
+    setError(null);
+    setNotice(null);
+    setDeployDiffOpen(true);
+  };
+
+  const executeDeploy = () => {
+    if (isDeployRunning) return;
     setError(null);
     setNotice(null);
     launchPackageTask({
@@ -1433,6 +1442,18 @@ export function MeshView() {
 
       {/* 漫游客户端连接配置 & 高清二维码弹窗 */}
       <ClientQrDialog client={qrClient} onClose={() => setQrClient(null)} />
+
+      {/* 下发前配置差分比对弹窗 */}
+      <ConfigDiffDialog
+        open={deployDiffOpen}
+        onOpenChange={setDeployDiffOpen}
+        diffEndpoint="/api/mesh/deploy/diff"
+        hostIds={selectedHostIds.length > 0 ? selectedHostIds : undefined}
+        title="下发前配置差分比对 · 组网管理"
+        subtitle="核对各节点即将写入的 WireGuard 隧道配置与内核转发参数变更"
+        deploying={isDeployRunning}
+        onConfirmDeploy={executeDeploy}
+      />
     </div>
   );
 }

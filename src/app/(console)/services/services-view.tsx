@@ -20,6 +20,7 @@ import type {
 } from "@/lib/services/types";
 import type { SshHostPublic } from "@/lib/ssh/types";
 
+import { ConfigDiffDialog } from "../components/config-diff-dialog";
 import { DraggableGlassDialog } from "../components/draggable-glass-dialog";
 import { useTerminalDesktop } from "../terminal-desktop-context";
 import { TrafficPanel } from "./traffic-panel";
@@ -64,6 +65,7 @@ export function ServicesView() {
 
   // 反向代理弹窗状态
   const [proxyDialogOpen, setProxyDialogOpen] = useState(false);
+  const [deployDiffOpen, setDeployDiffOpen] = useState(false);
   const [editingProxyId, setEditingProxyId] = useState<string | undefined>(undefined);
   const [pName, setPName] = useState("");
   const [pDomains, setPDomains] = useState("");
@@ -281,6 +283,13 @@ export function ServicesView() {
       const ok = await handleSaveTargetHosts();
       if (!ok) return;
     }
+    setError(null);
+    setNotice(null);
+    setDeployDiffOpen(true);
+  };
+
+  const executeDeployAll = () => {
+    if (isDeployRunning) return;
     setError(null);
     setNotice(null);
     launchPackageTask({
@@ -1602,6 +1611,18 @@ export function ServicesView() {
           {previewKind === "http" ? httpConfig : streamConfig}
         </pre>
       </DraggableGlassDialog>
+
+      {/* 下发前配置差分比对弹窗 */}
+      <ConfigDiffDialog
+        open={deployDiffOpen}
+        onOpenChange={setDeployDiffOpen}
+        diffEndpoint="/api/services/deploy/diff"
+        hostIds={selectedHostIds}
+        title="下发前配置差分比对 · 服务管理"
+        subtitle="核对各 Nginx 节点即将写入的反代配置、Stream 转发、nginx.conf 及 SSL 证书变更"
+        deploying={isDeployRunning}
+        onConfirmDeploy={executeDeployAll}
+      />
     </div>
   );
 }

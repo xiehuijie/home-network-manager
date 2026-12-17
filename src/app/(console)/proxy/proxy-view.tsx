@@ -19,6 +19,7 @@ import type {
 } from "@/lib/proxy/types";
 import type { SshHostPublic } from "@/lib/ssh/types";
 
+import { ConfigDiffDialog } from "../components/config-diff-dialog";
 import { DraggableGlassDialog } from "../components/draggable-glass-dialog";
 import { useTerminalDesktop } from "../terminal-desktop-context";
 
@@ -67,6 +68,7 @@ export function ProxyView() {
 
   // YAML 预览弹窗
   const [previewYamlOpen, setPreviewYamlOpen] = useState(false);
+  const [deployDiffOpen, setDeployDiffOpen] = useState(false);
 
   const { openServicePreview, launchPackageTask, taskWindows } = useTerminalDesktop();
 
@@ -327,6 +329,13 @@ export function ProxyView() {
       const ok = await handleSaveConfig();
       if (!ok) return;
     }
+    setError(null);
+    setNotice(null);
+    setDeployDiffOpen(true);
+  };
+
+  const executeDeployAll = () => {
+    if (isDeployRunning) return;
     setError(null);
     setNotice(null);
     launchPackageTask({
@@ -1239,6 +1248,18 @@ export function ProxyView() {
           {configYaml}
         </pre>
       </DraggableGlassDialog>
+
+      {/* 下发前配置差分比对弹窗 */}
+      <ConfigDiffDialog
+        open={deployDiffOpen}
+        onOpenChange={setDeployDiffOpen}
+        diffEndpoint="/api/proxy/deploy/diff"
+        hostIds={selectedHostIds}
+        title="下发前配置差分比对 · 透明代理"
+        subtitle="核对各节点即将写入的 Mihomo 配置、内核转发参数与服务单元变更"
+        deploying={isDeployRunning}
+        onConfirmDeploy={executeDeployAll}
+      />
     </div>
   );
 }
