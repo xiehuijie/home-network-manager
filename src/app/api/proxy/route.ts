@@ -2,12 +2,14 @@ import { NextResponse } from "next/server";
 
 import { buildProxyApiPayload } from "@/lib/proxy/payload";
 import {
+  pruneOrphanedProxyHosts,
   readTransparentProxyWorkspace,
   setProxyTargetHosts,
   updateProxyGlobalConfig,
 } from "@/lib/proxy/store";
 import type { ProxyGlobalConfig } from "@/lib/proxy/types";
 import { getServerSession } from "@/lib/session";
+import { listSshHostRecords } from "@/lib/ssh/store";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -17,7 +19,8 @@ export async function GET() {
   if (!session) {
     return NextResponse.json({ ok: false, error: "未授权访问。" }, { status: 401 });
   }
-  return NextResponse.json(buildProxyApiPayload(readTransparentProxyWorkspace()));
+  const validHostIds = new Set(listSshHostRecords().map((h) => h.id));
+  return NextResponse.json(buildProxyApiPayload(pruneOrphanedProxyHosts(validHostIds)));
 }
 
 export async function PUT(request: Request) {

@@ -94,6 +94,32 @@ export function readServicesWorkspace(): ServicesWorkspaceState {
   }
 }
 
+/**
+ * 清理已删除 SSH 主机在服务管理工作区中的残留网关勾选与能力缓存。
+ */
+export function pruneOrphanedServiceHosts(validHostIds: Set<string>): ServicesWorkspaceState {
+  const state = readServicesWorkspace();
+  const nextIds = state.targetHostIds.filter((id) => validHostIds.has(id));
+  const nextCapabilities: Record<string, NginxHostCapability> = {};
+  let capChanged = false;
+  for (const [hostId, cap] of Object.entries(state.capabilities)) {
+    if (validHostIds.has(hostId)) {
+      nextCapabilities[hostId] = cap;
+    } else {
+      capChanged = true;
+    }
+  }
+  if (nextIds.length === state.targetHostIds.length && !capChanged) {
+    return state;
+  }
+  return writeServicesWorkspace({
+    ...state,
+    targetHostIds: nextIds,
+    capabilities: nextCapabilities,
+    updatedAt: new Date().toISOString(),
+  });
+}
+
 function writeServicesWorkspace(state: ServicesWorkspaceState): ServicesWorkspaceState {
   const dir = getDataDir();
   mkdirSync(dir, { recursive: true });

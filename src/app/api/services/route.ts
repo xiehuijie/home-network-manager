@@ -1,8 +1,9 @@
 import { NextResponse } from "next/server";
 
 import { buildServicesApiPayload } from "@/lib/services/payload";
-import { readServicesWorkspace, setTargetGatewayHosts } from "@/lib/services/store";
+import { pruneOrphanedServiceHosts, setTargetGatewayHosts } from "@/lib/services/store";
 import { getServerSession } from "@/lib/session";
+import { listSshHostRecords } from "@/lib/ssh/store";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -12,7 +13,8 @@ export async function GET() {
   if (!session) {
     return NextResponse.json({ ok: false, error: "未授权访问。" }, { status: 401 });
   }
-  return NextResponse.json(buildServicesApiPayload(readServicesWorkspace()));
+  const validHostIds = new Set(listSshHostRecords().map((h) => h.id));
+  return NextResponse.json(buildServicesApiPayload(pruneOrphanedServiceHosts(validHostIds)));
 }
 
 export async function PUT(request: Request) {

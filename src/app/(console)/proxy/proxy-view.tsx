@@ -653,6 +653,7 @@ export function ProxyView() {
                         >
                           <GlassCheckbox
                             size="sm"
+                            label=""
                             checked={checked}
                             onChange={() => toggleTargetHost(host.id)}
                           />

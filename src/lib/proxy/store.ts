@@ -87,6 +87,32 @@ export function readTransparentProxyWorkspace(): TransparentProxyWorkspaceState 
   }
 }
 
+/**
+ * 清理已删除 SSH 主机在透明代理工作区中的残留勾选与能力缓存。
+ */
+export function pruneOrphanedProxyHosts(validHostIds: Set<string>): TransparentProxyWorkspaceState {
+  const state = readTransparentProxyWorkspace();
+  const nextIds = state.targetHostIds.filter((id) => validHostIds.has(id));
+  const nextCapabilities: Record<string, ProxyNodeCapability> = {};
+  let capChanged = false;
+  for (const [hostId, cap] of Object.entries(state.capabilities)) {
+    if (validHostIds.has(hostId)) {
+      nextCapabilities[hostId] = cap;
+    } else {
+      capChanged = true;
+    }
+  }
+  if (nextIds.length === state.targetHostIds.length && !capChanged) {
+    return state;
+  }
+  return writeTransparentProxyWorkspace({
+    ...state,
+    targetHostIds: nextIds,
+    capabilities: nextCapabilities,
+    updatedAt: new Date().toISOString(),
+  });
+}
+
 function writeTransparentProxyWorkspace(
   state: TransparentProxyWorkspaceState,
 ): TransparentProxyWorkspaceState {
