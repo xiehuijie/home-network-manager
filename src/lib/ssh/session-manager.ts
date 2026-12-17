@@ -1,4 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
+import { StringDecoder } from "node:string_decoder";
 import type { Client, ClientChannel } from "ssh2";
 
 import { sshActivityStore } from "./activity-store";
@@ -257,8 +258,11 @@ class SshTerminalSessionManager {
       listeners: new Set(),
     };
 
-    channel.on("data", (data: Buffer) => {
-      const text = data.toString("utf8");
+    const stdoutDecoder = new StringDecoder("utf8");
+    const stderrDecoder = new StringDecoder("utf8");
+
+    const emitDecoded = (text: string) => {
+      if (!text) return;
       session.lastActivityAt = new Date().toISOString();
       this.appendBuffer(session, text);
       if (session.activityId) {
@@ -268,22 +272,19 @@ class SshTerminalSessionManager {
         }
       }
       this.emit(session, { type: "output", data: text });
+    };
+
+    channel.on("data", (data: Buffer) => {
+      emitDecoded(stdoutDecoder.write(data));
     });
 
     channel.stderr?.on("data", (data: Buffer) => {
-      const text = data.toString("utf8");
-      session.lastActivityAt = new Date().toISOString();
-      this.appendBuffer(session, text);
-      if (session.activityId) {
-        const clean = stripAnsiSequences(text);
-        if (clean) {
-          sshActivityStore.appendTranscript(session.activityId, clean);
-        }
-      }
-      this.emit(session, { type: "output", data: text });
+      emitDecoded(stderrDecoder.write(data));
     });
 
     channel.on("close", () => {
+      emitDecoded(stdoutDecoder.end());
+      emitDecoded(stderrDecoder.end());
       this.markClosed(id, "远端 Shell 已退出。");
     });
 

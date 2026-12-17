@@ -1,6 +1,8 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
+import { runWithTaskActivity } from "../ssh/executor";
+
 import {
   createSshExecutionContext,
   detectHostSystemAdapters,
@@ -178,53 +180,73 @@ export class HostSoftwareService {
     verification: SystemAdapterVerification;
     state: HostSoftwareState;
   }> {
-    const ctx =
-      ctxOverride ??
-      createSshExecutionContext(hostId, {
-        category: "software",
-        kind: "task",
-        reason: "校验主机系统适配器与环境",
-        metadata: {
-          action: "适配器校验",
-          adapter: options.adapterId,
-        },
-      });
-    const detection = await detectHostSystemAdapters(ctx);
+    const meta = {
+      category: "software" as const,
+      kind: "task" as const,
+      reason: "校验主机系统适配器与环境",
+      metadata: {
+        action: "适配器校验",
+        adapter: options.adapterId,
+      },
+    };
 
-    const requested =
-      options.adapterId && isValidSystemAdapterId(options.adapterId) ? options.adapterId : null;
-    const targetId: SystemAdapterId =
-      options.autoDetect || !requested
-        ? (detection.recommended ?? requested ?? "debian")
-        : requested;
+    const run = async (ctx: HostExecutionContext) => {
+      const detection = await detectHostSystemAdapters(ctx);
 
-    const adapter = getSystemAdapter(targetId);
-    const verification = await adapter.verify(ctx);
-    const prev = this.getHostState(hostId);
-    const adapterChanged = prev.adapterId !== targetId;
-    const now = new Date().toISOString();
+      const requested =
+        options.adapterId && isValidSystemAdapterId(options.adapterId) ? options.adapterId : null;
+      const targetId: SystemAdapterId =
+        options.autoDetect || !requested
+          ? (detection.recommended ?? requested ?? "debian")
+          : requested;
 
-    const next: PersistedHostSoftwareState = {
+      const adapter = getSystemAdapter(targetId);
+      const verification = await adapter.verify(ctx);
+      const prev = this.getHostState(hostId);
+      const adapterChanged = prev.adapterId !== targetId;
+      const now = new Date().toISOString();
+
+      const next: PersistedHostSoftwareState = {
+        hostId,
+        adapterId: targetId,
+        verified: verification.ok,
+        verification,
+        lastRefreshedAt: adapterChanged ? undefined : prev.lastRefreshedAt,
+        lastError: undefined,
+        software: adapterChanged
+          ? adapter.createInitialSnapshots()
+          : reconcileSoftwareSnapshots(targetId, prev.software),
+        systemUpgradable: adapterChanged ? [] : prev.systemUpgradable,
+        updatedAt: now,
+      };
+
+      this.saveHostState(next);
+      return {
+        adapters: detection.adapters,
+        recommended: detection.recommended,
+        verification,
+        state: { ...next, refreshing: this.inFlightRefreshes.has(hostId) },
+      };
+    };
+
+    if (ctxOverride) {
+      return run(ctxOverride);
+    }
+    return runWithTaskActivity(
       hostId,
-      adapterId: targetId,
-      verified: verification.ok,
-      verification,
-      lastRefreshedAt: adapterChanged ? undefined : prev.lastRefreshedAt,
-      lastError: undefined,
-      software: adapterChanged
-        ? adapter.createInitialSnapshots()
-        : reconcileSoftwareSnapshots(targetId, prev.software),
-      systemUpgradable: adapterChanged ? [] : prev.systemUpgradable,
-      updatedAt: now,
-    };
-
-    this.saveHostState(next);
-    return {
-      adapters: detection.adapters,
-      recommended: detection.recommended,
-      verification,
-      state: { ...next, refreshing: this.inFlightRefreshes.has(hostId) },
-    };
+      meta,
+      (activityId) =>
+        run(
+          createSshExecutionContext(hostId, {
+            ...meta,
+            appendToActivityId: activityId || undefined,
+          }),
+        ),
+      (res) => ({
+        ok: res.verification.ok,
+        error: res.verification.ok ? undefined : res.verification.message,
+      }),
+    );
   }
 
   /**
@@ -257,22 +279,20 @@ export class HostSoftwareService {
     const targetSoftwareName = options.softwareId
       ? (adapter.getSoftware(options.softwareId)?.meta.name ?? options.softwareId)
       : undefined;
-    const ctx =
-      ctxOverride ??
-      createSshExecutionContext(hostId, {
-        category: "software",
-        kind: "task",
-        reason: options.softwareId
-          ? `探测软件状态 (${targetSoftwareName})`
-          : "刷新主机预置软件与系统更新状态",
-        metadata: {
-          action: "状态探测",
-          adapter: adapter.label,
-          packageName: targetSoftwareName,
-        },
-      });
+    const refreshMeta = {
+      category: "software" as const,
+      kind: "task" as const,
+      reason: options.softwareId
+        ? `探测软件状态 (${targetSoftwareName})`
+        : "刷新主机预置软件与系统更新状态",
+      metadata: {
+        action: "状态探测",
+        adapter: adapter.label,
+        packageName: targetSoftwareName,
+      },
+    };
 
-    const task = (async (): Promise<HostSoftwareState> => {
+    const runWithCtx = async (ctx: HostExecutionContext): Promise<HostSoftwareState> => {
       try {
         let nextSoftware: SoftwareStatusSnapshot[];
         let nextSystemUpgradable: SystemUpgradablePackage[] = current.systemUpgradable;
@@ -332,7 +352,18 @@ export class HostSoftwareService {
           this.inFlightRefreshes.delete(hostId);
         }
       }
-    })();
+    };
+
+    const task = ctxOverride
+      ? runWithCtx(ctxOverride)
+      : runWithTaskActivity(hostId, refreshMeta, (activityId) =>
+          runWithCtx(
+            createSshExecutionContext(hostId, {
+              ...refreshMeta,
+              appendToActivityId: activityId || undefined,
+            }),
+          ),
+        );
 
     if (!options.softwareId) {
       this.inFlightRefreshes.set(hostId, task);
@@ -376,29 +407,47 @@ export class HostSoftwareService {
       "svc-enable": "启用开机自启",
       "svc-disable": "关闭开机自启",
     };
-    const ctx =
-      ctxOverride ??
-      createSshExecutionContext(hostId, {
-        category: "software",
-        kind: "task",
-        reason: `${actionLabelMap[action]} ${software.meta.name}`,
-        metadata: {
-          action: actionLabelMap[action],
-          adapter: adapter.label,
-          packageName: software.meta.name,
-        },
-      });
-    const result = await software.executeAction(ctx, action, onChunk, signal, unitOverride);
+    const actionMeta = {
+      category: "software" as const,
+      kind: "task" as const,
+      asRoot: true,
+      reason: `${actionLabelMap[action]} ${software.meta.name}`,
+      metadata: {
+        action: actionLabelMap[action],
+        adapter: adapter.label,
+        packageName: software.meta.name,
+      },
+    };
 
-    // 动作结束后立即在后端刷新该软件的缓存状态，确保所有前端窗口看到最新结果
-    try {
-      onChunk(`\n[sync] 正在同步「${software.meta.name}」最新状态到服务端缓存...\n`);
-      await this.refreshHostSoftware(hostId, { softwareId: software.meta.id }, ctx);
-    } catch {
-      // 不覆盖主动作结果
+    const runAction = async (ctx: HostExecutionContext): Promise<StreamActionResult> => {
+      const result = await software.executeAction(ctx, action, onChunk, signal, unitOverride);
+      // 动作结束后立即在后端刷新该软件的缓存状态，确保所有前端窗口看到最新结果（复用同一会话上下文）
+      if (!signal?.aborted) {
+        try {
+          onChunk(`\n[sync] 正在同步「${software.meta.name}」最新状态到服务端缓存...\n`);
+          await this.refreshHostSoftware(hostId, { softwareId: software.meta.id }, ctx);
+        } catch {
+          // 不覆盖主动作结果
+        }
+      }
+      return result;
+    };
+
+    if (ctxOverride) {
+      return runAction(ctxOverride);
     }
-
-    return result;
+    return runWithTaskActivity(
+      hostId,
+      actionMeta,
+      (activityId) =>
+        runAction(
+          createSshExecutionContext(hostId, {
+            ...actionMeta,
+            appendToActivityId: activityId || undefined,
+          }),
+        ),
+      (res) => ({ ok: res.ok, exitCode: res.exitCode }),
+    );
   }
 
   /**
@@ -427,29 +476,47 @@ export class HostSoftwareService {
     const cachedSnap = current.software.find((s) => s.id === software.meta.id);
     const extraMeta = cachedSnap?.extraActions?.find((a) => a.id === extraActionId);
     const extraLabel = extraMeta?.label ?? extraActionId;
-    const ctx =
-      ctxOverride ??
-      createSshExecutionContext(hostId, {
-        category: "software",
-        kind: "task",
-        reason: `执行软件特殊操作：${software.meta.name} · ${extraLabel}`,
-        metadata: {
-          action: "特殊操作",
-          adapter: adapter.label,
-          packageName: software.meta.name,
-          extraAction: extraLabel,
-        },
-      });
-    const result = await software.executeExtraAction(ctx, extraActionId, onChunk, signal);
+    const extraActionMeta = {
+      category: "software" as const,
+      kind: "task" as const,
+      asRoot: true,
+      reason: `执行软件特殊操作：${software.meta.name} · ${extraLabel}`,
+      metadata: {
+        action: "特殊操作",
+        adapter: adapter.label,
+        packageName: software.meta.name,
+        extraAction: extraLabel,
+      },
+    };
 
-    try {
-      onChunk(`\n[sync] 正在同步「${software.meta.name}」最新状态到服务端缓存...\n`);
-      await this.refreshHostSoftware(hostId, { softwareId: software.meta.id }, ctx);
-    } catch {
-      // 不覆盖主动作结果
+    const runExtra = async (ctx: HostExecutionContext): Promise<StreamActionResult> => {
+      const result = await software.executeExtraAction(ctx, extraActionId, onChunk, signal);
+      if (!signal?.aborted) {
+        try {
+          onChunk(`\n[sync] 正在同步「${software.meta.name}」最新状态到服务端缓存...\n`);
+          await this.refreshHostSoftware(hostId, { softwareId: software.meta.id }, ctx);
+        } catch {
+          // 不覆盖主动作结果
+        }
+      }
+      return result;
+    };
+
+    if (ctxOverride) {
+      return runExtra(ctxOverride);
     }
-
-    return result;
+    return runWithTaskActivity(
+      hostId,
+      extraActionMeta,
+      (activityId) =>
+        runExtra(
+          createSshExecutionContext(hostId, {
+            ...extraActionMeta,
+            appendToActivityId: activityId || undefined,
+          }),
+        ),
+      (res) => ({ ok: res.ok, exitCode: res.exitCode }),
+    );
   }
 
   /**
@@ -471,30 +538,46 @@ export class HostSoftwareService {
     const adapter = getSystemAdapter(current.adapterId);
     const sysActionMeta = adapter.getSystemActions().find((a) => a.id === actionId);
     const sysActionLabel = sysActionMeta?.label ?? actionId;
-    const ctx =
-      ctxOverride ??
-      createSshExecutionContext(hostId, {
-        category: "software",
-        kind: "task",
-        reason: `执行系统维护操作：${sysActionLabel}`,
-        metadata: {
-          action: "系统维护",
-          adapter: adapter.label,
-          extraAction: sysActionLabel,
-        },
-      });
-    const result = await adapter.runSystemAction(ctx, actionId, onChunk, signal);
+    const sysMeta = {
+      category: "software" as const,
+      kind: "task" as const,
+      asRoot: true,
+      reason: `执行系统维护操作：${sysActionLabel}`,
+      metadata: {
+        action: "系统维护",
+        adapter: adapter.label,
+        extraAction: sysActionLabel,
+      },
+    };
 
-    if (result.ok) {
-      try {
-        onChunk("\n[sync] 正在刷新主机软件与系统更新缓存...\n");
-        await this.refreshHostSoftware(hostId, {}, ctx);
-      } catch {
-        // ignore
+    const runSys = async (ctx: HostExecutionContext): Promise<StreamActionResult> => {
+      const result = await adapter.runSystemAction(ctx, actionId, onChunk, signal);
+      if (result.ok && !signal?.aborted) {
+        try {
+          onChunk("\n[sync] 正在刷新主机软件与系统更新缓存...\n");
+          await this.refreshHostSoftware(hostId, {}, ctx);
+        } catch {
+          // ignore
+        }
       }
-    }
+      return result;
+    };
 
-    return result;
+    if (ctxOverride) {
+      return runSys(ctxOverride);
+    }
+    return runWithTaskActivity(
+      hostId,
+      sysMeta,
+      (activityId) =>
+        runSys(
+          createSshExecutionContext(hostId, {
+            ...sysMeta,
+            appendToActivityId: activityId || undefined,
+          }),
+        ),
+      (res) => ({ ok: res.ok, exitCode: res.exitCode }),
+    );
   }
 
   /**
@@ -513,30 +596,46 @@ export class HostSoftwareService {
     }
 
     const adapter = getSystemAdapter(current.adapterId);
-    const ctx =
-      ctxOverride ??
-      createSshExecutionContext(hostId, {
-        category: "software",
-        kind: "task",
-        reason: `升级系统软件包 ${packageName}`,
-        metadata: {
-          action: "系统包升级",
-          adapter: adapter.label,
-          packageName,
-        },
-      });
-    const result = await adapter.upgradeSystemPackage(ctx, packageName, onChunk, signal);
+    const pkgMeta = {
+      category: "software" as const,
+      kind: "task" as const,
+      asRoot: true,
+      reason: `升级系统软件包 ${packageName}`,
+      metadata: {
+        action: "系统包升级",
+        adapter: adapter.label,
+        packageName,
+      },
+    };
 
-    if (result.ok) {
-      try {
-        onChunk("\n[sync] 正在刷新主机软件与系统更新缓存...\n");
-        await this.refreshHostSoftware(hostId, {}, ctx);
-      } catch {
-        // ignore
+    const runPkg = async (ctx: HostExecutionContext): Promise<StreamActionResult> => {
+      const result = await adapter.upgradeSystemPackage(ctx, packageName, onChunk, signal);
+      if (result.ok && !signal?.aborted) {
+        try {
+          onChunk("\n[sync] 正在刷新主机软件与系统更新缓存...\n");
+          await this.refreshHostSoftware(hostId, {}, ctx);
+        } catch {
+          // ignore
+        }
       }
-    }
+      return result;
+    };
 
-    return result;
+    if (ctxOverride) {
+      return runPkg(ctxOverride);
+    }
+    return runWithTaskActivity(
+      hostId,
+      pkgMeta,
+      (activityId) =>
+        runPkg(
+          createSshExecutionContext(hostId, {
+            ...pkgMeta,
+            appendToActivityId: activityId || undefined,
+          }),
+        ),
+      (res) => ({ ok: res.ok, exitCode: res.exitCode }),
+    );
   }
 
   listAdapters(): SystemAdapterMeta[] {

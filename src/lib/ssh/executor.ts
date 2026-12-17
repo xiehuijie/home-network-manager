@@ -1,9 +1,10 @@
+import { StringDecoder } from "node:string_decoder";
 import type { Client, ClientChannel } from "ssh2";
 
 import { sshActivityStore } from "./activity-store";
 import { execSshCommand } from "./client";
 import { sshConnectionPool } from "./connection-pool";
-import { wrapCommandWithHooks } from "./proxy-hook";
+import { getEffectiveHostProxy, wrapCommandWithHooks } from "./proxy-hook";
 import { getSshHostRecord } from "./store";
 import type { SshExecutionMeta } from "./types";
 
@@ -174,27 +175,38 @@ export class SshExecutor {
     };
     const preview = summarizeCommand(command);
     const startedMs = Date.now();
+    const appendId = meta.appendToActivityId;
+    let ownedActivityId: string | null = null;
 
-    const header = [
-      `[${formatTime()}] === ${meta.reason} ===`,
-      appliedProxyUrl ? `[代理 Hook] 已生效: ${appliedProxyUrl}` : "[代理 Hook] 未启用",
-      `$ ${preview}`,
-      "",
-    ].join("\n");
+    if (appendId) {
+      sshActivityStore.appendTranscript(
+        appendId,
+        `\n[${formatTime()}] >>> ${meta.reason}${appliedProxyUrl ? ` [代理: ${appliedProxyUrl}]` : ""}\n$ ${preview}\n`,
+      );
+    } else {
+      const header = [
+        `[${formatTime()}] === ${meta.reason} ===`,
+        appliedProxyUrl ? `[代理 Hook] 已生效: ${appliedProxyUrl}` : "[代理 Hook] 未启用",
+        `$ ${preview}`,
+        "",
+      ].join("\n");
 
-    const act = sshActivityStore.openActivity({
-      hostId: record.id,
-      hostName: record.name,
-      category: meta.category,
-      kind: meta.kind ?? "task",
-      reason: meta.reason,
-      commandPreview: preview,
-      asRoot: Boolean(options?.asRoot || command.includes("sudo -n sh -c '")),
-      proxyUrl: appliedProxyUrl,
-      metadata: meta.metadata,
-      initialTranscript: `${header}\n`,
-    });
+      const act = sshActivityStore.openActivity({
+        hostId: record.id,
+        hostName: record.name,
+        category: meta.category,
+        kind: meta.kind ?? "task",
+        reason: meta.reason,
+        commandPreview: preview,
+        asRoot: Boolean(options?.asRoot || command.includes("sudo -n sh -c '")),
+        proxyUrl: appliedProxyUrl,
+        metadata: meta.metadata,
+        initialTranscript: `${header}\n`,
+      });
+      ownedActivityId = act.id;
+    }
 
+    const targetActivityId = appendId ?? ownedActivityId!;
     const signal = options?.signal;
     let userCancelled = false;
     let activeStream: ClientChannel | null = null;
@@ -219,7 +231,7 @@ export class SshExecutor {
       }
     };
 
-    sshActivityStore.registerCancelHandler(act.id, () => {
+    sshActivityStore.registerCancelHandler(targetActivityId, () => {
       userCancelled = true;
       killActiveStream();
     });
@@ -244,10 +256,10 @@ export class SshExecutor {
             userCancelled = true;
             killActiveStream();
             sshActivityStore.appendTranscript(
-              act.id,
+              targetActivityId,
               `\n[${formatTime()}] [手动终止] 任务已被用户强制终止\n`,
             );
-            sshActivityStore.closeActivity(act.id, {
+            sshActivityStore.closeActivity(targetActivityId, {
               status: "cancelled",
               exitCode: 130,
               error: "任务已被用户手动终止",
@@ -255,15 +267,20 @@ export class SshExecutor {
           };
           signal?.addEventListener("abort", onAbort, { once: true });
 
-          const forwardChunk = (data: Buffer) => {
-            const text = data.toString("utf8");
-            sshActivityStore.appendTranscript(act.id, text);
+          const stdoutDecoder = new StringDecoder("utf8");
+          const stderrDecoder = new StringDecoder("utf8");
+
+          const emitText = (text: string) => {
+            if (!text) return;
+            sshActivityStore.appendTranscript(targetActivityId, text);
             onChunk(text);
           };
 
-          stream.on("data", forwardChunk);
-          stream.stderr.on("data", forwardChunk);
+          stream.on("data", (data: Buffer) => emitText(stdoutDecoder.write(data)));
+          stream.stderr.on("data", (data: Buffer) => emitText(stderrDecoder.write(data)));
           stream.on("close", (code: number | null) => {
+            emitText(stdoutDecoder.end());
+            emitText(stderrDecoder.end());
             if (activeStream === stream) {
               activeStream = null;
             }
@@ -294,13 +311,15 @@ export class SshExecutor {
         return { code: result.code ?? 130 };
       }
       sshActivityStore.appendTranscript(
-        act.id,
+        targetActivityId,
         `\n[${formatTime()}] <<< 结束 (exit=${result.code ?? 0}, ${durationMs}ms)\n`,
       );
-      sshActivityStore.closeActivity(act.id, {
-        status: (result.code ?? 0) === 0 ? "completed" : "failed",
-        exitCode: result.code,
-      });
+      if (ownedActivityId) {
+        sshActivityStore.closeActivity(ownedActivityId, {
+          status: (result.code ?? 0) === 0 ? "completed" : "failed",
+          exitCode: result.code,
+        });
+      }
       return result;
     } catch (error) {
       if (userCancelled) {
@@ -308,11 +327,16 @@ export class SshExecutor {
         return { code: 130 };
       }
       const message = error instanceof Error ? error.message : String(error);
-      sshActivityStore.appendTranscript(act.id, `\n[${formatTime()}] [ERROR] ${message}\n`);
-      sshActivityStore.closeActivity(act.id, {
-        status: "failed",
-        error: message,
-      });
+      sshActivityStore.appendTranscript(
+        targetActivityId,
+        `\n[${formatTime()}] [ERROR] ${message}\n`,
+      );
+      if (ownedActivityId) {
+        sshActivityStore.closeActivity(ownedActivityId, {
+          status: "failed",
+          error: message,
+        });
+      }
       throw error;
     }
   }
@@ -410,3 +434,73 @@ export class SshExecutor {
 }
 
 export const sshExecutor = new SshExecutor();
+
+/**
+ * 为包含多条远程命令的复合任务（例如安装/卸载 + 状态同步、整机软件刷新等）创建一条聚合的父级 SSH 会话记录：
+ * - 任务内所有子命令通过 `appendToActivityId` 按时间线依次追加到同一条会话往来中；
+ * - 任务结束时统一标记为成功、失败或已终止，避免单次任务产生多条零散会话记录。
+ */
+export async function runWithTaskActivity<T>(
+  hostId: string,
+  meta: Omit<SshExecutionMeta, "appendToActivityId"> & { asRoot?: boolean },
+  fn: (activityId: string) => Promise<T>,
+  extractOutcome?: (value: T) => { ok: boolean; exitCode?: number | null; error?: string },
+): Promise<T> {
+  const record = getSshHostRecord(hostId);
+  if (!record) {
+    // 单元测试或 mock 上下文无真实主机记录时，直接执行回调
+    return fn("");
+  }
+
+  const effectiveProxy = getEffectiveHostProxy(record.proxy);
+  const header = [
+    `[${formatTime()}] === ${meta.reason} ===`,
+    effectiveProxy
+      ? `[代理 Hook] 已启用: ${effectiveProxy.url} (no_proxy: ${effectiveProxy.noProxy})`
+      : "[代理 Hook] 未启用",
+    "",
+  ].join("\n");
+
+  const act = sshActivityStore.openActivity({
+    hostId: record.id,
+    hostName: record.name,
+    category: meta.category,
+    kind: meta.kind ?? "task",
+    reason: meta.reason,
+    asRoot: Boolean(meta.asRoot),
+    proxyUrl: effectiveProxy?.url,
+    metadata: meta.metadata,
+    initialTranscript: `${header}\n`,
+  });
+
+  const startedMs = Date.now();
+  try {
+    const result = await fn(act.id);
+    const durationMs = Date.now() - startedMs;
+    const outcome = extractOutcome ? extractOutcome(result) : { ok: true, exitCode: 0 };
+    const current = sshActivityStore.getActivity(act.id);
+    if (current?.status === "active") {
+      sshActivityStore.appendTranscript(
+        act.id,
+        `\n[${formatTime()}] === 任务结束 (${outcome.ok ? "成功" : "失败"}, 耗时 ${durationMs}ms) ===\n`,
+      );
+      sshActivityStore.closeActivity(act.id, {
+        status: outcome.ok ? "completed" : "failed",
+        exitCode: outcome.exitCode ?? (outcome.ok ? 0 : 1),
+        error: outcome.error,
+      });
+    }
+    return result;
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    const current = sshActivityStore.getActivity(act.id);
+    if (current?.status === "active") {
+      sshActivityStore.appendTranscript(act.id, `\n[${formatTime()}] [ERROR] ${message}\n`);
+      sshActivityStore.closeActivity(act.id, {
+        status: "failed",
+        error: message,
+      });
+    }
+    throw err;
+  }
+}

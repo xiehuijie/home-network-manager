@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { StringDecoder } from "node:string_decoder";
 import { Client, type ConnectConfig } from "ssh2";
 
 import { sshActivityStore } from "./activity-store";
@@ -270,16 +271,20 @@ export function execSshCommand(
         reject(err);
         return;
       }
+      const stdoutDecoder = new StringDecoder("utf8");
+      const stderrDecoder = new StringDecoder("utf8");
       let stdout = "";
       let stderr = "";
 
       stream.on("data", (chunk: Buffer) => {
-        stdout += chunk.toString("utf8");
+        stdout += stdoutDecoder.write(chunk);
       });
       stream.stderr.on("data", (chunk: Buffer) => {
-        stderr += chunk.toString("utf8");
+        stderr += stderrDecoder.write(chunk);
       });
       stream.on("close", (code: number | null) => {
+        stdout += stdoutDecoder.end();
+        stderr += stderrDecoder.end();
         resolve({ stdout: stdout.trim(), stderr: stderr.trim(), code });
       });
     });
