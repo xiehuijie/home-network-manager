@@ -26,6 +26,7 @@ type HostCardProps = {
   onDeleted: (hostId: string) => void;
   onOpenTerminal: (host: SshHostPublic) => void;
   onOpenAiTerminal: (host: SshHostPublic) => void;
+  onOpenFiles: (host: SshHostPublic) => void;
 };
 
 function RefreshIcon({ spinning }: { spinning: boolean }) {
@@ -111,6 +112,7 @@ export function HostCard({
   onDeleted,
   onOpenTerminal,
   onOpenAiTerminal,
+  onOpenFiles,
 }: HostCardProps) {
   const [deleting, setDeleting] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -210,6 +212,12 @@ export function HostCard({
                 onSelect={() => onOpenAiTerminal(host)}
               >
                 {openingTerminal ? "正在打开 AI 终端…" : "AI 终端"}
+              </GlassDropdownMenuItem>
+              <GlassDropdownMenuItem
+                className="font-medium text-amber-600 dark:text-amber-400"
+                onSelect={() => onOpenFiles(host)}
+              >
+                文件管理
               </GlassDropdownMenuItem>
               <GlassDropdownMenuItem onSelect={() => onViewSessionLogs(host)}>
                 查看 SSH 会话日志

@@ -207,6 +207,26 @@ function WindowDockIcon({ entry }: { entry: DockWindowEntry }) {
           <path d="M5 17.5 7 19.5 5 21.5" />
           <path d="M9.5 21.5h5" />
         </svg>
+      ) : entry.kind === "files" ? (
+        /* 远端主机文件管理窗口图标 */
+        <svg
+          aria-hidden="true"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth={isFocused ? 2.1 : 1.75}
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          className={`size-4.5 transition-opacity ${
+            entry.minimized
+              ? "text-amber-600/70 dark:text-amber-400/70"
+              : isFocused
+                ? "text-amber-600 dark:text-amber-400"
+                : "text-amber-600/85 dark:text-amber-300/90"
+          }`}
+        >
+          <path d="M3 6.5A2.5 2.5 0 0 1 5.5 4h3.6a2 2 0 0 1 1.4.58l1.2 1.24a2 2 0 0 0 1.4.58h5.4A2.5 2.5 0 0 1 21 8.9v8.6a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 17.5v-11Z" />
+        </svg>
       ) : entry.kind === "preview" ? (
         /* 内网服务 Web 转发预览窗口图标 */
         <svg

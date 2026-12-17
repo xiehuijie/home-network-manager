@@ -51,6 +51,7 @@ export function SshManager() {
     clearError,
     openHostTerminal,
     openHostAiTerminal,
+    openHostFileManager,
     removeHostSessionsLocally,
     refreshSessions,
     registerHosts,
@@ -347,6 +348,7 @@ export function SshManager() {
               onDeleted={handleHostDeleted}
               onOpenTerminal={(target) => void handleOpenTerminal(target)}
               onOpenAiTerminal={(target) => void handleOpenAiTerminal(target)}
+              onOpenFiles={(target) => openHostFileManager(target)}
             />
           ))}
         </div>
