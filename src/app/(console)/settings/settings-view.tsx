@@ -74,6 +74,16 @@ const FALLBACK_GITHUB_PRESETS: readonly GitHubMirrorPreset[] = [
   },
 ];
 
+function formatDownloadSpeed(bytesPerSecond: number): string {
+  if (bytesPerSecond >= 1024 * 1024) {
+    return `${(bytesPerSecond / (1024 * 1024)).toFixed(2)} MB/s`;
+  }
+  if (bytesPerSecond >= 1024) {
+    return `${(bytesPerSecond / 1024).toFixed(1)} KB/s`;
+  }
+  return `${bytesPerSecond} B/s`;
+}
+
 function previewResolvedGitHubUrl(
   mode: GitHubAccessMode,
   presetId: GitHubMirrorPresetId,
@@ -170,7 +180,7 @@ export function SettingsView() {
   const [githubTestResult, setGithubTestResult] = useState<{
     ok: boolean;
     latencyMs: number;
-    sampleVersion?: string;
+    bytesPerSecond?: number;
     error?: string;
   } | null>(null);
 
@@ -314,13 +324,13 @@ export function SettingsView() {
       const data = (await res.json().catch(() => null)) as {
         ok?: boolean;
         latencyMs?: number;
-        sampleVersion?: string;
+        bytesPerSecond?: number;
         error?: string;
       } | null;
       setGithubTestResult({
         ok: Boolean(res.ok && data?.ok),
         latencyMs: data?.latencyMs ?? 0,
-        sampleVersion: data?.sampleVersion,
+        bytesPerSecond: data?.bytesPerSecond,
         error: data?.error,
       });
     } finally {
@@ -823,8 +833,8 @@ export function SettingsView() {
                     }`}
                   >
                     {githubTestResult.ok
-                      ? `连通正常（耗时 ${githubTestResult.latencyMs}ms，成功探测 ddns-go 最新版本 v${githubTestResult.sampleVersion}）`
-                      : `${githubTestResult.error ?? "连通性测试失败"}（耗时 ${githubTestResult.latencyMs}ms）`}
+                      ? `连通正常 · 延时 ${githubTestResult.latencyMs} ms · 平均下载速度 ${formatDownloadSpeed(githubTestResult.bytesPerSecond ?? 0)}`
+                      : `测速失败（延时 ${githubTestResult.latencyMs} ms）：${githubTestResult.error ?? "连通性测试失败"}`}
                   </div>
                 ) : null}
 
@@ -842,7 +852,7 @@ export function SettingsView() {
                     onClick={() => void handleTestGithubAccess()}
                     disabled={testingGithub || loadingGithub}
                   >
-                    {testingGithub ? "测试中…" : "测试连通性"}
+                    {testingGithub ? "测速中…" : "测速"}
                   </GlassButton>
                   {githubSavedHint ? (
                     <span className="text-xs text-emerald-600 dark:text-emerald-400">

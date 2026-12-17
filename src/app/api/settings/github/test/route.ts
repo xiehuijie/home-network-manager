@@ -1,13 +1,17 @@
 import { NextResponse } from "next/server";
 
 import {
-  fetchGitHubLatestReleaseVersion,
   normalizeGitHubAccessInput,
   resolveGitHubUrl,
   type GitHubAccessSettingsInput,
 } from "@/lib/github/access";
 
-const SAMPLE_REPO = "jeessy2/ddns-go";
+// 使用体积约 1.5~2MB 的稳定 Release 静态资产进行真实测速，最多采样 2MB 或 4 秒即停止
+const SPEED_TEST_RAW_URL =
+  "https://github.com/Zephyruso/zashboard/releases/latest/download/dist.zip";
+const CONNECT_TIMEOUT_MS = 8_000;
+const DOWNLOAD_SAMPLE_TIMEOUT_MS = 4_000;
+const DOWNLOAD_SAMPLE_MAX_BYTES = 2 * 1024 * 1024;
 
 export async function POST(request: Request) {
   let body: Partial<GitHubAccessSettingsInput>;
@@ -37,36 +41,114 @@ export async function POST(request: Request) {
     return NextResponse.json({ ok: false, error: message }, { status: 400 });
   }
 
+  const targetUrl = resolveGitHubUrl(SPEED_TEST_RAW_URL, candidateSettings);
+  const controller = new AbortController();
+  const connectTimer = setTimeout(() => controller.abort(), CONNECT_TIMEOUT_MS);
   const startedAt = Date.now();
-  const sampleVersion = await fetchGitHubLatestReleaseVersion(SAMPLE_REPO, {
-    settings: candidateSettings,
-    bypassCache: true,
-    timeoutMs: 8000,
-  });
-  const latencyMs = Date.now() - startedAt;
 
-  const sampleDownloadUrl = resolveGitHubUrl(
-    `https://github.com/${SAMPLE_REPO}/releases/download/v${sampleVersion ?? "6.18.2"}/ddns-go_${sampleVersion ?? "6.18.2"}_linux_x86_64.tar.gz`,
-    candidateSettings,
-  );
+  try {
+    const res = await fetch(targetUrl, {
+      method: "GET",
+      redirect: "follow",
+      headers: {
+        "User-Agent": "home-network-console",
+      },
+      signal: controller.signal,
+    });
+    clearTimeout(connectTimer);
 
-  if (!sampleVersion) {
+    const latencyMs = Math.max(1, Date.now() - startedAt);
+
+    if (!res.ok) {
+      controller.abort();
+      return NextResponse.json(
+        {
+          ok: false,
+          latencyMs,
+          error: `远端返回 HTTP ${res.status}，请检查网络或更换镜像站。`,
+        },
+        { status: 502 },
+      );
+    }
+
+    const contentType = (res.headers.get("content-type") ?? "").toLowerCase();
+    if (contentType.includes("text/html")) {
+      controller.abort();
+      return NextResponse.json(
+        {
+          ok: false,
+          latencyMs,
+          error: "目标地址返回了网页而非下载文件，该镜像站可能暂不可用或拼接方式不匹配。",
+        },
+        { status: 502 },
+      );
+    }
+
+    const downloadStartedAt = Date.now();
+    let downloadedBytes = 0;
+
+    if (res.body) {
+      const reader = res.body.getReader();
+      try {
+        while (true) {
+          if (
+            downloadedBytes >= DOWNLOAD_SAMPLE_MAX_BYTES ||
+            Date.now() - downloadStartedAt >= DOWNLOAD_SAMPLE_TIMEOUT_MS
+          ) {
+            controller.abort();
+            break;
+          }
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value) {
+            downloadedBytes += value.byteLength;
+          }
+        }
+      } catch {
+        // 达到采样上限或采样时长后主动中止流属于正常行为
+      } finally {
+        reader.releaseLock();
+      }
+    } else {
+      const buf = await res.arrayBuffer();
+      downloadedBytes = buf.byteLength;
+    }
+
+    const downloadMs = Math.max(1, Date.now() - downloadStartedAt);
+
+    if (downloadedBytes <= 0) {
+      return NextResponse.json(
+        {
+          ok: false,
+          latencyMs,
+          error: "未接收到有效下载数据，请更换镜像站后重试。",
+        },
+        { status: 502 },
+      );
+    }
+
+    const bytesPerSecond = Math.round((downloadedBytes * 1000) / downloadMs);
+
+    return NextResponse.json({
+      ok: true,
+      latencyMs,
+      bytesPerSecond,
+      downloadedBytes,
+      durationMs: downloadMs,
+    });
+  } catch (error) {
+    clearTimeout(connectTimer);
+    const latencyMs = Math.max(1, Date.now() - startedAt);
+    const isAbort = error instanceof Error && error.name === "AbortError";
     return NextResponse.json(
       {
         ok: false,
         latencyMs,
-        sampleDownloadUrl,
-        error: "无法通过当前配置获取 GitHub Release 版本信息，请检查网络或切换其他镜像站。",
+        error: isAbort
+          ? "连接超时，无法访问当前配置的 GitHub 地址。"
+          : "连接失败，请检查网络环境或切换其他镜像站。",
       },
       { status: 502 },
     );
   }
-
-  return NextResponse.json({
-    ok: true,
-    latencyMs,
-    sampleRepo: SAMPLE_REPO,
-    sampleVersion,
-    sampleDownloadUrl,
-  });
 }
