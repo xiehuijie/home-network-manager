@@ -85,7 +85,6 @@ export function SshManager() {
 
       if (hostsData?.ok && Array.isArray(hostsData.hosts)) {
         setHosts(hostsData.hosts);
-        registerHosts(hostsData.hosts);
       }
       if (statusData?.ok && statusData.statuses) {
         setStatuses(statusData.statuses);
@@ -93,11 +92,17 @@ export function SshManager() {
     } finally {
       setLoading(false);
     }
-  }, [registerHosts]);
+  }, []);
 
   useEffect(() => {
     void fetchHosts();
   }, [fetchHosts]);
+
+  useEffect(() => {
+    if (!loading) {
+      registerHosts(hosts);
+    }
+  }, [hosts, loading, registerHosts]);
 
   // 每 10 秒自动同步一次后台保活采集器的最新状态，同时刷新相对时间展示
   useEffect(() => {
@@ -178,11 +183,7 @@ export function SshManager() {
   function handleHostSaved(saved: SshHostPublic) {
     setHosts((prev) => {
       const exists = prev.some((item) => item.id === saved.id);
-      const next = exists
-        ? prev.map((item) => (item.id === saved.id ? saved : item))
-        : [saved, ...prev];
-      registerHosts(next);
-      return next;
+      return exists ? prev.map((item) => (item.id === saved.id ? saved : item)) : [saved, ...prev];
     });
     setModalOpen(false);
     setEditingHost(null);
@@ -191,11 +192,7 @@ export function SshManager() {
   }
 
   function handleHostDeleted(hostId: string) {
-    setHosts((prev) => {
-      const next = prev.filter((item) => item.id !== hostId);
-      registerHosts(next);
-      return next;
-    });
+    setHosts((prev) => prev.filter((item) => item.id !== hostId));
     setStatuses((prev) => {
       const next = { ...prev };
       delete next[hostId];
