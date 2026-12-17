@@ -103,7 +103,7 @@ describe("SSH proxy pre-hook, host proxy config & activity store", () => {
     expect(record?.proxy?.url).toBe("http://192.168.10.10:7890");
   });
 
-  it("records SSH activities in SQLite, broadcasts live transcripts, filters, and preserves active sessions on clear", () => {
+  it("records SSH activities with module metadata, live broadcast, cancellation, and restart recovery", async () => {
     const store = new SshActivityStore({
       db: null,
       dbPath: null,
@@ -113,19 +113,45 @@ describe("SSH proxy pre-hook, host proxy config & activity store", () => {
     const keepalive = store.openActivity({
       hostId: "host-1",
       hostName: "杭州",
-      category: "host_keepalive",
+      category: "host",
+      kind: "session",
       reason: "后台长连接与保活通道",
       proxyUrl: "http://192.168.10.10:7890",
+      metadata: { action: "保活长连接" },
       initialTranscript: "[init] connected\n",
     });
 
     const install = store.openActivity({
       hostId: "host-1",
       hostName: "杭州",
-      category: "software_install",
+      category: "software",
+      kind: "task",
       reason: "安装 Mihomo (Clash)",
       commandPreview: "curl -fSL ...",
       asRoot: true,
+      metadata: {
+        adapter: "Debian",
+        packageName: "Mihomo (Clash)",
+        action: "安装",
+      },
+    });
+
+    let cancelledCalled = false;
+    const cancelTask = store.openActivity({
+      hostId: "host-1",
+      hostName: "杭州",
+      category: "software",
+      kind: "task",
+      reason: "执行软件特殊操作：Nginx · 重载配置",
+      metadata: {
+        adapter: "Debian",
+        packageName: "Nginx",
+        action: "特殊操作",
+        extraAction: "重载配置",
+      },
+      onCancel: () => {
+        cancelledCalled = true;
+      },
     });
 
     // 实时只读订阅
@@ -140,23 +166,39 @@ describe("SSH proxy pre-hook, host proxy config & activity store", () => {
     store.appendTranscript(install.id, "Downloading mihomo...\nDone!\n");
     store.closeActivity(install.id, { status: "completed", exitCode: 0 });
 
+    // 手动提前终止任务，应调用 cancelHandler 并保留 cancelled 历史状态
+    expect(store.getActivity(cancelTask.id)?.cancellable).toBe(true);
+    const cancelRes = await store.cancelActivity(cancelTask.id, "用户取消测试");
+    expect(cancelRes.ok).toBe(true);
+    expect(cancelledCalled).toBe(true);
+    expect(store.getActivity(cancelTask.id)?.status).toBe("cancelled");
+    expect(store.getActivity(cancelTask.id)?.transcript).toContain("用户取消测试");
+    // 后续重复 close 不得覆盖 cancelled 状态
+    store.closeActivity(cancelTask.id, { status: "failed", exitCode: 130 });
+    expect(store.getActivity(cancelTask.id)?.status).toBe("cancelled");
+
     // 列表排序：活跃会话置顶
     const list = store.listHostActivities("host-1");
-    expect(list.total).toBe(2);
+    expect(list.total).toBe(3);
     expect(list.activeCount).toBe(1);
     expect(list.items[0].id).toBe(keepalive.id);
     expect(list.items[0].status).toBe("active");
-    expect(list.items[1].id).toBe(install.id);
-    expect(list.items[1].status).toBe("completed");
 
-    // 分类筛选
-    const installOnly = store.listHostActivities("host-1", { category: "software_install" });
-    expect(installOnly.items).toHaveLength(1);
-    expect(installOnly.items[0].reason).toBe("安装 Mihomo (Clash)");
+    // 按模块分类筛选 + 元数据检索
+    const softwareOnly = store.listHostActivities("host-1", { category: "software" });
+    expect(softwareOnly.items).toHaveLength(2);
+    const nginxSearch = store.listHostActivities("host-1", { search: "重载配置" });
+    expect(nginxSearch.items).toHaveLength(1);
+    expect(nginxSearch.items[0].metadata).toMatchObject({
+      adapter: "Debian",
+      packageName: "Nginx",
+      action: "特殊操作",
+      extraAction: "重载配置",
+    });
 
     // 清空历史仅删除已结束会话，保留活跃会话
     const deleted = store.clearHostHistory("host-1");
-    expect(deleted).toBe(1);
+    expect(deleted).toBe(2);
     const afterClear = store.listHostActivities("host-1");
     expect(afterClear.total).toBe(1);
     expect(afterClear.items[0].id).toBe(keepalive.id);

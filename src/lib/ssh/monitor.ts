@@ -255,8 +255,10 @@ export class SshHostMonitor {
 
         const execResult = await sshExecutor.exec(record.id, TELEMETRY_PROBE_SCRIPT, {
           meta: {
-            category: "host_keepalive",
+            category: "host",
+            kind: "session",
             reason: forceReconnect ? "手动刷新状态探活" : "定时保活探活",
+            metadata: { action: "保活探活" },
             appendToActivityId: keepaliveActivityId,
           },
         });

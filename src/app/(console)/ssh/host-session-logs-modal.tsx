@@ -20,37 +20,90 @@ type HostSessionLogsModalProps = {
 };
 
 const CATEGORY_LABELS: Record<SshActivityCategory, string> = {
-  host_keepalive: "长连接探活",
-  terminal_manual: "手动终端",
-  terminal_ai: "AI 终端",
-  software_probe: "软件探测",
-  software_install: "应用安装",
-  software_upgrade: "应用升级",
-  software_uninstall: "应用卸载",
-  software_action: "软件维护",
-  mesh_ops: "组网操作",
-  proxy_ops: "透明代理",
-  service_ops: "服务网关",
-  log_audit: "日志审计",
-  tcp_tunnel: "内网转发",
-  file_transfer: "文件传输",
-  connection_test: "连接测试",
-  other: "其他任务",
+  host: "主机管理",
+  terminal: "交互终端",
+  files: "文件管理",
+  software: "软件包管理",
+  mesh: "组网管理",
+  proxy: "透明代理",
+  services: "服务管理",
+  tunnel: "内网转发",
+  other: "其他",
 };
 
 const FILTER_TABS: Array<{ id: SshActivityCategory | "all"; label: string }> = [
   { id: "all", label: "全部" },
-  { id: "host_keepalive", label: "长连接探活" },
-  { id: "terminal_manual", label: "手动终端" },
-  { id: "terminal_ai", label: "AI 终端" },
-  { id: "file_transfer", label: "文件传输" },
-  { id: "software_install", label: "应用安装" },
-  { id: "software_uninstall", label: "应用卸载" },
-  { id: "software_probe", label: "软件探测" },
-  { id: "proxy_ops", label: "透明代理" },
-  { id: "mesh_ops", label: "组网操作" },
-  { id: "service_ops", label: "服务网关" },
+  { id: "software", label: "软件包管理" },
+  { id: "terminal", label: "交互终端" },
+  { id: "files", label: "文件管理" },
+  { id: "host", label: "主机管理" },
+  { id: "proxy", label: "透明代理" },
+  { id: "mesh", label: "组网管理" },
+  { id: "services", label: "服务管理" },
+  { id: "tunnel", label: "内网转发" },
 ];
+
+type MetaPill = { label: string; cls: string; title?: string };
+
+function buildMetadataPills(item: SshActivitySummary): MetaPill[] {
+  const pills: MetaPill[] = [];
+  const meta = item.metadata;
+
+  if (meta?.adapter) {
+    pills.push({
+      label: meta.adapter,
+      cls: "bg-indigo-500/15 text-indigo-700 dark:text-indigo-300",
+      title: `系统适配器: ${meta.adapter}`,
+    });
+  }
+  if (meta?.packageName) {
+    pills.push({
+      label: meta.packageName,
+      cls: "bg-sky-500/15 text-sky-700 dark:text-sky-300",
+      title: `软件包: ${meta.packageName}`,
+    });
+  }
+  if (meta?.extraAction) {
+    pills.push({
+      label: meta.action ? `${meta.action} · ${meta.extraAction}` : meta.extraAction,
+      cls: "bg-teal-500/15 text-teal-700 dark:text-teal-300",
+    });
+  } else if (meta?.action) {
+    pills.push({
+      label: meta.action,
+      cls: "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300",
+    });
+  }
+  if (meta?.transport) {
+    pills.push({
+      label: meta.transport.toUpperCase(),
+      cls: "bg-cyan-500/15 text-cyan-700 dark:text-cyan-300",
+      title: `传输通道: ${meta.transport}`,
+    });
+  }
+  if (meta?.target) {
+    pills.push({
+      label: meta.target,
+      cls: "bg-slate-500/15 text-slate-700 dark:text-slate-300",
+      title: `目标: ${meta.target}`,
+    });
+  }
+  if (item.proxyUrl) {
+    pills.push({
+      label: "PROXY",
+      cls: "bg-violet-500/15 text-violet-700 dark:text-violet-300",
+      title: `代理: ${item.proxyUrl}`,
+    });
+  }
+  if (item.asRoot) {
+    pills.push({
+      label: "root",
+      cls: "bg-rose-500/12 text-rose-700 dark:text-rose-300",
+      title: "以 root / sudo 提权执行",
+    });
+  }
+  return pills;
+}
 
 function formatBytes(bytes: number): string {
   if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
@@ -86,9 +139,11 @@ function statusBadgeMeta(status: SshActivityStatus): { label: string; cls: strin
     case "active":
       return { label: "活跃中", cls: "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300" };
     case "completed":
-      return { label: "已完成", cls: "bg-sky-500/15 text-sky-700 dark:text-sky-300" };
+      return { label: "成功", cls: "bg-sky-500/15 text-sky-700 dark:text-sky-300" };
     case "failed":
       return { label: "失败", cls: "bg-rose-500/15 text-rose-700 dark:text-rose-300" };
+    case "cancelled":
+      return { label: "已终止", cls: "bg-amber-500/18 text-amber-700 dark:text-amber-300" };
     case "closed":
       return { label: "已关闭", cls: "bg-slate-500/15 text-slate-700 dark:text-slate-300" };
   }
@@ -103,6 +158,7 @@ export function HostSessionLogsModal({ host, onClose }: HostSessionLogsModalProp
   const [onlyActive, setOnlyActive] = useState(false);
   const [search, setSearch] = useState("");
   const [clearing, setClearing] = useState(false);
+  const [cancellingId, setCancellingId] = useState<string | null>(null);
 
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [detail, setDetail] = useState<SshActivityDetail | null>(null);
@@ -263,6 +319,34 @@ export function HostSessionLogsModal({ host, onClose }: HostSessionLogsModalProp
     }
   }
 
+  async function handleCancelActivity(target: SshActivitySummary) {
+    if (!host || cancellingId) return;
+    const label = target.kind === "task" ? "任务" : "会话";
+    if (!window.confirm(`确定要提前强制终止该${label}「${target.reason}」吗？`)) {
+      return;
+    }
+    setCancellingId(target.id);
+    try {
+      const res = await fetch(`/api/ssh/hosts/${host.id}/activities/${target.id}/cancel`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      const data = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        activity?: SshActivityDetail;
+      } | null;
+      if (data?.activity && selectedId === target.id) {
+        setDetail(data.activity);
+        setTranscript(data.activity.transcript);
+        setLiveConnected(false);
+      }
+      await fetchList();
+    } finally {
+      setCancellingId(null);
+    }
+  }
+
   return (
     <DraggableGlassDialog
       open={Boolean(host)}
@@ -319,7 +403,7 @@ export function HostSessionLogsModal({ host, onClose }: HostSessionLogsModalProp
                 type="text"
                 size="sm"
                 className="w-full! min-w-0 text-xs"
-                placeholder="搜索原因或命令…"
+                placeholder="搜索原因、软件包或命令…"
                 value={search}
                 onValueChange={setSearch}
                 clearable={false}
@@ -345,6 +429,7 @@ export function HostSessionLogsModal({ host, onClose }: HostSessionLogsModalProp
               items.map((item) => {
                 const selected = item.id === selectedId;
                 const badge = statusBadgeMeta(item.status);
+                const metaPills = buildMetadataPills(item);
                 return (
                   <button
                     key={item.id}
@@ -356,22 +441,23 @@ export function HostSessionLogsModal({ host, onClose }: HostSessionLogsModalProp
                         : "border-transparent bg-white/70 hover:bg-white dark:bg-white/[0.04] dark:hover:bg-white/[0.08]"
                     }`}
                   >
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex min-w-0 items-center gap-1.5">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex min-w-0 flex-wrap items-center gap-1">
                         {item.status === "active" ? (
                           <span className="size-2 shrink-0 animate-pulse rounded-full bg-emerald-500" />
                         ) : null}
                         <span className="rounded-md bg-black/[0.06] px-1.5 py-0.5 text-[10px] font-medium dark:bg-white/10">
                           {CATEGORY_LABELS[item.category] ?? item.category}
                         </span>
-                        {item.proxyUrl ? (
+                        {metaPills.map((pill) => (
                           <span
-                            title={`代理: ${item.proxyUrl}`}
-                            className="rounded-md bg-violet-500/15 px-1.5 py-0.5 text-[10px] font-medium text-violet-700 dark:text-violet-300"
+                            key={`${pill.label}-${pill.cls}`}
+                            title={pill.title}
+                            className={`max-w-[120px] truncate rounded-md px-1.5 py-0.5 text-[10px] font-medium ${pill.cls}`}
                           >
-                            PROXY
+                            {pill.label}
                           </span>
-                        ) : null}
+                        ))}
                       </div>
                       <span
                         className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-medium ${badge.cls}`}
@@ -416,11 +502,23 @@ export function HostSessionLogsModal({ host, onClose }: HostSessionLogsModalProp
                         </span>
                       )}
                     </div>
-                    <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono text-[10px] text-slate-400">
-                      <span>类型: {CATEGORY_LABELS[detail.category] ?? detail.category}</span>
+                    <div className="mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-1 font-mono text-[10px] text-slate-400">
+                      <span>模块: {CATEGORY_LABELS[detail.category] ?? detail.category}</span>
+                      <span>性质: {detail.kind === "task" ? "任务" : "持久会话"}</span>
                       <span>开始: {formatTime(detail.startedAt)}</span>
                       {detail.exitCode !== undefined && detail.exitCode !== null ? (
                         <span>exit={detail.exitCode}</span>
+                      ) : null}
+                      {detail.metadata?.adapter ? (
+                        <span className="text-indigo-300">适配器: {detail.metadata.adapter}</span>
+                      ) : null}
+                      {detail.metadata?.packageName ? (
+                        <span className="text-sky-300">软件包: {detail.metadata.packageName}</span>
+                      ) : null}
+                      {detail.metadata?.filePath ? (
+                        <span className="truncate text-cyan-300">
+                          路径: {detail.metadata.filePath}
+                        </span>
                       ) : null}
                       {detail.proxyUrl ? (
                         <span className="text-violet-300">代理: {detail.proxyUrl}</span>
@@ -431,6 +529,20 @@ export function HostSessionLogsModal({ host, onClose }: HostSessionLogsModalProp
                   </div>
 
                   <div className="flex shrink-0 items-center gap-1.5">
+                    {detail.status === "active" && detail.cancellable ? (
+                      <button
+                        type="button"
+                        disabled={cancellingId === detail.id}
+                        onClick={() => void handleCancelActivity(detail)}
+                        className="rounded-lg bg-rose-600/90 px-2.5 py-1 text-[11px] font-medium text-white transition hover:bg-rose-500 disabled:opacity-50"
+                      >
+                        {cancellingId === detail.id
+                          ? "终止中…"
+                          : detail.kind === "task"
+                            ? "强制终止任务"
+                            : "断开会话"}
+                      </button>
+                    ) : null}
                     <button
                       type="button"
                       onClick={() => setAutoFollow((v) => !v)}

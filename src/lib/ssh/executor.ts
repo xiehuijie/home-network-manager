@@ -79,10 +79,12 @@ export class SshExecutor {
         hostId: record.id,
         hostName: record.name,
         category: meta.category,
+        kind: meta.kind ?? "task",
         reason: meta.reason,
         commandPreview: preview,
         asRoot: Boolean(options?.asRoot || command.includes("sudo -n sh -c '")),
         proxyUrl: appliedProxyUrl,
+        metadata: meta.metadata,
         initialTranscript: `${header}\n`,
       });
       ownedActivityId = act.id;
@@ -184,29 +186,72 @@ export class SshExecutor {
       hostId: record.id,
       hostName: record.name,
       category: meta.category,
+      kind: meta.kind ?? "task",
       reason: meta.reason,
       commandPreview: preview,
       asRoot: Boolean(options?.asRoot || command.includes("sudo -n sh -c '")),
       proxyUrl: appliedProxyUrl,
+      metadata: meta.metadata,
       initialTranscript: `${header}\n`,
     });
 
     const signal = options?.signal;
+    let userCancelled = false;
+    let activeStream: ClientChannel | null = null;
+
+    const killActiveStream = () => {
+      const ch = activeStream;
+      if (!ch) return;
+      try {
+        ch.signal("TERM");
+      } catch {
+        // ignore
+      }
+      try {
+        ch.close();
+      } catch {
+        // ignore
+      }
+      try {
+        ch.destroy();
+      } catch {
+        // ignore
+      }
+    };
+
+    sshActivityStore.registerCancelHandler(act.id, () => {
+      userCancelled = true;
+      killActiveStream();
+    });
 
     const execOnce = (client: Client) =>
       new Promise<{ code: number | null }>((resolve, reject) => {
+        if (userCancelled) {
+          resolve({ code: 130 });
+          return;
+        }
         client.exec(wrappedCommand, (err, stream) => {
           if (err) {
             reject(err);
             return;
           }
+          activeStream = stream;
+          if (userCancelled) {
+            killActiveStream();
+          }
 
           const onAbort = () => {
-            try {
-              stream.close();
-            } catch {
-              // ignore
-            }
+            userCancelled = true;
+            killActiveStream();
+            sshActivityStore.appendTranscript(
+              act.id,
+              `\n[${formatTime()}] [手动终止] 任务已被用户强制终止\n`,
+            );
+            sshActivityStore.closeActivity(act.id, {
+              status: "cancelled",
+              exitCode: 130,
+              error: "任务已被用户手动终止",
+            });
           };
           signal?.addEventListener("abort", onAbort, { once: true });
 
@@ -219,6 +264,9 @@ export class SshExecutor {
           stream.on("data", forwardChunk);
           stream.stderr.on("data", forwardChunk);
           stream.on("close", (code: number | null) => {
+            if (activeStream === stream) {
+              activeStream = null;
+            }
             signal?.removeEventListener("abort", onAbort);
             resolve({ code });
           });
@@ -231,6 +279,9 @@ export class SshExecutor {
         try {
           return await execOnce(usedClient);
         } catch {
+          if (userCancelled) {
+            return { code: 130 };
+          }
           sshConnectionPool.invalidateClientIfSame(hostId, usedClient);
           const retryClient = await sshConnectionPool.ensureClient(record);
           return execOnce(retryClient);
@@ -238,6 +289,10 @@ export class SshExecutor {
       });
 
       const durationMs = Date.now() - startedMs;
+      if (userCancelled) {
+        onChunk("\n[已终止] 该 SSH 任务已被用户在会话日志中强制终止。\n");
+        return { code: result.code ?? 130 };
+      }
       sshActivityStore.appendTranscript(
         act.id,
         `\n[${formatTime()}] <<< 结束 (exit=${result.code ?? 0}, ${durationMs}ms)\n`,
@@ -248,6 +303,10 @@ export class SshExecutor {
       });
       return result;
     } catch (error) {
+      if (userCancelled) {
+        onChunk("\n[已终止] 该 SSH 任务已被用户在会话日志中强制终止。\n");
+        return { code: 130 };
+      }
       const message = error instanceof Error ? error.message : String(error);
       sshActivityStore.appendTranscript(act.id, `\n[${formatTime()}] [ERROR] ${message}\n`);
       sshActivityStore.closeActivity(act.id, {
@@ -281,16 +340,26 @@ export class SshExecutor {
       });
 
     const meta: SshExecutionMeta = options?.meta ?? {
-      category: "tcp_tunnel",
+      category: "tunnel",
+      kind: "session",
       reason: `内网服务 TCP 转发 → ${dstHost}:${dstPort}`,
+      metadata: {
+        action: "TCP 转发",
+        target: `${dstHost}:${dstPort}`,
+      },
     };
 
     const act = sshActivityStore.openActivity({
       hostId: record.id,
       hostName: record.name,
       category: meta.category,
+      kind: meta.kind ?? "session",
       reason: meta.reason,
       commandPreview: `forwardOut ${dstHost}:${dstPort}`,
+      metadata: meta.metadata ?? {
+        action: "TCP 转发",
+        target: `${dstHost}:${dstPort}`,
+      },
       initialTranscript: `[${formatTime()}] 开启 TCP 转发通道 → ${dstHost}:${dstPort}\n`,
     });
 
@@ -304,6 +373,15 @@ export class SshExecutor {
         const freshClient = await sshConnectionPool.ensureClient(record);
         channel = await forwardOnce(freshClient);
       }
+
+      sshActivityStore.registerCancelHandler(act.id, () => {
+        try {
+          channel.close();
+          channel.destroy();
+        } catch {
+          // ignore
+        }
+      });
 
       let bytesRx = 0;
       channel.on("data", (buf: Buffer) => {

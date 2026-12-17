@@ -10,36 +10,67 @@ export type SshHostProxyConfig = {
   noProxy?: string;
 };
 
+/**
+ * 按控制台业务模块划分的 SSH 会话/任务分类：
+ * - host: 主机管理（保活长连接、连接测试、SSH 登录日志审计）
+ * - terminal: 交互终端（手动终端、AI 终端）
+ * - files: 文件管理（SFTP/Exec 上传、下载、在线编辑、目录操作）
+ * - software: 软件包管理（适配校验、软件探测、安装/升级/卸载、软件特殊操作、系统维护）
+ * - mesh: 组网管理（WireGuard 配置下发、差分比对、连通性测试）
+ * - proxy: 透明代理（Mihomo 配置下发、差分比对、服务控制）
+ * - services: 服务管理（Nginx 网关下发、差分比对、SSL 证书、流量采集）
+ * - tunnel: 内网转发（Web 面板 / TCP 端口转发隧道）
+ * - other: 其他
+ */
 export type SshActivityCategory =
-  | "host_keepalive"
-  | "terminal_manual"
-  | "terminal_ai"
-  | "software_probe"
-  | "software_install"
-  | "software_upgrade"
-  | "software_uninstall"
-  | "software_action"
-  | "mesh_ops"
-  | "proxy_ops"
-  | "service_ops"
-  | "log_audit"
-  | "tcp_tunnel"
-  | "file_transfer"
-  | "connection_test"
+  | "host"
+  | "terminal"
+  | "files"
+  | "software"
+  | "mesh"
+  | "proxy"
+  | "services"
+  | "tunnel"
   | "other";
 
-export type SshActivityStatus = "active" | "completed" | "failed" | "closed";
+export type SshActivityKind = "task" | "session";
+
+export type SshActivityStatus = "active" | "completed" | "failed" | "cancelled" | "closed";
+
+export type SshActivityMetadata = {
+  /** 具体动作或子类型（如：安装、卸载、特殊操作、配置下发、差分比对、上传、AI 终端、保活长连接） */
+  action?: string;
+  /** 软件包管理：系统适配器（如 Debian、OpenWrt） */
+  adapter?: string;
+  /** 软件包管理：软件包名称（如 Mihomo、Nginx、WireGuard） */
+  packageName?: string;
+  /** 软件包管理：特殊操作名称 */
+  extraAction?: string;
+  /** 交互终端：模式 */
+  terminalMode?: "manual" | "ai";
+  /** 文件管理：传输通道与路径 */
+  transport?: "sftp" | "exec";
+  filePath?: string;
+  /** 内网转发 / 远程目标 */
+  target?: string;
+  /** 其他补充标签 */
+  tags?: string[];
+};
 
 export type SshActivitySummary = {
   id: string;
   hostId: string;
   hostName: string;
   category: SshActivityCategory;
+  kind: SshActivityKind;
   reason: string;
   commandPreview?: string;
   asRoot: boolean;
   proxyUrl?: string;
+  metadata?: SshActivityMetadata;
   status: SshActivityStatus;
+  /** 当前活跃会话/任务是否支持从后台日志页提前强制终止 */
+  cancellable?: boolean;
   exitCode?: number | null;
   error?: string;
   transcriptBytes: number;
@@ -56,6 +87,8 @@ export type SshActivityDetail = SshActivitySummary & {
 export type SshExecutionMeta = {
   category: SshActivityCategory;
   reason: string;
+  kind?: SshActivityKind;
+  metadata?: SshActivityMetadata;
   /** 若提供，则将本次命令往来追加到已存在的活跃会话（例如长连接保活探活会话） */
   appendToActivityId?: string;
   refId?: string;

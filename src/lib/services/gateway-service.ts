@@ -182,8 +182,10 @@ export async function previewServicesDeployDiff(hostIds?: string[]): Promise<Con
     targets.map((hostId) => {
       const hostName = getSshHostRecord(hostId)?.name ?? hostId;
       return inspectHostConfigDiff(hostId, hostName, planned, {
-        category: "service_ops",
+        category: "services",
+        kind: "task",
         reason: `预览 Nginx 服务配置差分 (${hostName})`,
+        metadata: { action: "差分比对" },
       });
     }),
   );
@@ -266,8 +268,10 @@ export async function deployServicesToGateways(
       try {
         let collected = "";
         const deployMeta = {
-          category: "service_ops" as const,
+          category: "services" as const,
+          kind: "task" as const,
           reason: `下发 Nginx 反代与转发网关配置 (${hostName})`,
+          metadata: { action: "配置下发" },
         };
         const res = onLog
           ? await sshHostMonitor.runCommandStreamOnHost(
@@ -347,8 +351,10 @@ async function fetchIncrementalLogLines(
   ].join("\n");
 
   const res = await sshHostMonitor.runCommandOnHost(hostId, runAsRootScript(script), {
-    category: "service_ops",
+    category: "services",
+    kind: "task",
     reason: `采集 Nginx 网关流量访问日志 (${logKind})`,
+    metadata: { action: "流量采集", target: logKind },
   });
   if (res.stdout.includes("__NO_FILE__")) {
     return [];
@@ -578,8 +584,10 @@ export async function verifyNginxNodes(
       const hostName = getSshHostRecord(hostId)?.name ?? hostId;
       try {
         const res = await sshHostMonitor.runCommandOnHost(hostId, runAsRootScript(probeScript), {
-          category: "service_ops",
+          category: "services",
+          kind: "task",
           reason: "校验 Nginx 服务节点版本与模块能力",
+          metadata: { action: "环境校验" },
         });
         return [hostId, parseNginxCapabilityProbeOutput(res.stdout, hostId, hostName)];
       } catch (err) {

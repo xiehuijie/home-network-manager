@@ -75,8 +75,10 @@ async function probeSingleNodeCapability(
 
   try {
     const res = await sshHostMonitor.runCommandOnHost(hostId, script, {
-      category: "mesh_ops",
+      category: "mesh",
+      kind: "task",
       reason: "校验 Mesh 节点 WireGuard 环境与能力",
+      metadata: { action: "环境校验" },
     });
     let canElevate = false;
     let wgInstalled = false;
@@ -273,8 +275,10 @@ async function deploySingleNode(
 
   try {
     const res = await sshHostMonitor.runCommandOnHost(node.hostId, runAsRootScript(rootScript), {
-      category: "mesh_ops",
+      category: "mesh",
+      kind: "task",
       reason: `下发 Mesh WireGuard 配置 (${node.name})`,
+      metadata: { action: "配置下发" },
     });
     const combinedLog = [res.stdout, res.stderr].filter(Boolean).join("\n").trim();
     const ok = res.code === 0;
@@ -369,8 +373,10 @@ export async function previewMeshDeployDiff(hostIds?: string[]): Promise<ConfigD
       });
 
       return inspectHostConfigDiff(node.hostId, node.name, planned, {
-        category: "mesh_ops",
+        category: "mesh",
+        kind: "task",
         reason: `预览组网配置差分 (${node.name})`,
+        metadata: { action: "差分比对" },
       });
     }),
   );
@@ -505,8 +511,10 @@ export async function testMeshConnectivity(): Promise<MeshWorkspaceState> {
           node.hostId,
           runAsRootScript(`wg show ${iface} dump`),
           {
-            category: "mesh_ops",
+            category: "mesh",
+            kind: "task",
             reason: `采集 Mesh 隧道握手状态 (${iface})`,
+            metadata: { action: "状态采集", target: iface },
           },
         );
         if (res.code !== 0) {
@@ -564,8 +572,10 @@ export async function testMeshConnectivity(): Promise<MeshWorkspaceState> {
                 from.hostId,
                 `LC_ALL=C ping -c 2 -W 2 ${target.ip}`,
                 {
-                  category: "mesh_ops",
+                  category: "mesh",
+                  kind: "task",
                   reason: `Mesh 互联互通测试 (${from.name} → ${target.ip})`,
+                  metadata: { action: "连通性测试", target: target.ip },
                 },
               );
               const { latencyMs, packetLoss } = parsePingLatency(`${res.stdout}\n${res.stderr}`);

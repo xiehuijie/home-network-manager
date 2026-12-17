@@ -129,14 +129,25 @@ export class SshFileTransferService {
     return record;
   }
 
-  private openAudit(record: SshHostRecord, reason: string, commandPreview: string, asRoot = false) {
+  private openAudit(
+    record: SshHostRecord,
+    reason: string,
+    commandPreview: string,
+    options?: { asRoot?: boolean; action?: string; filePath?: string; transport?: "sftp" | "exec" },
+  ) {
     const act = sshActivityStore.openActivity({
       hostId: record.id,
       hostName: record.name,
-      category: "file_transfer",
+      category: "files",
+      kind: "task",
       reason,
       commandPreview,
-      asRoot,
+      asRoot: Boolean(options?.asRoot),
+      metadata: {
+        action: options?.action,
+        filePath: options?.filePath,
+        transport: options?.transport,
+      },
       initialTranscript: `[${formatTime()}] === ${reason} ===\n${commandPreview}\n`,
     });
     return act.id;
@@ -690,7 +701,7 @@ export class SshFileTransferService {
       record,
       reason,
       `write ${remotePath} (${buffer.length} bytes, sha256=${sha256.slice(0, 12)}…)`,
-      Boolean(options?.asRoot),
+      { asRoot: Boolean(options?.asRoot), action: "写入文件", filePath: remotePath },
     );
 
     try {
@@ -818,6 +829,7 @@ export class SshFileTransferService {
       record,
       `下载文件 ${resolvedPath}`,
       `download ${resolvedPath}`,
+      { action: "下载", filePath: resolvedPath, transport: sftp ? "sftp" : "exec" },
     );
 
     if (sftp) {
@@ -926,12 +938,11 @@ export class SshFileTransferService {
   ): Promise<RemoteFileUploadResult> {
     const record = this.requireHost(hostId);
     const reason = options?.reason ?? `上传文件 ${remotePath}`;
-    const activityId = this.openAudit(
-      record,
-      reason,
-      `upload -> ${remotePath}`,
-      Boolean(options?.asRoot),
-    );
+    const activityId = this.openAudit(record, reason, `upload -> ${remotePath}`, {
+      asRoot: Boolean(options?.asRoot),
+      action: "上传",
+      filePath: remotePath,
+    });
 
     const hash = createHash("sha256");
     let totalBytes = 0;
@@ -1077,7 +1088,10 @@ export class SshFileTransferService {
 
   async mkdir(hostId: string, remotePath: string): Promise<{ path: string }> {
     const record = this.requireHost(hostId);
-    const activityId = this.openAudit(record, `新建目录 ${remotePath}`, `mkdir ${remotePath}`);
+    const activityId = this.openAudit(record, `新建目录 ${remotePath}`, `mkdir ${remotePath}`, {
+      action: "新建目录",
+      filePath: remotePath,
+    });
     try {
       const resolved = await this.withConnection(record, async (client, sftp) => {
         const { resolvedPath } = await this.resolveTargetPath(client, sftp, remotePath);
@@ -1133,6 +1147,7 @@ export class SshFileTransferService {
       record,
       `重命名/移动 ${oldPath} -> ${newPath}`,
       `mv ${oldPath} ${newPath}`,
+      { action: "重命名", filePath: newPath },
     );
     try {
       const result = await this.withConnection(record, async (client, sftp) => {
@@ -1193,6 +1208,7 @@ export class SshFileTransferService {
       record,
       `删除 ${remotePath}`,
       `rm${options?.recursive ? " -rf" : ""} ${remotePath}`,
+      { action: "删除", filePath: remotePath },
     );
     try {
       const deletedPath = await this.withConnection(record, async (client, sftp) => {
@@ -1283,6 +1299,7 @@ export class SshFileTransferService {
       record,
       `修改权限 ${oct} ${remotePath}`,
       `chmod ${oct} ${remotePath}`,
+      { action: "修改权限", filePath: remotePath },
     );
     try {
       const resolved = await this.withConnection(record, async (client, sftp) => {

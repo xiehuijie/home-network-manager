@@ -132,10 +132,17 @@ export class SshConnectionPool {
       const activity = sshActivityStore.openActivity({
         hostId: record.id,
         hostName: record.name,
-        category: "host_keepalive",
+        category: "host",
+        kind: "session",
         reason: `后台长连接与保活通道 (${record.username}@${record.host}:${record.port})`,
         proxyUrl: effectiveProxy?.url,
+        metadata: {
+          action: "保活长连接",
+        },
         initialTranscript: `${header}\n`,
+        onCancel: () => {
+          this.invalidateHost(record.id, "用户手动断开后台保活长连接");
+        },
       });
       entry.keepaliveActivityId = activity.id;
 

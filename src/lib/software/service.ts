@@ -181,8 +181,13 @@ export class HostSoftwareService {
     const ctx =
       ctxOverride ??
       createSshExecutionContext(hostId, {
-        category: "software_probe",
+        category: "software",
+        kind: "task",
         reason: "校验主机系统适配器与环境",
+        metadata: {
+          action: "适配器校验",
+          adapter: options.adapterId,
+        },
       });
     const detection = await detectHostSystemAdapters(ctx);
 
@@ -249,13 +254,22 @@ export class HostSoftwareService {
       }
     }
 
+    const targetSoftwareName = options.softwareId
+      ? (adapter.getSoftware(options.softwareId)?.meta.name ?? options.softwareId)
+      : undefined;
     const ctx =
       ctxOverride ??
       createSshExecutionContext(hostId, {
-        category: "software_probe",
+        category: "software",
+        kind: "task",
         reason: options.softwareId
-          ? `探测软件状态 (${options.softwareId})`
+          ? `探测软件状态 (${targetSoftwareName})`
           : "刷新主机预置软件与系统更新状态",
+        metadata: {
+          action: "状态探测",
+          adapter: adapter.label,
+          packageName: targetSoftwareName,
+        },
       });
 
     const task = (async (): Promise<HostSoftwareState> => {
@@ -352,14 +366,6 @@ export class HostSoftwareService {
     const cachedSnapshot = current.software.find((s) => s.id === software.meta.id);
     const unitOverride = cachedSnapshot?.service.unit;
 
-    const actionCategory =
-      action === "install"
-        ? "software_install"
-        : action === "upgrade"
-          ? "software_upgrade"
-          : action === "uninstall"
-            ? "software_uninstall"
-            : "software_action";
     const actionLabelMap: Record<SoftwareActionKind, string> = {
       install: "安装",
       upgrade: "升级",
@@ -373,8 +379,14 @@ export class HostSoftwareService {
     const ctx =
       ctxOverride ??
       createSshExecutionContext(hostId, {
-        category: actionCategory,
+        category: "software",
+        kind: "task",
         reason: `${actionLabelMap[action]} ${software.meta.name}`,
+        metadata: {
+          action: actionLabelMap[action],
+          adapter: adapter.label,
+          packageName: software.meta.name,
+        },
       });
     const result = await software.executeAction(ctx, action, onChunk, signal, unitOverride);
 
@@ -412,11 +424,21 @@ export class HostSoftwareService {
       throw new Error(`系统适配器「${adapter.label}」未注册软件：${softwareId}`);
     }
 
+    const cachedSnap = current.software.find((s) => s.id === software.meta.id);
+    const extraMeta = cachedSnap?.extraActions?.find((a) => a.id === extraActionId);
+    const extraLabel = extraMeta?.label ?? extraActionId;
     const ctx =
       ctxOverride ??
       createSshExecutionContext(hostId, {
-        category: "software_action",
-        reason: `执行软件扩展操作 ${software.meta.name} (${extraActionId})`,
+        category: "software",
+        kind: "task",
+        reason: `执行软件特殊操作：${software.meta.name} · ${extraLabel}`,
+        metadata: {
+          action: "特殊操作",
+          adapter: adapter.label,
+          packageName: software.meta.name,
+          extraAction: extraLabel,
+        },
       });
     const result = await software.executeExtraAction(ctx, extraActionId, onChunk, signal);
 
@@ -447,11 +469,19 @@ export class HostSoftwareService {
     }
 
     const adapter = getSystemAdapter(current.adapterId);
+    const sysActionMeta = adapter.getSystemActions().find((a) => a.id === actionId);
+    const sysActionLabel = sysActionMeta?.label ?? actionId;
     const ctx =
       ctxOverride ??
       createSshExecutionContext(hostId, {
-        category: "software_action",
-        reason: `执行系统维护操作 (${actionId})`,
+        category: "software",
+        kind: "task",
+        reason: `执行系统维护操作：${sysActionLabel}`,
+        metadata: {
+          action: "系统维护",
+          adapter: adapter.label,
+          extraAction: sysActionLabel,
+        },
       });
     const result = await adapter.runSystemAction(ctx, actionId, onChunk, signal);
 
@@ -486,8 +516,14 @@ export class HostSoftwareService {
     const ctx =
       ctxOverride ??
       createSshExecutionContext(hostId, {
-        category: "software_upgrade",
+        category: "software",
+        kind: "task",
         reason: `升级系统软件包 ${packageName}`,
+        metadata: {
+          action: "系统包升级",
+          adapter: adapter.label,
+          packageName,
+        },
       });
     const result = await adapter.upgradeSystemPackage(ctx, packageName, onChunk, signal);
 

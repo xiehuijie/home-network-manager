@@ -146,8 +146,10 @@ export async function verifyProxyNodes(hostIds?: string[]): Promise<{
       const hostName = getSshHostRecord(hostId)?.name ?? hostId;
       try {
         const res = await sshHostMonitor.runCommandOnHost(hostId, runAsRootScript(probeScript), {
-          category: "proxy_ops",
+          category: "proxy",
+          kind: "task",
           reason: "探测透明代理节点 Mihomo 状态与环境",
+          metadata: { action: "状态探测" },
         });
         return [hostId, parseProxyCapabilityProbeOutput(res.stdout, hostId, hostName)];
       } catch (err) {
@@ -253,8 +255,10 @@ export async function previewProxyDeployDiff(hostIds?: string[]): Promise<Config
     targetIds.map((hostId) => {
       const hostName = getSshHostRecord(hostId)?.name ?? hostId;
       return inspectHostConfigDiff(hostId, hostName, planned, {
-        category: "proxy_ops",
+        category: "proxy",
+        kind: "task",
         reason: `预览透明代理配置差分 (${hostName})`,
+        metadata: { action: "差分比对" },
       });
     }),
   );
@@ -427,8 +431,10 @@ export async function deployTransparentProxyToNodes(
       try {
         let collected = "";
         const deployMeta = {
-          category: "proxy_ops" as const,
+          category: "proxy" as const,
+          kind: "task" as const,
           reason: `下发透明代理 Mihomo 配置 (${hostName})`,
+          metadata: { action: "配置下发" },
         };
         const res = onLog
           ? await sshHostMonitor.runCommandStreamOnHost(
@@ -493,8 +499,10 @@ export async function controlMihomoServiceOnNode(
 ): Promise<TransparentProxyWorkspaceState> {
   const script = `systemctl ${action} ${MIHOMO_SERVICE_NAME}`;
   const res = await sshHostMonitor.runCommandOnHost(hostId, runAsRootScript(script), {
-    category: "proxy_ops",
+    category: "proxy",
+    kind: "task",
     reason: `透明代理服务控制 (systemctl ${action} ${MIHOMO_SERVICE_NAME})`,
+    metadata: { action: `服务${action}` },
   });
   if (res.code !== 0) {
     throw new Error(res.stderr.trim() || `执行 systemctl ${action} 失败`);

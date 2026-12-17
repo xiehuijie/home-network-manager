@@ -156,8 +156,10 @@ export function createSshExecutionContext(
   meta?: SshExecutionMeta,
 ): HostExecutionContext {
   const effectiveMeta: SshExecutionMeta = meta ?? {
-    category: "software_probe",
+    category: "software",
+    kind: "task",
     reason: "软件管理远程执行",
+    metadata: { action: "软件探测" },
   };
   return {
     hostId,

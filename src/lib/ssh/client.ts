@@ -302,10 +302,14 @@ export async function testSshHostConnection(
       ? sshActivityStore.openActivity({
           hostId: record.id,
           hostName: record.name || record.host,
-          category: "connection_test",
+          category: "host",
+          kind: "task",
           reason: `SSH 连接测试 (${record.username}@${record.host}:${record.port})`,
           commandPreview: "uname -srm 2>/dev/null || hostname",
           proxyUrl: appliedProxyUrl,
+          metadata: {
+            action: "连接测试",
+          },
           initialTranscript: `[连接测试] ${record.username}@${record.host}:${record.port}${
             appliedProxyUrl ? ` [代理: ${appliedProxyUrl}]` : ""
           }\n`,

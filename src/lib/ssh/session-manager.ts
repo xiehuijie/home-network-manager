@@ -216,17 +216,25 @@ class SshTerminalSessionManager {
     const activity = sshActivityStore.openActivity({
       hostId: record.id,
       hostName: record.name,
-      category: mode === "ai-terminal" ? "terminal_ai" : "terminal_manual",
+      category: "terminal",
+      kind: "session",
       reason:
         mode === "ai-terminal"
           ? `AI 终端会话 (${record.username}@${record.host}:${record.port})`
           : `用户手动打开终端 (${record.username}@${record.host}:${record.port})`,
       proxyUrl: proxyInit?.proxyUrl,
+      metadata: {
+        action: mode === "ai-terminal" ? "AI 终端" : "手动终端",
+        terminalMode: mode === "ai-terminal" ? "ai" : "manual",
+      },
       initialTranscript: [
         `[${new Date().toLocaleTimeString("zh-CN", { hour12: false })}] === ${mode === "ai-terminal" ? "AI 终端" : "手动终端"}会话已建立 ===`,
         proxyInit ? `[代理 Hook] 已自动注入会话代理: ${proxyInit.proxyUrl}` : "[代理 Hook] 未启用",
         "",
       ].join("\n"),
+      onCancel: () => {
+        this.closeSession(id);
+      },
     });
 
     const session: ManagedTerminalSession = {
