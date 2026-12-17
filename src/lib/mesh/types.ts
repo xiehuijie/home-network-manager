@@ -1,3 +1,14 @@
+export type MeshEndpointType = "ipv4" | "ipv6" | "domain";
+
+export type MeshParsedEndpoint = {
+  /** 归一化后的主机地址（不含方括号和端口） */
+  host: string;
+  /** 地址类型：IPv4 / IPv6 / 域名 */
+  type: MeshEndpointType;
+  /** 若输入中显式指定了端口则记录于此 */
+  port?: number;
+};
+
 export type MeshGlobalConfig = {
   /** WireGuard 接口名，例如 wg0 */
   interfaceName: string;
@@ -28,6 +39,8 @@ export type MeshRoamingConfig = {
   listenPort: number;
   /** 漫游公网接入地址（留空则默认使用漫游 Hub 节点的 Endpoint） */
   endpoint: string;
+  /** 保存时解析并校验后的结构化漫游入口地址 */
+  parsedEndpoint?: MeshParsedEndpoint;
   /** 漫游隧道 MTU，例如 1380 */
   mtu: number;
   /** 客户端 PersistentKeepalive（秒），例如 25 */
@@ -43,8 +56,10 @@ export type MeshNodeConfig = {
   name: string;
   /** 是否为漫游 Hub 主节点（负责接收外网手机/平板等客户端接入） */
   isHub: boolean;
-  /** 节点对外暴露的公网域名或公网 IP（例如 ddns-hz.geek213.cn） */
+  /** 节点对外暴露的公网域名或公网 IP（例如 ddns-hz.geek213.cn 或 IPv6） */
   endpoint: string;
+  /** 保存时解析并校验后的结构化 Endpoint，供 WireGuard 配置模板安全拼接 */
+  parsedEndpoint?: MeshParsedEndpoint;
   /** 可选覆盖全局监听端口 */
   listenPort?: number;
   /** 远端物理网卡名称，例如 ens3 / eth0 */
@@ -123,7 +138,7 @@ export type MeshPingCheckItem = {
   fromName: string;
   toHostId: string;
   toName: string;
-  targetType: "tunnel" | "lan";
+  targetType: "tunnel" | "lan" | "roaming";
   targetIp: string;
   ok: boolean;
   latencyMs?: number;
@@ -140,9 +155,7 @@ export type MeshNodeRuntimePeer = {
   txBytes: number;
 };
 
-export type MeshNodeRuntimeStatus = {
-  hostId: string;
-  nodeName: string;
+export type MeshRoamingInterfaceRuntime = {
   interfaceName: string;
   active: boolean;
   listenPort?: number;
@@ -150,11 +163,52 @@ export type MeshNodeRuntimeStatus = {
   error?: string;
 };
 
+export type MeshNodeRuntimeStatus = {
+  hostId: string;
+  nodeName: string;
+  interfaceName: string;
+  active: boolean;
+  listenPort?: number;
+  peers: MeshNodeRuntimePeer[];
+  /** 若该节点是 Hub 且启用了独立漫游接口（如 wg-roam），记录漫游接口运行态 */
+  roamingInterface?: MeshRoamingInterfaceRuntime;
+  error?: string;
+};
+
+export type MeshRoamingNodeLatency = {
+  fromHostId: string;
+  fromName: string;
+  isHub: boolean;
+  ok: boolean;
+  latencyMs?: number;
+  packetLoss?: string;
+  error?: string;
+};
+
+export type MeshRoamingClientStatus = {
+  clientId: string;
+  name: string;
+  wgAddress: string;
+  routeMode: MeshClientRouteMode;
+  endpoint?: string;
+  latestHandshakeSec?: number;
+  rxBytes: number;
+  txBytes: number;
+  /** WireGuard 握手是否活跃（默认 300 秒内有握手） */
+  handshakeOnline: boolean;
+  /** 是否至少有一台节点能 Ping 通该漫游设备 */
+  reachable: boolean;
+  /** 各站点节点到该漫游设备的 Ping 延迟探测结果 */
+  nodeLatencies: MeshRoamingNodeLatency[];
+};
+
 export type MeshConnectivityReport = {
   testedAt: string;
   overallOk: boolean;
   pings: MeshPingCheckItem[];
   nodes: MeshNodeRuntimeStatus[];
+  /** 各已启用漫游设备的握手状态、流量与各节点到漫游设备的延迟汇总 */
+  roamingClients?: MeshRoamingClientStatus[];
 };
 
 export type MeshRouterRouteHint = {

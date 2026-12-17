@@ -6,6 +6,7 @@ import { getSshHostRecord } from "../ssh/store";
 
 import { stripCidrMask, usesDedicatedRoamingInterface } from "./config-builder";
 import { generateWireGuardKeyPair, generateWireGuardPresharedKey } from "./crypto";
+import { parseMeshEndpoint, tryParseMeshEndpoint } from "./endpoint";
 import type {
   MeshClientConfig,
   MeshClientRouteMode,
@@ -86,6 +87,32 @@ export function readMeshWorkspace(): MeshWorkspaceState {
   }
 }
 
+/**
+ * 清理已被删除的 SSH 主机在组网工作区中的残留节点与能力缓存，避免出现无法取消勾选的幽灵主机。
+ */
+export function pruneOrphanedMeshHosts(validHostIds: Set<string>): MeshWorkspaceState {
+  const state = readMeshWorkspace();
+  const nextNodes = state.nodes.filter((n) => validHostIds.has(n.hostId));
+  const nextCapabilities: Record<string, MeshNodeCapability> = {};
+  let capChanged = false;
+  for (const [hostId, cap] of Object.entries(state.capabilities)) {
+    if (validHostIds.has(hostId)) {
+      nextCapabilities[hostId] = cap;
+    } else {
+      capChanged = true;
+    }
+  }
+  if (nextNodes.length === state.nodes.length && !capChanged) {
+    return state;
+  }
+  return writeMeshWorkspace({
+    ...state,
+    nodes: nextNodes,
+    capabilities: nextCapabilities,
+    updatedAt: new Date().toISOString(),
+  });
+}
+
 function writeMeshWorkspace(state: MeshWorkspaceState): MeshWorkspaceState {
   const dir = getDataDir();
   mkdirSync(dir, { recursive: true });
@@ -140,11 +167,14 @@ export function syncSelectedMeshNodes(hostIds: string[]): MeshWorkspaceState {
     usedIps.push(wgAddress);
 
     const cap = state.capabilities[hostId];
+    const rawHostEndpoint = hostRecord?.host ?? "";
+    const parsedHostEp = tryParseMeshEndpoint(rawHostEndpoint);
     nextNodes.push({
       hostId,
       name: hostRecord?.name ?? hostId,
       isHub: false,
-      endpoint: hostRecord?.host ?? "",
+      endpoint: parsedHostEp.ok && parsedHostEp.value ? parsedHostEp.value.host : rawHostEndpoint,
+      parsedEndpoint: parsedHostEp.ok ? (parsedHostEp.value ?? undefined) : undefined,
       remoteInterface: cap?.detectedInterface ?? "eth0",
       wgAddress,
       lanCidr: cap?.detectedLanCidr ?? "",
@@ -190,6 +220,20 @@ export function saveMeshGlobalAndNodes(input: {
     ),
   };
 
+  const rawRoamingEndpoint = (input.roaming?.endpoint ?? state.roaming.endpoint).trim();
+  let parsedRoamingEndpoint = state.roaming.parsedEndpoint;
+  if (rawRoamingEndpoint) {
+    try {
+      parsedRoamingEndpoint = parseMeshEndpoint(rawRoamingEndpoint) ?? undefined;
+    } catch (err) {
+      throw new Error(
+        `漫游入口公网地址（Endpoint）格式无效：${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  } else {
+    parsedRoamingEndpoint = undefined;
+  }
+
   const nextRoaming: MeshRoamingConfig = {
     ...state.roaming,
     ...input.roaming,
@@ -197,8 +241,11 @@ export function saveMeshGlobalAndNodes(input: {
       (input.roaming?.interfaceName ?? state.roaming.interfaceName).trim() || "wg-roam",
     roamingCidr: (input.roaming?.roamingCidr ?? state.roaming.roamingCidr).trim() || "10.20.0.0/24",
     hubAddress: stripCidrMask(input.roaming?.hubAddress ?? state.roaming.hubAddress) || "10.20.0.1",
-    listenPort: Number(input.roaming?.listenPort ?? state.roaming.listenPort) || 51821,
-    endpoint: (input.roaming?.endpoint ?? state.roaming.endpoint).trim(),
+    listenPort:
+      parsedRoamingEndpoint?.port ??
+      (Number(input.roaming?.listenPort ?? state.roaming.listenPort) || 51821),
+    endpoint: parsedRoamingEndpoint?.host ?? "",
+    parsedEndpoint: parsedRoamingEndpoint,
     mtu: Number(input.roaming?.mtu ?? state.roaming.mtu) || 1380,
     persistentKeepalive: Number(
       input.roaming?.persistentKeepalive ?? state.roaming.persistentKeepalive,
@@ -217,8 +264,26 @@ export function saveMeshGlobalAndNodes(input: {
           : existing
             ? { privateKey: existing.privateKey, publicKey: existing.publicKey }
             : generateWireGuardKeyPair();
+
+      const rawNodeEndpoint = (incoming.endpoint ?? "").trim();
+      let parsedNodeEndpoint: MeshNodeConfig["parsedEndpoint"];
+      if (rawNodeEndpoint) {
+        try {
+          parsedNodeEndpoint = parseMeshEndpoint(rawNodeEndpoint) ?? undefined;
+        } catch (err) {
+          throw new Error(
+            `节点「${incoming.name || incoming.hostId}」的公网接入地址（Endpoint）格式无效：${
+              err instanceof Error ? err.message : String(err)
+            }`,
+          );
+        }
+      }
+
       return {
         ...incoming,
+        endpoint: parsedNodeEndpoint?.host ?? "",
+        parsedEndpoint: parsedNodeEndpoint,
+        listenPort: parsedNodeEndpoint?.port ?? incoming.listenPort,
         privateKey: keys.privateKey,
         publicKey: keys.publicKey,
       };

@@ -7,6 +7,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import type { DeployJobState } from "@/lib/deploy/deploy-job-manager";
 import type { MeshRoamingHubPreview } from "@/lib/mesh/config-builder";
+import { endpointTypeLabel, tryParseMeshEndpoint } from "@/lib/mesh/endpoint";
 import type {
   MeshClientConfig,
   MeshClientRouteMode,
@@ -798,6 +799,7 @@ export function MeshView() {
                       >
                         <GlassCheckbox
                           size="sm"
+                          label=""
                           checked={checked}
                           onChange={() => toggleHostSelection(host.id)}
                         />
@@ -981,12 +983,36 @@ export function MeshView() {
                                 />
                               </div>
                               <div className="flex min-w-0 flex-col gap-1">
-                                <span className="text-xs opacity-65">公网接入地址 (Endpoint)</span>
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-xs opacity-65">
+                                    公网接入地址 (Endpoint)
+                                  </span>
+                                  {(() => {
+                                    const parsed = tryParseMeshEndpoint(node.endpoint);
+                                    if (!parsed.ok) {
+                                      return (
+                                        <span
+                                          title={parsed.error}
+                                          className="rounded-full bg-rose-500/15 px-1.5 py-0.5 text-[10px] font-medium text-rose-600 dark:text-rose-300"
+                                        >
+                                          格式无效
+                                        </span>
+                                      );
+                                    }
+                                    if (!parsed.value) return null;
+                                    return (
+                                      <span className="rounded-full bg-sky-500/15 px-1.5 py-0.5 font-mono text-[10px] font-medium text-sky-700 dark:text-sky-300">
+                                        {endpointTypeLabel(parsed.value.type)}
+                                        {parsed.value.port ? `:${parsed.value.port}` : ""}
+                                      </span>
+                                    );
+                                  })()}
+                                </div>
                                 <GlassInput
                                   clearable={false}
                                   value={node.endpoint}
                                   onValueChange={(v) => updateNodeField(node.hostId, "endpoint", v)}
-                                  placeholder="如 ddns-hz.example.com"
+                                  placeholder="IPv4 / IPv6 / 域名"
                                 />
                               </div>
                               <div className="flex min-w-0 flex-col gap-1">
@@ -1069,6 +1095,69 @@ export function MeshView() {
                       })}
                     </div>
                   </GlassCard>
+
+                  {/* 主路由静态路由与网关配置指引 */}
+                  {routeHints.length > 0 ? (
+                    <GlassCard className="flex flex-col gap-3.5 p-5">
+                      <div>
+                        <h2 className="text-sm font-semibold">主路由静态路由与网关配置指引</h2>
+                        <p className="mt-0.5 text-xs opacity-60">
+                          当 WireGuard
+                          节点作为旁挂主机接入局域网时，按下方对应关系在各站点主路由器上添加静态路由，即可实现全网设备双向透明直通。
+                        </p>
+                      </div>
+
+                      <div className="divide-y divide-slate-900/8 rounded-2xl border border-slate-900/10 bg-slate-100/75 px-4 py-1 text-xs dark:divide-white/10 dark:border-white/10 dark:bg-white/[0.04]">
+                        {routeHints.map((hint) => (
+                          <div
+                            key={hint.nodeName}
+                            className="flex flex-wrap items-center justify-between gap-2 py-2.5"
+                          >
+                            <span className="font-medium">
+                              {hint.nodeName}
+                              <span className="ml-1.5 font-mono text-[11px] opacity-65">
+                                主路由 {hint.routerGateway}
+                              </span>
+                            </span>
+                            <span className="font-mono text-[11.5px] opacity-85">
+                              目标网段{" "}
+                              <span className="text-sky-700 dark:text-sky-300">
+                                {hint.destinationCidrs.join(" , ")}
+                              </span>{" "}
+                              → 下一跳{" "}
+                              <span className="font-semibold text-emerald-700 dark:text-emerald-300">
+                                {hint.nextHopIp}
+                              </span>
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+
+                      <div className="grid grid-cols-1 gap-2.5 text-[11.5px] leading-relaxed md:grid-cols-3">
+                        <div className="rounded-xl border border-slate-900/8 bg-white/55 p-3 dark:border-white/10 dark:bg-white/[0.03]">
+                          <div className="font-semibold">1. 旁挂透明模式（推荐）</div>
+                          <p className="mt-1 opacity-70">
+                            开启「保持访问者真实源 IP」时，请在各站点主路由为 WG 节点做 DHCP 静态 IP
+                            绑定，并按上表配置静态路由。
+                          </p>
+                        </div>
+                        <div className="rounded-xl border border-slate-900/8 bg-white/55 p-3 dark:border-white/10 dark:bg-white/[0.03]">
+                          <div className="font-semibold">2. 旁路由默认网关模式</div>
+                          <p className="mt-1 opacity-70">
+                            若局域网终端默认网关已直接指向该节点（例如同时作为 Mihomo
+                            透明代理旁路由），流量天然对称进出，主路由无需额外配置静态路由。
+                          </p>
+                        </div>
+                        <div className="rounded-xl border border-slate-900/8 bg-white/55 p-3 dark:border-white/10 dark:bg-white/[0.03]">
+                          <div className="font-semibold">3. 主路由不支持静态路由 / 遇断流</div>
+                          <p className="mt-1 opacity-70">
+                            若主路由无法添加静态路由，或严格状态防火墙因非对称路由导致 TCP
+                            断流，可取消勾选「保持访问者真实源 IP」改用 NAT（MASQUERADE）转发。
+                          </p>
+                        </div>
+                      </div>
+                    </GlassCard>
+                  ) : null}
                 </>
               ) : (
                 <>
@@ -1389,6 +1478,11 @@ export function MeshView() {
                 </div>
               ))}
             </div>
+            <p className="pt-1 text-[11px] leading-relaxed opacity-65">
+              提示：请先在主路由为各 WG 节点做 DHCP 静态 IP
+              绑定；若终端默认网关已指向该节点（旁路由模式）则无需配静态路由；若主路由不支持静态路由或遇非对称路由断流，可关闭「保持访问者真实源
+              IP」改用 NAT 模式。
+            </p>
           </div>
         ) : null}
 
