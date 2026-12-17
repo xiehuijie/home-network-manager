@@ -280,15 +280,15 @@ export function resolveGitHubUrl(
   return rawUrl;
 }
 
-function normalizeTagVersion(raw: string | undefined | null): string | undefined {
+export function normalizeTagVersion(raw: string | undefined | null): string | undefined {
   if (!raw) return undefined;
-  const cleaned = raw.trim().replace(/^v/i, "");
+  const cleaned = raw.trim().replace(/^(?:[a-z0-9._-]+-)?v?(?=\d)/i, "");
   return cleaned.length > 0 ? cleaned : undefined;
 }
 
 function extractVersionFromTagUrl(raw: string | undefined | null): string | undefined {
   if (!raw) return undefined;
-  const match = /\/releases\/tag\/v?([^/?#"'<>\s]+)/i.exec(raw);
+  const match = /\/releases\/tag\/([^/?#"'<>\s]+)/i.exec(raw);
   return match ? normalizeTagVersion(match[1]) : undefined;
 }
 

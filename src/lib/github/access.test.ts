@@ -7,6 +7,7 @@ import {
   clearGitHubReleaseCache,
   fetchGitHubLatestReleaseVersion,
   getGitHubAccessSettings,
+  normalizeTagVersion,
   resolveGitHubUrl,
   saveGitHubAccessSettings,
 } from "./access";
@@ -138,5 +139,36 @@ describe("GitHub access settings & URL resolution", () => {
     });
     expect(fallbackVersion).toBe("1.19.35");
     expect(ranCommands[0]).toContain("https://bgithub.xyz/MetaCubeX/mihomo/releases/latest");
+  });
+
+  it("normalizes prefixed release tags such as moby/moby docker-v29.x.x", async () => {
+    expect(normalizeTagVersion("docker-v29.1.5")).toBe("29.1.5");
+    expect(normalizeTagVersion("v6.18.2")).toBe("6.18.2");
+    expect(normalizeTagVersion("28.0.1")).toBe("28.0.1");
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response(JSON.stringify({ tag_name: "docker-v29.1.5" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+
+    const ver = await fetchGitHubLatestReleaseVersion("moby/moby", { bypassCache: true });
+    expect(ver).toBe("29.1.5");
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+    // 302 重定向形式（如域名镜像站）同样应正确提取前缀标签版本号
+    saveGitHubAccessSettings({ mode: "mirror", mirrorPreset: "bgithub" });
+    fetchSpy.mockResolvedValueOnce(
+      new Response(null, {
+        status: 302,
+        headers: {
+          location: "https://bgithub.xyz/moby/moby/releases/tag/docker-v29.2.0",
+        },
+      }),
+    );
+
+    const mirroredVer = await fetchGitHubLatestReleaseVersion("moby/moby", { bypassCache: true });
+    expect(mirroredVer).toBe("29.2.0");
   });
 });

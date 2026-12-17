@@ -33,11 +33,10 @@ import { useTerminalDesktop } from "../terminal-desktop-context";
  * 同时向后兼容尚未重新刷新的旧缓存（仅含 webPreview 字段）。
  */
 function resolveSoftwareExtraActions(item: SoftwareStatusSnapshot): SoftwareExtraAction[] {
-  if (!item.installed) return [];
   if (item.extraActions && item.extraActions.length > 0) {
     return item.extraActions;
   }
-  if (item.webPreview) {
+  if (item.installed && item.webPreview) {
     return [
       {
         id: "web-panel",

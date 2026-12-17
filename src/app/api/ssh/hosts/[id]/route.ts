@@ -1,9 +1,18 @@
 import { NextResponse } from "next/server";
 
+import { pruneOrphanedMeshHosts } from "@/lib/mesh/store";
+import { pruneOrphanedProxyHosts } from "@/lib/proxy/store";
+import { pruneOrphanedServiceHosts } from "@/lib/services/store";
 import { getServerSession } from "@/lib/session";
+import { syncDockerDaemonProxyOnHost } from "@/lib/software/adapters/debian/software/docker";
 import { sshHostMonitor } from "@/lib/ssh/monitor";
 import { sshSessionManager } from "@/lib/ssh/session-manager";
-import { deleteSshHost, getSshHostPublic, updateSshHost } from "@/lib/ssh/store";
+import {
+  deleteSshHost,
+  getSshHostPublic,
+  listSshHostRecords,
+  updateSshHost,
+} from "@/lib/ssh/store";
 import type { SshAuthType, SshFingerprintPolicy } from "@/lib/ssh/types";
 
 export const runtime = "nodejs";
@@ -98,6 +107,10 @@ export async function PATCH(request: Request, context: RouteContext) {
 
   sshHostMonitor.handleHostConfigChanged(id);
 
+  if (body.proxy !== undefined) {
+    void syncDockerDaemonProxyOnHost(id);
+  }
+
   return NextResponse.json({ ok: true, host: updated });
 }
 
@@ -115,6 +128,12 @@ export async function DELETE(_request: Request, context: RouteContext) {
   if (!deleted) {
     return NextResponse.json({ ok: false, error: "未找到该主机配置。" }, { status: 404 });
   }
+
+  // 同步清理组网、透明代理与服务管理工作区中对该已删除主机的引用
+  const validHostIds = new Set(listSshHostRecords().map((h) => h.id));
+  pruneOrphanedMeshHosts(validHostIds);
+  pruneOrphanedProxyHosts(validHostIds);
+  pruneOrphanedServiceHosts(validHostIds);
 
   return NextResponse.json({ ok: true });
 }
