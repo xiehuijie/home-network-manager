@@ -54,7 +54,7 @@ describe("System-level software adapter architecture & backend cache", () => {
     }
   });
 
-  it("registers Debian adapter with nginx, ddns-go, wireguard, fail2ban, and mihomo as sibling presets", () => {
+  it("registers Debian adapter with nginx, ddns-go, wireguard, fail2ban, mihomo, curl, and wget as sibling presets", () => {
     const adapters = listSystemAdapterMetas();
     const debian = adapters.find((a) => a.id === "debian");
     expect(debian).toBeDefined();
@@ -65,12 +65,16 @@ describe("System-level software adapter architecture & backend cache", () => {
       "wireguard",
       "fail2ban",
       "mihomo",
+      "curl",
+      "wget",
     ]);
 
     const adapterInstance = getSystemAdapter("debian");
     expect(adapterInstance.getSoftware("ddns-go")?.meta.installMethod).toBe("binary");
     expect(adapterInstance.getSoftware("mihomo")?.meta.installMethod).toBe("binary");
     expect(adapterInstance.getSoftware("nginx")?.meta.installMethod).toBe("apt");
+    expect(adapterInstance.getSoftware("curl")?.meta.installMethod).toBe("apt");
+    expect(adapterInstance.getSoftware("wget")?.meta.installMethod).toBe("apt");
     expect(adapterInstance.getSystemActions().length).toBeGreaterThanOrEqual(2);
   });
 
@@ -159,6 +163,44 @@ describe("System-level software adapter architecture & backend cache", () => {
           exitCode: 0,
         };
       }
+      if (cmd.includes("dpkg-query -W") && cmd.includes('"curl"')) {
+        return {
+          stdout: "DPKG=install ok installed|\t|8.11.0-1\nCAND=8.11.0-1\n",
+          stderr: "",
+          exitCode: 0,
+        };
+      }
+      if (cmd.includes("dpkg-query -W") && cmd.includes('"wget"')) {
+        return {
+          stdout: "DPKG=install ok installed|\t|1.24.5-2\nCAND=1.25.0-1\n",
+          stderr: "",
+          exitCode: 0,
+        };
+      }
+      if (cmd.includes("command -v curl")) {
+        return {
+          stdout: [
+            "BIN=/usr/bin/curl",
+            "VER_LINE=curl 8.11.0 (x86_64-pc-linux-gnu) libcurl/8.11.0 OpenSSL/3.4.0",
+            "PROTOCOLS=http https socks5",
+            "FEATURES=HTTP2 HTTP3 IPv6 SSL",
+          ].join("\n"),
+          stderr: "",
+          exitCode: 0,
+        };
+      }
+      if (cmd.includes("command -v wget")) {
+        return {
+          stdout: [
+            "BIN=/usr/bin/wget",
+            "CONF=/etc/wgetrc",
+            "VER_LINE=GNU Wget 1.24.5 built on linux-gnu.",
+            "FEATURES=+cares +digest +https +ipv6",
+          ].join("\n"),
+          stderr: "",
+          exitCode: 0,
+        };
+      }
       if (cmd.includes("HAS_WG=")) {
         return {
           stdout:
@@ -205,7 +247,7 @@ describe("System-level software adapter architecture & backend cache", () => {
     const verified = await serviceA.verifyAdapter("host-debian-1", { autoDetect: true }, mockCtx);
     expect(verified.verification.ok).toBe(true);
     expect(verified.state.adapterId).toBe("debian");
-    expect(verified.state.software).toHaveLength(5);
+    expect(verified.state.software).toHaveLength(7);
     expect(verified.state.software.every((s) => s.inspected === false)).toBe(true);
 
     const refreshed = await serviceA.refreshHostSoftware("host-debian-1", {}, mockCtx);
@@ -238,6 +280,21 @@ describe("System-level software adapter architecture & backend cache", () => {
     expect(ddns?.details?.find((d) => d.label === "二进制路径")?.value).toBe(
       "/usr/local/bin/ddns-go",
     );
+
+    const curl = cachedFromB.software.find((s) => s.id === "curl");
+    expect(curl?.installed).toBe(true);
+    expect(curl?.installedVersion).toBe("8.11.0-1");
+    expect(curl?.upgradable).toBe(false);
+    expect(curl?.service.active).toBe("none");
+    expect(curl?.details?.find((d) => d.label === "二进制路径")?.value).toBe("/usr/bin/curl");
+
+    const wget = cachedFromB.software.find((s) => s.id === "wget");
+    expect(wget?.installed).toBe(true);
+    expect(wget?.installedVersion).toBe("1.24.5-2");
+    expect(wget?.latestVersion).toBe("1.25.0-1");
+    expect(wget?.upgradable).toBe(true);
+    expect(wget?.service.active).toBe("none");
+    expect(wget?.details?.find((d) => d.label === "全局配置文件")?.value).toBe("/etc/wgetrc");
 
     expect(cachedFromB.systemUpgradable).toHaveLength(1);
     expect(cachedFromB.systemUpgradable[0].name).toBe("openssl");

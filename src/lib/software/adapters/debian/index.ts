@@ -8,10 +8,12 @@ import type {
 } from "../../types";
 
 import { isValidAptPackageName, parseAptUpgradableList, runAsRootScript } from "./helpers";
+import { CurlSoftware } from "./software/curl";
 import { DdnsGoSoftware } from "./software/ddns-go";
 import { Fail2banSoftware } from "./software/fail2ban";
 import { MihomoSoftware } from "./software/mihomo";
 import { NginxSoftware } from "./software/nginx";
+import { WgetSoftware } from "./software/wget";
 import { WireGuardSoftware } from "./software/wireguard";
 
 const DEBIAN_SYSTEM_ACTIONS: readonly SystemActionMeta[] = [
@@ -61,7 +63,7 @@ const DEBIAN_SYSTEM_ACTIONS: readonly SystemActionMeta[] = [
 
 /**
  * Debian / Ubuntu 系统级管理适配器：
- * 聚合该系统生态下平级预置的核心软件（Nginx、DDNS-Go、WireGuard、Fail2ban）、
+ * 聚合该系统生态下平级预置的核心软件（Nginx、DDNS-Go、WireGuard、Fail2ban、Mihomo、cURL、Wget）、
  * 系统整体可更新包管理以及 Debian 专属维护动作。
  */
 export class DebianSystemAdapter extends SystemAdapter {
@@ -76,6 +78,8 @@ export class DebianSystemAdapter extends SystemAdapter {
     new WireGuardSoftware(),
     new Fail2banSoftware(),
     new MihomoSoftware(),
+    new CurlSoftware(),
+    new WgetSoftware(),
   ];
 
   async detect(ctx: HostExecutionContext): Promise<boolean> {
