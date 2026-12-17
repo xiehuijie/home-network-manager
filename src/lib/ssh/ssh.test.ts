@@ -18,12 +18,10 @@ import {
 describe("ssh host store & fingerprint utils", () => {
   let tempDir: string;
   const originalDataDir = process.env.DATA_DIR;
-  const originalPassword = process.env.ADMIN_PASSWORD;
 
   beforeEach(() => {
     tempDir = mkdtempSync(join(tmpdir(), "hnc-ssh-test-"));
     process.env.DATA_DIR = tempDir;
-    process.env.ADMIN_PASSWORD = "unit-test-admin-password";
   });
 
   afterEach(() => {
@@ -32,11 +30,6 @@ describe("ssh host store & fingerprint utils", () => {
       delete process.env.DATA_DIR;
     } else {
       process.env.DATA_DIR = originalDataDir;
-    }
-    if (originalPassword === undefined) {
-      delete process.env.ADMIN_PASSWORD;
-    } else {
-      process.env.ADMIN_PASSWORD = originalPassword;
     }
   });
 

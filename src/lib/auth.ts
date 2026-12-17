@@ -14,10 +14,8 @@ export type SessionPayload = {
   nonce: string;
 };
 
-export type AuthPasswordSource = "custom" | "initial" | "unconfigured";
-
 export type AuthPasswordStatus = {
-  source: AuthPasswordSource;
+  configured: boolean;
   updatedAt: string | null;
 };
 
@@ -104,87 +102,59 @@ function verifyScryptHash(password: string, storedHash: string): boolean {
   }
 }
 
-/**
- * 读取环境变量中的初始管理员密码。
- * 优先读取 INITIAL_ADMIN_PASSWORD，并向后兼容旧的 ADMIN_PASSWORD。
- * 不加 NEXT_PUBLIC_ 前缀，确保仅在服务端运行时可读。
- */
-export function getInitialAdminPassword(): string | null {
-  const initial = process.env.INITIAL_ADMIN_PASSWORD;
-  if (initial && initial.trim().length > 0) {
-    return initial;
+function validateNewPassword(password: string): void {
+  if (password.trim().length === 0) {
+    throw new Error("密码不能为空或仅包含空白字符。");
   }
-  const legacy = process.env.ADMIN_PASSWORD;
-  if (legacy && legacy.trim().length > 0) {
-    return legacy;
+  if (password.length < MIN_ADMIN_PASSWORD_LENGTH) {
+    throw new Error(`密码长度至少需要 ${MIN_ADMIN_PASSWORD_LENGTH} 位。`);
   }
-  return null;
-}
-
-/** @deprecated 请使用 getInitialAdminPassword() 或 isAdminPasswordConfigured() */
-export function getAdminPassword(): string | null {
-  return getInitialAdminPassword();
 }
 
 /**
- * 判断服务端是否已具备可用管理员密码（已持久化自定义密码或配置了初始密码）。
+ * 判断服务端是否已完成管理员密码初始化配置（持久化在 DATA_DIR/auth.json）。
  */
 export function isAdminPasswordConfigured(): boolean {
-  return readStoredAuthRecord() !== null || getInitialAdminPassword() !== null;
+  return readStoredAuthRecord() !== null;
 }
 
 /**
- * 获取当前管理员密码配置状态，供设置页展示。
+ * 获取当前管理员密码配置状态，供登录页与设置页展示。
  */
 export function getAuthPasswordStatus(): AuthPasswordStatus {
   const stored = readStoredAuthRecord();
   if (stored) {
     return {
-      source: "custom",
+      configured: true,
       updatedAt: stored.updatedAt,
     };
   }
-  if (getInitialAdminPassword()) {
-    return {
-      source: "initial",
-      updatedAt: null,
-    };
-  }
   return {
-    source: "unconfigured",
+    configured: false,
     updatedAt: null,
   };
 }
 
 /**
  * 生成用于会话 Token 签名的 HMAC 密钥。
- * 绑定当前生效的密码凭证（自定义密码哈希与会话版本，或初始密码）以及可选的 AUTH_SECRET；
- * 一旦密码变更，所有旧会话将立即失效。
+ * 绑定当前持久化的密码哈希、会话版本以及可选的 AUTH_SECRET；
+ * 一旦密码变更或 auth.json 被删除重置，所有旧会话将立即失效。
  */
 function getActiveSigningKey(): Buffer | null {
-  const extraSecret = process.env.AUTH_SECRET ?? "";
   const stored = readStoredAuthRecord();
-  if (stored) {
-    return createHash("sha256")
-      .update(
-        `home-network-configuration:v2:${stored.passwordHash}:${stored.sessionVersion}:${extraSecret}`,
-      )
-      .digest();
-  }
-
-  const initialPassword = getInitialAdminPassword();
-  if (!initialPassword) {
+  if (!stored) {
     return null;
   }
-
+  const extraSecret = process.env.AUTH_SECRET ?? "";
   return createHash("sha256")
-    .update(`home-network-configuration:v1:${initialPassword}:${extraSecret}`)
+    .update(
+      `home-network-configuration:v2:${stored.passwordHash}:${stored.sessionVersion}:${extraSecret}`,
+    )
     .digest();
 }
 
 /**
  * 常量时间密码比对，防止计时侧信道攻击。
- * 若已在设置页修改过密码，则仅校验自定义密码哈希，初始密码不再有效。
  */
 export function verifyAdminPassword(inputPassword: string): boolean {
   if (!inputPassword) {
@@ -192,25 +162,43 @@ export function verifyAdminPassword(inputPassword: string): boolean {
   }
 
   const stored = readStoredAuthRecord();
-  if (stored) {
-    return verifyScryptHash(inputPassword, stored.passwordHash);
-  }
-
-  const initialPassword = getInitialAdminPassword();
-  if (!initialPassword) {
+  if (!stored) {
     return false;
   }
 
-  const inputHash = createHash("sha256").update(inputPassword).digest();
-  const expectedHash = createHash("sha256").update(initialPassword).digest();
-  return timingSafeEqual(inputHash, expectedHash);
+  return verifyScryptHash(inputPassword, stored.passwordHash);
+}
+
+/**
+ * 首次初始化配置管理员密码（仅在尚未配置过密码时允许调用）。
+ */
+export function setupAdminPassword(password: string): AuthPasswordStatus {
+  if (isAdminPasswordConfigured()) {
+    throw new Error("管理员密码已完成配置，请直接登录。");
+  }
+
+  validateNewPassword(password);
+
+  const nowIso = new Date().toISOString();
+  const record: StoredAuthRecord = {
+    version: 1,
+    passwordHash: hashPasswordScrypt(password),
+    sessionVersion: randomBytes(16).toString("hex"),
+    updatedAt: nowIso,
+  };
+  writeStoredAuthRecord(record);
+
+  return {
+    configured: true,
+    updatedAt: nowIso,
+  };
 }
 
 /**
  * 在设置页修改管理员密码：
  * 1. 校验当前密码正确；
  * 2. 校验新密码长度与有效性；
- * 3. 使用 scrypt 加盐哈希持久化至 data/auth.json，并轮换 sessionVersion 使旧会话立即失效。
+ * 3. 使用 scrypt 加盐哈希持久化至 DATA_DIR/auth.json，并轮换 sessionVersion 使旧会话立即失效。
  */
 export function updateAdminPassword(
   currentPassword: string,
@@ -224,13 +212,7 @@ export function updateAdminPassword(
     throw new Error("当前密码不正确，请核对后重试。");
   }
 
-  if (newPassword.trim().length === 0) {
-    throw new Error("新密码不能为空或仅包含空白字符。");
-  }
-
-  if (newPassword.length < MIN_ADMIN_PASSWORD_LENGTH) {
-    throw new Error(`新密码长度至少需要 ${MIN_ADMIN_PASSWORD_LENGTH} 位。`);
-  }
+  validateNewPassword(newPassword);
 
   if (newPassword === currentPassword) {
     throw new Error("新密码不能与当前密码相同。");
@@ -246,7 +228,7 @@ export function updateAdminPassword(
   writeStoredAuthRecord(record);
 
   return {
-    source: "custom",
+    configured: true,
     updatedAt: nowIso,
   };
 }
@@ -257,7 +239,7 @@ export function updateAdminPassword(
 export function createSessionToken(nowMs: number = Date.now()): string {
   const signingKey = getActiveSigningKey();
   if (!signingKey) {
-    throw new Error("INITIAL_ADMIN_PASSWORD (or ADMIN_PASSWORD) is not configured.");
+    throw new Error("Admin password has not been configured yet.");
   }
 
   const iat = Math.floor(nowMs / 1000);

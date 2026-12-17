@@ -1,6 +1,6 @@
 import { redirect } from "next/navigation";
 
-import { sanitizeRedirectPath } from "@/lib/auth";
+import { isAdminPasswordConfigured, sanitizeRedirectPath } from "@/lib/auth";
 import { getServerSession } from "@/lib/session";
 
 import { LoginClient } from "./login-client";
@@ -14,6 +14,7 @@ export default async function LoginPage({ searchParams }: PageProps<"/login">) {
   const resolvedParams = await searchParams;
   const rawNext = Array.isArray(resolvedParams.next) ? resolvedParams.next[0] : resolvedParams.next;
   const nextPath = sanitizeRedirectPath(rawNext);
+  const passwordConfigured = isAdminPasswordConfigured();
 
   return (
     <main className="relative flex min-h-dvh flex-1 items-center justify-center overflow-hidden bg-slate-100 px-4 py-12 dark:bg-slate-950">
@@ -32,7 +33,7 @@ export default async function LoginPage({ searchParams }: PageProps<"/login">) {
       </div>
 
       <div className="relative z-10 flex w-full justify-center">
-        <LoginClient nextPath={nextPath} />
+        <LoginClient nextPath={nextPath} passwordConfigured={passwordConfigured} />
       </div>
     </main>
   );

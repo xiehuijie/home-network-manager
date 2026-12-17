@@ -73,9 +73,6 @@ jobs:
           mkdir -p "$DEPLOY_DIR/data"
           cp docker-compose.yml "$DEPLOY_DIR/docker-compose.yml"
           cp .env.example "$DEPLOY_DIR/.env.example"
-          if [ ! -f "$DEPLOY_DIR/.env" ]; then
-            echo "⚠️ 未检测到 $DEPLOY_DIR/.env，请先参考 .env.example 创建并配置 INITIAL_ADMIN_PASSWORD。"
-          fi
 
       - name: Log in to GHCR on home server
         run: |

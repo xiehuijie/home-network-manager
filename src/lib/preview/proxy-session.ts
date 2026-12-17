@@ -76,10 +76,7 @@ const tickets: Map<string, PreviewTicketEntry> =
 
 function getHmacSecret(): string {
   if (!globalForPreview.__hncPreviewHmacSecret) {
-    const seed =
-      process.env.AUTH_SECRET?.trim() ||
-      process.env.INITIAL_ADMIN_PASSWORD?.trim() ||
-      process.env.ADMIN_PASSWORD?.trim();
+    const seed = process.env.AUTH_SECRET?.trim();
     globalForPreview.__hncPreviewHmacSecret = seed
       ? createHmac("sha256", "hnc-preview-v2").update(seed).digest("hex")
       : randomBytes(32).toString("hex");

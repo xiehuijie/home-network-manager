@@ -6,7 +6,7 @@ services:
     # 使用 host 网络模式，直接共享宿主机局域网与 WireGuard 路由，
     # 并直接监听宿主机的 PORT (默认 3000) 与 PREVIEW_PROXY_PORT (默认 3001)
     network_mode: host
-    # 所有敏感及业务环境变量（INITIAL_ADMIN_PASSWORD / AUTH_SECRET / AUTH_COOKIE_SECURE 等）
+    # 可选运行时环境变量（AUTH_SECRET / AUTH_COOKIE_SECURE / PORT / PREVIEW_PROXY_PORT 等）
     # 均在容器启动时通过部署目录的 .env 文件或外部环境变量动态注入，不打入镜像
     env_file:
       - path: .env

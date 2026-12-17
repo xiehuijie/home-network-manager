@@ -8,14 +8,13 @@ import {
   getAuthPasswordStatus,
   isAdminPasswordConfigured,
   sanitizeRedirectPath,
+  setupAdminPassword,
   updateAdminPassword,
   verifyAdminPassword,
   verifySessionToken,
 } from "./auth";
 
 describe("auth utilities", () => {
-  const originalInitial = process.env.INITIAL_ADMIN_PASSWORD;
-  const originalLegacy = process.env.ADMIN_PASSWORD;
   const originalSecret = process.env.AUTH_SECRET;
   const originalDataDir = process.env.DATA_DIR;
   let tempDir: string;
@@ -23,22 +22,10 @@ describe("auth utilities", () => {
   beforeEach(() => {
     tempDir = mkdtempSync(join(tmpdir(), "hnc-auth-test-"));
     process.env.DATA_DIR = tempDir;
-    process.env.INITIAL_ADMIN_PASSWORD = "test-master-password-2026";
-    delete process.env.ADMIN_PASSWORD;
     delete process.env.AUTH_SECRET;
   });
 
   afterEach(() => {
-    if (originalInitial === undefined) {
-      delete process.env.INITIAL_ADMIN_PASSWORD;
-    } else {
-      process.env.INITIAL_ADMIN_PASSWORD = originalInitial;
-    }
-    if (originalLegacy === undefined) {
-      delete process.env.ADMIN_PASSWORD;
-    } else {
-      process.env.ADMIN_PASSWORD = originalLegacy;
-    }
     if (originalSecret === undefined) {
       delete process.env.AUTH_SECRET;
     } else {
@@ -52,28 +39,31 @@ describe("auth utilities", () => {
     rmSync(tempDir, { recursive: true, force: true });
   });
 
-  it("verifies initial admin password in constant time and supports legacy ADMIN_PASSWORD", () => {
+  it("starts unconfigured, rejects verification & token creation until setupAdminPassword succeeds", () => {
+    expect(isAdminPasswordConfigured()).toBe(false);
+    expect(getAuthPasswordStatus()).toEqual({ configured: false, updatedAt: null });
+    expect(verifyAdminPassword("any-password")).toBe(false);
+    expect(() => createSessionToken()).toThrow("not been configured");
+
+    // 校验过短密码与纯空白密码被拒绝
+    expect(() => setupAdminPassword("   ")).toThrow("不能为空");
+    expect(() => setupAdminPassword("short")).toThrow("至少需要 8 位");
+
+    const status = setupAdminPassword("test-master-password-2026");
+    expect(status.configured).toBe(true);
+    expect(status.updatedAt).toBeTruthy();
+
     expect(isAdminPasswordConfigured()).toBe(true);
-    expect(getAuthPasswordStatus()).toEqual({ source: "initial", updatedAt: null });
     expect(verifyAdminPassword("test-master-password-2026")).toBe(true);
     expect(verifyAdminPassword("wrong-password")).toBe(false);
     expect(verifyAdminPassword("")).toBe(false);
 
-    delete process.env.INITIAL_ADMIN_PASSWORD;
-    process.env.ADMIN_PASSWORD = "legacy-password-2026";
-    expect(verifyAdminPassword("legacy-password-2026")).toBe(true);
-    expect(verifyAdminPassword("test-master-password-2026")).toBe(false);
-  });
-
-  it("rejects verification when neither INITIAL_ADMIN_PASSWORD nor custom password exists", () => {
-    delete process.env.INITIAL_ADMIN_PASSWORD;
-    delete process.env.ADMIN_PASSWORD;
-    expect(isAdminPasswordConfigured()).toBe(false);
-    expect(getAuthPasswordStatus()).toEqual({ source: "unconfigured", updatedAt: null });
-    expect(verifyAdminPassword("any")).toBe(false);
+    // 已配置后禁止再次通过 setupAdminPassword 覆盖
+    expect(() => setupAdminPassword("another-password-2026")).toThrow("已完成配置");
   });
 
   it("creates and verifies stateless signed session tokens", () => {
+    setupAdminPassword("test-master-password-2026");
     const now = 1_700_000_000_000;
     const token = createSessionToken(now);
     const payload = verifySessionToken(token, now + 5_000);
@@ -82,36 +72,27 @@ describe("auth utilities", () => {
     expect(payload?.role).toBe("admin");
   });
 
-  it("invalidates existing tokens when initial password changes before custom password is set", () => {
-    const token = createSessionToken();
-    expect(verifySessionToken(token)).not.toBeNull();
-
-    process.env.INITIAL_ADMIN_PASSWORD = "rotated-password";
-    expect(verifySessionToken(token)).toBeNull();
-  });
-
-  it("persists custom password in data/auth.json, invalidates initial password and old sessions, and falls back when auth.json is deleted", () => {
+  it("updates password, invalidates old sessions, and resets to unconfigured when auth.json is deleted", () => {
+    setupAdminPassword("initial-setup-password-2026");
     const oldToken = createSessionToken();
     expect(verifySessionToken(oldToken)).not.toBeNull();
 
-    // 校验错误当前密码与过短新密码会被拒绝
+    // 校验错误当前密码、过短新密码与相同新密码会被拒绝
     expect(() => updateAdminPassword("wrong-old", "new-strong-pass-123")).toThrow("当前密码不正确");
-    expect(() => updateAdminPassword("test-master-password-2026", "short")).toThrow(
+    expect(() => updateAdminPassword("initial-setup-password-2026", "short")).toThrow(
       "至少需要 8 位",
     );
+    expect(() =>
+      updateAdminPassword("initial-setup-password-2026", "initial-setup-password-2026"),
+    ).toThrow("不能与当前密码相同");
 
-    const updated = updateAdminPassword("test-master-password-2026", "new-strong-pass-2026");
-    expect(updated.source).toBe("custom");
+    const updated = updateAdminPassword("initial-setup-password-2026", "new-strong-pass-2026");
+    expect(updated.configured).toBe(true);
     expect(updated.updatedAt).toBeTruthy();
-    expect(getAuthPasswordStatus().source).toBe("custom");
+    expect(getAuthPasswordStatus().configured).toBe(true);
 
-    // 初始密码立即失效，新密码生效
-    expect(verifyAdminPassword("test-master-password-2026")).toBe(false);
-    expect(verifyAdminPassword("new-strong-pass-2026")).toBe(true);
-
-    // 即使删除环境变量，已持久化的自定义密码依然可登录
-    delete process.env.INITIAL_ADMIN_PASSWORD;
-    expect(isAdminPasswordConfigured()).toBe(true);
+    // 旧密码立即失效，新密码生效
+    expect(verifyAdminPassword("initial-setup-password-2026")).toBe(false);
     expect(verifyAdminPassword("new-strong-pass-2026")).toBe(true);
 
     // 旧会话立即失效，新签发会话正常通过
@@ -119,15 +100,15 @@ describe("auth utilities", () => {
     const newToken = createSessionToken();
     expect(verifySessionToken(newToken)).not.toBeNull();
 
-    // 删除 auth.json 后自动回退为环境变量初始密码
-    process.env.INITIAL_ADMIN_PASSWORD = "fallback-initial-pass";
+    // 删除 auth.json 后立即回到未配置状态，旧会话同步失效
     unlinkSync(join(tempDir, "auth.json"));
-    expect(getAuthPasswordStatus()).toEqual({ source: "initial", updatedAt: null });
-    expect(verifyAdminPassword("fallback-initial-pass")).toBe(true);
+    expect(isAdminPasswordConfigured()).toBe(false);
+    expect(getAuthPasswordStatus()).toEqual({ configured: false, updatedAt: null });
     expect(verifySessionToken(newToken)).toBeNull();
   });
 
   it("rejects expired or tampered tokens", () => {
+    setupAdminPassword("test-master-password-2026");
     const now = 1_700_000_000_000;
     const token = createSessionToken(now);
 

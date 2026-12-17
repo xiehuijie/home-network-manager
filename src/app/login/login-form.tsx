@@ -9,9 +9,11 @@ import { GlassInput } from "@home-network/liquid-glass/glass-input";
 
 type LoginFormProps = {
   nextPath: string;
+  passwordConfigured: boolean;
 };
 
 const MIN_PENDING_MS = 850;
+const MIN_PASSWORD_LENGTH = 8;
 // 蓝色液态波纹色板：深蓝 -> 亮蓝 -> 天蓝 -> 浅蓝
 const SWEEP_BLUE = ["#0b3fb8", "#0a6cff", "#5aa9ff", "#d6e9ff"] as const;
 
@@ -35,9 +37,11 @@ function LockIcon() {
   );
 }
 
-export function LoginForm({ nextPath }: LoginFormProps) {
+export function LoginForm({ nextPath, passwordConfigured }: LoginFormProps) {
   const router = useRouter();
+  const isSetupMode = !passwordConfigured;
   const [password, setPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [resetKey, setResetKey] = useState(0);
   const actionWrapRef = useRef<HTMLDivElement | null>(null);
@@ -45,9 +49,27 @@ export function LoginForm({ nextPath }: LoginFormProps) {
 
   async function submitLogin(): Promise<string> {
     if (!password) {
-      const msg = "请输入管理员密码。";
+      const msg = isSetupMode ? "请设置管理员密码。" : "请输入管理员密码。";
       setErrorMessage(msg);
       throw new Error(msg);
+    }
+
+    if (isSetupMode) {
+      if (password.trim().length === 0) {
+        const msg = "密码不能为空或仅包含空白字符。";
+        setErrorMessage(msg);
+        throw new Error(msg);
+      }
+      if (password.length < MIN_PASSWORD_LENGTH) {
+        const msg = `密码长度至少需要 ${MIN_PASSWORD_LENGTH} 位。`;
+        setErrorMessage(msg);
+        throw new Error(msg);
+      }
+      if (password !== confirmPassword) {
+        const msg = "两次输入的密码不一致，请重新确认。";
+        setErrorMessage(msg);
+        throw new Error(msg);
+      }
     }
 
     setErrorMessage(null);
@@ -59,7 +81,9 @@ export function LoginForm({ nextPath }: LoginFormProps) {
         "Content-Type": "application/json",
       },
       body: JSON.stringify({
+        mode: isSetupMode ? "setup" : "login",
         password,
+        ...(isSetupMode ? { confirmPassword } : {}),
         next: nextPath,
       }),
     });
@@ -77,7 +101,9 @@ export function LoginForm({ nextPath }: LoginFormProps) {
     }
 
     if (!response.ok || !data?.ok) {
-      const msg = data?.error ?? "登录验证失败，请检查管理员密码。";
+      const msg =
+        data?.error ??
+        (isSetupMode ? "配置管理员密码失败，请重试。" : "登录验证失败，请检查管理员密码。");
       setErrorMessage(msg);
       throw new Error(msg);
     }
@@ -93,32 +119,46 @@ export function LoginForm({ nextPath }: LoginFormProps) {
     actionWrapRef.current?.querySelector("button")?.click();
   }
 
+  function clearErrorIfNeeded() {
+    if (errorMessage) {
+      setErrorMessage(null);
+      setResetKey((prev) => prev + 1);
+    }
+  }
+
   return (
     <GlassCard className="w-full max-w-md p-8 sm:p-10">
       <div className="flex flex-col gap-6">
         <div className="flex flex-col gap-3">
           <div className="flex items-center justify-between">
-            <GlassBadge tint={0.78} className="bg-sky-500 text-white">
-              LOCKED
+            <GlassBadge
+              tint={0.78}
+              className={isSetupMode ? "bg-amber-500 text-white" : "bg-sky-500 text-white"}
+            >
+              {isSetupMode ? "INITIAL SETUP" : "LOCKED"}
             </GlassBadge>
             <span className="font-mono text-xs tracking-wider opacity-60">HOME NET · SSH</span>
           </div>
           <h1 className="text-2xl font-semibold tracking-tight">家庭网络控制中心</h1>
-          <p className="text-sm leading-relaxed opacity-75">请输入管理员密码以解锁控制台。</p>
+          <p className="text-sm leading-relaxed opacity-75">
+            {isSetupMode
+              ? "尚未配置管理员密码，请先设置一个密码以完成初始化并登录控制台。"
+              : "请输入管理员密码以解锁控制台。"}
+          </p>
         </div>
 
         <form onSubmit={handleFormSubmit} className="flex flex-col gap-5">
           <Field name="password" invalid={Boolean(errorMessage)} className="flex flex-col gap-2">
             <FieldLabel className="text-xs font-medium tracking-wide uppercase opacity-75">
-              管理员密码
+              {isSetupMode ? `设置管理员密码（至少 ${MIN_PASSWORD_LENGTH} 位）` : "管理员密码"}
             </FieldLabel>
             <GlassInput
               type="password"
               name="password"
               size="lg"
               className="w-full"
-              placeholder="输入管理员访问密码…"
-              autoComplete="current-password"
+              placeholder={isSetupMode ? "输入新的管理员访问密码…" : "输入管理员访问密码…"}
+              autoComplete={isSetupMode ? "new-password" : "current-password"}
               autoFocus
               required
               clearLabel="清空密码"
@@ -126,13 +166,38 @@ export function LoginForm({ nextPath }: LoginFormProps) {
               value={password}
               onValueChange={(val) => {
                 setPassword(val);
-                if (errorMessage) {
-                  setErrorMessage(null);
-                  setResetKey((prev) => prev + 1);
-                }
+                clearErrorIfNeeded();
               }}
             />
           </Field>
+
+          {isSetupMode ? (
+            <Field
+              name="confirmPassword"
+              invalid={Boolean(errorMessage)}
+              className="flex flex-col gap-2"
+            >
+              <FieldLabel className="text-xs font-medium tracking-wide uppercase opacity-75">
+                确认管理员密码
+              </FieldLabel>
+              <GlassInput
+                type="password"
+                name="confirmPassword"
+                size="lg"
+                className="w-full"
+                placeholder="再次输入管理员密码…"
+                autoComplete="new-password"
+                required
+                clearLabel="清空确认密码"
+                start={<LockIcon />}
+                value={confirmPassword}
+                onValueChange={(val) => {
+                  setConfirmPassword(val);
+                  clearErrorIfNeeded();
+                }}
+              />
+            </Field>
+          ) : null}
 
           {errorMessage ? (
             <div
@@ -148,9 +213,9 @@ export function LoginForm({ nextPath }: LoginFormProps) {
               size="lg"
               material="tinted"
               className="bg-[#0a6cff] text-white"
-              pendingLabel="验证中"
-              successLabel="已解锁"
-              errorLabel="重新验证"
+              pendingLabel={isSetupMode ? "配置中" : "验证中"}
+              successLabel={isSetupMode ? "已配置" : "已解锁"}
+              errorLabel={isSetupMode ? "重新提交" : "重新验证"}
               resetKey={resetKey}
               onAction={submitLogin}
               sweep={{
@@ -164,7 +229,7 @@ export function LoginForm({ nextPath }: LoginFormProps) {
                 },
               }}
             >
-              解锁进入
+              {isSetupMode ? "配置密码并登录" : "解锁进入"}
             </GlassActionButton>
           </div>
         </form>
