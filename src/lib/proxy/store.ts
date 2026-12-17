@@ -31,7 +31,7 @@ export function createDefaultProxyConfig(): ProxyGlobalConfig {
     tunDevice: "Mihomo",
     autoRoute: true,
     autoDetectInterface: true,
-    strictRoute: true,
+    strictRoute: false,
     dnsEnabled: true,
     dnsListenPort: 53,
     dnsEnhancedMode: "fake-ip",

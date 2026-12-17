@@ -915,7 +915,7 @@ export function ProxyView() {
                     size="sm"
                     checked={draft.strictRoute}
                     onChange={(v) => updateDraft({ strictRoute: v })}
-                    label="严格路由防泄露 (strict-route)"
+                    label="严格路由防泄露 (strict-route，开启可能阻断 IPv6 入站)"
                   />
                 </div>
               </div>
