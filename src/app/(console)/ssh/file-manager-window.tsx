@@ -657,7 +657,7 @@ export function FileManagerWindow({
       }}
     >
       <div
-        className="relative flex min-h-0 flex-1 flex-col bg-slate-950/95 text-slate-100 select-none"
+        className="relative flex h-full w-full min-h-0 flex-col bg-slate-950/95 text-slate-100 select-none"
         onDragOver={handleDragOver}
         onDragLeave={() => setDragOver(false)}
         onDrop={handleDrop}

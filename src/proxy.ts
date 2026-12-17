@@ -59,8 +59,8 @@ export function proxy(request: NextRequest) {
 export const config = {
   matcher: [
     /*
-     * 拦截除 Next.js 静态资源与公共静态图标外的所有页面及 API 请求
+     * 拦截除 Next.js 静态资源、本地 Monaco 静态资源与公共静态图标外的所有页面及 API 请求
      */
-    "/((?!_next/static|_next/image|favicon.ico|sitemap.xml|robots.txt|.*\\.(?:svg|png|jpg|jpeg|gif|webp|ico)$).*)",
+    "/((?!_next/static|_next/image|monaco/|favicon.ico|sitemap.xml|robots.txt|.*\\.(?:svg|png|jpg|jpeg|gif|webp|ico)$).*)",
   ],
 };

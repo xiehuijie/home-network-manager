@@ -1,11 +1,15 @@
 "use client";
 
 import Editor, { loader, type OnMount } from "@monaco-editor/react";
-import * as monaco from "monaco-editor";
 import { useEffect, useRef, useState } from "react";
 
-// 使用本地打包的 monaco-editor，避免依赖公网 CDN（离线内网与国内网络均可秒开）
-loader.config({ monaco });
+// 使用本地托管的 /monaco/vs 静态资源（由 scripts/sync-monaco.mjs 从 node_modules 同步），
+// 既完全不依赖外网 CDN，又避免 Turbopack 打包 Web Worker 导致的 [object ErrorEvent] 异常。
+loader.config({
+  paths: {
+    vs: "/monaco/vs",
+  },
+});
 
 export type MonacoCodeEditorProps = {
   value: string;

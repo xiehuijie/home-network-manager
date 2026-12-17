@@ -46,6 +46,7 @@ next-env.d.ts
 /packages/liquid-glass/src/
 /packages/aceternity-ui/src/
 /packages/magic-ui/src/
+/public/monaco/
 
 # local runtime data (encrypted SSH hosts config, etc.)
 /data/
