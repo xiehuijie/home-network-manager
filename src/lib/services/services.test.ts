@@ -15,6 +15,14 @@ import {
   buildNginxHttpConfig,
   buildNginxStreamConfig,
 } from "./nginx-builder";
+import {
+  DNS_PROVIDERS,
+  signAliyunAcs3Headers,
+  signBaiduBceHeaders,
+  signHuaweiSdkHeaders,
+  signVolcengineV4Headers,
+  splitRootDomain,
+} from "./dns-providers";
 import { parseDdnsGoYaml } from "./ssl-issuer";
 import {
   closeTrafficDb,
@@ -175,11 +183,115 @@ dnsconf:
     });
 
     expect(profiles[2]).toMatchObject({
-      provider: "dnspod",
+      provider: "tencentcloud",
       accessKeyId: "AKID_TENCENT",
       accessKeySecret: "SECRET_TENCENT",
       domains: ["vpn.example.net"],
     });
+  });
+
+  it("recognizes all 9 supported DDNS-Go providers, strips custom params, and ignores unsupported providers", () => {
+    expect(DNS_PROVIDERS.map((p) => p.id)).toEqual([
+      "alidns",
+      "aliesa",
+      "tencentcloud",
+      "dnspod",
+      "cloudflare",
+      "huaweicloud",
+      "baiducloud",
+      "volcengine",
+      "godaddy",
+    ]);
+
+    const fullYaml = `
+dnsconf:
+  - dns: { name: aliesa, id: ak_esa, secret: sk_esa }
+    ipv4: { domains: ["home.example.com?Line=default"] }
+  - dns: { name: dnspod, id: "123456", secret: "dnspod_token" }
+    ipv4: { domains: ["sub:example.cn"] }
+  - dns: { name: huaweicloud, id: hw_ak, secret: hw_sk }
+    ipv4: { domains: ["hw.example.com"] }
+  - dns: { name: baiducloud, id: bd_ak, secret: bd_sk }
+    ipv4: { domains: ["bd.example.com"] }
+  - dns: { name: trafficroute, id: volc_ak, secret: volc_sk }
+    ipv4: { domains: ["volc.example.com"] }
+  - dns: { name: godaddy, id: gd_key, secret: gd_secret }
+    ipv4: { domains: ["gd.example.com"] }
+  - dns: { name: porkbun, id: pb_id, secret: pb_sk }
+    ipv4: { domains: ["ignored.example.com"] }
+  - dns: { name: callback, id: cb, secret: cb }
+    ipv4: { domains: ["ignored2.example.com"] }
+`;
+    const profiles = parseDdnsGoYaml(fullYaml);
+    expect(profiles.map((p) => p.provider)).toEqual([
+      "aliesa",
+      "dnspod",
+      "huaweicloud",
+      "baiducloud",
+      "volcengine",
+      "godaddy",
+    ]);
+    expect(profiles[0].domains).toEqual(["home.example.com"]);
+    expect(profiles[1].domains).toEqual(["sub.example.cn"]);
+  });
+
+  it("splits root domains and signs ACS3, Huawei, Baidu BCE, and Volcengine V4 requests", () => {
+    expect(splitRootDomain("_acme-challenge.a.example.com")).toEqual({
+      rootDomain: "example.com",
+      rr: "_acme-challenge.a",
+    });
+    expect(splitRootDomain("_acme-challenge.home.example.com.cn")).toEqual({
+      rootDomain: "example.com.cn",
+      rr: "_acme-challenge.home",
+    });
+
+    const fixedDate = new Date("2026-12-18T00:00:00Z");
+
+    const esa = signAliyunAcs3Headers({
+      accessKeyId: "ak",
+      accessKeySecret: "sk",
+      host: "esa.cn-hangzhou.aliyuncs.com",
+      method: "GET",
+      action: "ListSites",
+      version: "2024-09-10",
+      queryParams: { SiteName: "example.com" },
+      now: fixedDate,
+    });
+    expect(esa.headers.Authorization).toMatch(/^ACS3-HMAC-SHA256 Credential=ak,/);
+
+    const hw = signHuaweiSdkHeaders({
+      accessKeyId: "hw_ak",
+      accessKeySecret: "hw_sk",
+      method: "GET",
+      host: "dns.myhuaweicloud.com",
+      path: "/v2/zones",
+      queryParams: { name: "example.com." },
+      now: fixedDate,
+    });
+    expect(hw.headers.Authorization).toMatch(/^SDK-HMAC-SHA256 Access=hw_ak,/);
+    expect(hw.headers["X-Sdk-Date"]).toBe("20261218T000000Z");
+
+    const bd = signBaiduBceHeaders({
+      accessKeyId: "bd_ak",
+      accessKeySecret: "bd_sk",
+      method: "POST",
+      host: "dns.baidubce.com",
+      path: "/v1/dns/zone/example.com/record",
+      now: fixedDate,
+    });
+    expect(bd.headers.Authorization).toMatch(/^bce-auth-v1\/bd_ak\/2026-12-18T00:00:00Z\/1800\//);
+
+    const volc = signVolcengineV4Headers({
+      accessKeyId: "volc_ak",
+      accessKeySecret: "volc_sk",
+      method: "GET",
+      action: "ListZones",
+      queryParams: { Key: "example.com" },
+      now: fixedDate,
+    });
+    expect(volc.headers.Authorization).toMatch(
+      /^HMAC-SHA256 Credential=volc_ak\/20261218\/cn-north-1\/DNS\/request,/,
+    );
   });
 });
 

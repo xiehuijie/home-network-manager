@@ -8,6 +8,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import type { DeployJobState } from "@/lib/deploy/deploy-job-manager";
 
+import {
+  DNS_PROVIDERS,
+  getDnsProviderLabel,
+  getDnsProviderMeta,
+} from "@/lib/services/dns-provider-meta";
 import type {
   DnsProviderId,
   ImportedDdnsGoProfile,
@@ -1018,7 +1023,7 @@ export function ServicesView() {
                             <span className="text-sm font-semibold">{cert.name}</span>
                             <span className="rounded-md bg-slate-900/6 px-1.5 py-0.5 font-mono text-[10px] uppercase dark:bg-white/10">
                               {cert.source === "acme"
-                                ? `ACME · ${cert.dnsProvider ?? "DNS-01"}`
+                                ? `ACME · ${cert.dnsProvider ? getDnsProviderLabel(cert.dnsProvider) : "DNS-01"}`
                                 : "手动证书"}
                             </span>
                             <span
@@ -1502,65 +1507,84 @@ export function ServicesView() {
               </div>
             ) : null}
 
-            <div className="flex flex-wrap items-center gap-3">
-              <span className="text-xs opacity-65">DNS 服务商</span>
-              <GlassTabs
-                aria-label="DNS 服务商"
-                size="sm"
-                value={cProvider}
-                onValueChange={(v) => setCProvider(v as DnsProviderId)}
-                options={[
-                  { value: "alidns", label: "阿里云 DNS" },
-                  { value: "dnspod", label: "腾讯云 DNSPod" },
-                  { value: "cloudflare", label: "Cloudflare" },
-                ]}
-              />
-            </div>
+            {(() => {
+              const providerMeta = getDnsProviderMeta(cProvider);
+              return (
+                <>
+                  <div className="min-w-0">
+                    <GlassSelect
+                      label="DNS 服务商"
+                      className="w-full!"
+                      value={cProvider}
+                      onValueChange={(v) => {
+                        if (v) setCProvider(v as DnsProviderId);
+                      }}
+                      options={DNS_PROVIDERS.map((p) => ({
+                        value: p.id,
+                        label: p.label,
+                      }))}
+                    />
+                  </div>
 
-            {cProvider === "cloudflare" ? (
-              <div className="flex min-w-0 flex-col gap-1">
-                <span className="text-xs opacity-65">Cloudflare API Token</span>
-                <GlassInput
-                  size="sm"
-                  clearable={false}
-                  className="w-full!"
-                  value={cApiToken}
-                  onValueChange={setCApiToken}
-                  placeholder="留空则保留已保存凭证"
-                />
-              </div>
-            ) : (
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <div className="flex min-w-0 flex-col gap-1">
-                  <span className="text-xs opacity-65">
-                    {cProvider === "alidns" ? "AccessKey ID" : "DNSPod ID / 腾讯云 SecretId"}
-                  </span>
-                  <GlassInput
-                    size="sm"
-                    clearable={false}
-                    className="w-full!"
-                    value={cKeyId}
-                    onValueChange={setCKeyId}
-                    placeholder="留空则保留已保存凭证"
-                  />
-                </div>
-                <div className="flex min-w-0 flex-col gap-1">
-                  <span className="text-xs opacity-65">
-                    {cProvider === "alidns"
-                      ? "AccessKey Secret"
-                      : "DNSPod Token / 腾讯云 SecretKey"}
-                  </span>
-                  <GlassInput
-                    size="sm"
-                    clearable={false}
-                    className="w-full!"
-                    value={cKeySecret}
-                    onValueChange={setCKeySecret}
-                    placeholder="留空则保留已保存凭证"
-                  />
-                </div>
-              </div>
-            )}
+                  {providerMeta?.authMode === "token" ? (
+                    <div className="flex min-w-0 flex-col gap-1">
+                      <span className="text-xs opacity-65">
+                        {providerMeta.tokenLabel ?? "API Token"}
+                      </span>
+                      <GlassInput
+                        size="sm"
+                        clearable={false}
+                        className="w-full!"
+                        value={cApiToken}
+                        onValueChange={setCApiToken}
+                        placeholder={
+                          editingCertId
+                            ? "留空则保留已保存凭证"
+                            : (providerMeta.tokenPlaceholder ?? "输入 API Token")
+                        }
+                      />
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      <div className="flex min-w-0 flex-col gap-1">
+                        <span className="text-xs opacity-65">
+                          {providerMeta?.idLabel ?? "AccessKey ID"}
+                        </span>
+                        <GlassInput
+                          size="sm"
+                          clearable={false}
+                          className="w-full!"
+                          value={cKeyId}
+                          onValueChange={setCKeyId}
+                          placeholder={
+                            editingCertId
+                              ? "留空则保留已保存凭证"
+                              : (providerMeta?.idPlaceholder ?? "输入 ID / Key")
+                          }
+                        />
+                      </div>
+                      <div className="flex min-w-0 flex-col gap-1">
+                        <span className="text-xs opacity-65">
+                          {providerMeta?.secretLabel ?? "AccessKey Secret"}
+                        </span>
+                        <GlassInput
+                          size="sm"
+                          clearable={false}
+                          className="w-full!"
+                          value={cKeySecret}
+                          onValueChange={setCKeySecret}
+                          placeholder={
+                            editingCertId
+                              ? "留空则保留已保存凭证"
+                              : (providerMeta?.secretPlaceholder ?? "输入 Secret / Token")
+                          }
+                        />
+                      </div>
+                    </div>
+                  )}
+                </>
+              );
+            })()}
           </div>
         ) : (
           <div className="space-y-3">

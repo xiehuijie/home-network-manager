@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 
+import { isSupportedDnsProvider } from "@/lib/services/dns-providers";
 import {
   importDdnsGoCredentialsFromHost,
   parseX509Metadata,
@@ -65,11 +66,7 @@ export async function POST(request: Request) {
 
     let dnsProvider: DnsProviderId | undefined;
     let dnsCredentials: DnsProviderCredentials | undefined;
-    if (
-      body.dnsProvider === "alidns" ||
-      body.dnsProvider === "dnspod" ||
-      body.dnsProvider === "cloudflare"
-    ) {
+    if (isSupportedDnsProvider(body.dnsProvider)) {
       dnsProvider = body.dnsProvider;
       const accessKeyId = typeof body.accessKeyId === "string" ? body.accessKeyId.trim() : "";
       const accessKeySecret =
