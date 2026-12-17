@@ -1,3 +1,9 @@
+import {
+  type ConfigDiffPlan,
+  type PlannedFileWrite,
+  inspectHostConfigDiff,
+  summarizeConfigDiffPlan,
+} from "../deploy/config-diff";
 import { getGitHubAccessSettings, resolveGitHubUrl } from "../github/access";
 
 import { runAsRootScript } from "../software/adapters/debian/helpers";
@@ -170,6 +176,94 @@ export async function verifyProxyNodes(hostIds?: string[]): Promise<{
   const capabilities = Object.fromEntries(entries);
   const nextState = saveProxyNodeCapabilities(capabilities);
   return { state: nextState, capabilities };
+}
+
+function buildProxySysctlContent(ipv6: boolean): string {
+  return [
+    "net.ipv4.ip_forward = 1",
+    ...(ipv6
+      ? [
+          "net.ipv6.conf.all.forwarding = 1",
+          "net.ipv6.conf.all.accept_ra = 2",
+          "net.ipv6.conf.default.accept_ra = 2",
+        ]
+      : []),
+    "",
+  ].join("\n");
+}
+
+function buildMihomoServiceUnitContent(): string {
+  return [
+    "[Unit]",
+    "Description=Mihomo (Clash Meta) Transparent Proxy Service",
+    "After=network-online.target nss-lookup.target",
+    "Wants=network-online.target",
+    "",
+    "[Service]",
+    "Type=simple",
+    "LimitNPROC=500",
+    "LimitNOFILE=1000000",
+    "CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_SYS_TIME CAP_SYS_PTRACE CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE",
+    "AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_SYS_TIME CAP_SYS_PTRACE CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE",
+    `ExecStart=${MIHOMO_BIN_PATH} -d ${MIHOMO_WORK_DIR}`,
+    "ExecReload=/bin/kill -HUP $MAINPID",
+    "Restart=on-failure",
+    "RestartSec=3s",
+    "",
+    "[Install]",
+    "WantedBy=multi-user.target",
+    "",
+  ].join("\n");
+}
+
+/**
+ * 预览透明代理下发前，各目标节点文件与远端当前内容的差分。
+ */
+export async function previewProxyDeployDiff(hostIds?: string[]): Promise<ConfigDiffPlan> {
+  const state = readTransparentProxyWorkspace();
+  const targetIds = hostIds && hostIds.length > 0 ? hostIds : state.targetHostIds;
+  if (targetIds.length === 0) {
+    throw new Error("请先勾选至少一台目标节点主机。");
+  }
+
+  const configYaml = buildMihomoConfigYaml(state);
+  const sysctlContent = buildProxySysctlContent(state.config.ipv6);
+  const serviceUnitContent = buildMihomoServiceUnitContent();
+
+  const planned: PlannedFileWrite[] = [
+    {
+      path: MIHOMO_CONFIG_PATH,
+      content: configYaml,
+      description: "Mihomo 透明代理核心配置 (YAML)",
+    },
+    {
+      path: "/etc/sysctl.d/99-hnc-transparent-proxy.conf",
+      content: sysctlContent,
+      description: "透明代理内核 IP 转发与 IPv6 RA sysctl 配置",
+    },
+    {
+      path: `/etc/systemd/system/${MIHOMO_SERVICE_NAME}`,
+      content: serviceUnitContent,
+      description: "Mihomo systemd 服务单元（仅缺失时自动补齐）",
+      onlyIfMissing: true,
+    },
+  ];
+
+  const hosts = await Promise.all(
+    targetIds.map((hostId) => {
+      const hostName = getSshHostRecord(hostId)?.name ?? hostId;
+      return inspectHostConfigDiff(hostId, hostName, planned, {
+        category: "proxy_ops",
+        reason: `预览透明代理配置差分 (${hostName})`,
+      });
+    }),
+  );
+
+  return summarizeConfigDiffPlan(
+    "proxy",
+    `透明代理配置差分预览（${targetIds.length} 台节点）`,
+    hosts,
+  );
 }
 
 /**

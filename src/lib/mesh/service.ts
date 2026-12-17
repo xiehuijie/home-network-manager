@@ -1,3 +1,9 @@
+import {
+  type ConfigDiffPlan,
+  type PlannedFileWrite,
+  inspectHostConfigDiff,
+  summarizeConfigDiffPlan,
+} from "../deploy/config-diff";
 import { runAsRootScript } from "../software/adapters/debian/helpers";
 import { sshHostMonitor } from "../ssh/monitor";
 
@@ -291,6 +297,89 @@ async function deploySingleNode(
       error: message,
     };
   }
+}
+
+const MESH_SYSCTL_CONF_PATH = "/etc/sysctl.d/99-home-network-mesh.conf";
+const MESH_SYSCTL_CONF_CONTENT = [
+  "net.ipv4.ip_forward = 1",
+  "net.ipv4.conf.all.src_valid_mark = 1",
+  "",
+].join("\n");
+
+/**
+ * 预览组网配置下发前，各节点目标文件与远端当前内容的差分。
+ */
+export async function previewMeshDeployDiff(hostIds?: string[]): Promise<ConfigDiffPlan> {
+  const state = readMeshWorkspace();
+  if (state.nodes.length === 0) {
+    throw new Error("当前组网没有任何节点，请先完成节点配置。");
+  }
+
+  const targetNodes =
+    hostIds && hostIds.length > 0
+      ? state.nodes.filter((n) => hostIds.includes(n.hostId))
+      : state.nodes;
+
+  if (targetNodes.length === 0) {
+    throw new Error("未找到匹配的组网目标节点。");
+  }
+
+  const iface = state.global.interfaceName.trim() || "wg0";
+  if (!/^[a-z0-9_-]{1,15}$/i.test(iface)) {
+    throw new Error(`非法的 WireGuard 接口名：${iface}`);
+  }
+
+  const hosts = await Promise.all(
+    targetNodes.map(async (node) => {
+      const confText = buildNodeWireGuardConfig(
+        state.global,
+        state.roaming,
+        state.nodes,
+        state.clients,
+        node,
+      );
+      const planned: PlannedFileWrite[] = [
+        {
+          path: `/etc/wireguard/${iface}.conf`,
+          content: confText,
+          description: `WireGuard 组网主接口 (${iface}) 配置`,
+        },
+      ];
+
+      if (node.isHub) {
+        const roamingConf = buildHubRoamingWireGuardConfig(
+          state.global,
+          state.roaming,
+          state.nodes,
+          state.clients,
+        );
+        if (roamingConf && /^[a-z0-9_-]{1,15}$/i.test(roamingConf.interfaceName)) {
+          planned.push({
+            path: `/etc/wireguard/${roamingConf.interfaceName}.conf`,
+            content: roamingConf.config,
+            description: `Hub 移动漫游接口 (${roamingConf.interfaceName}) 配置`,
+          });
+        }
+      }
+
+      planned.push({
+        path: MESH_SYSCTL_CONF_PATH,
+        content: MESH_SYSCTL_CONF_CONTENT,
+        description: "内核 IPv4 转发与源地址校验标记 sysctl 配置",
+      });
+
+      return inspectHostConfigDiff(node.hostId, node.name, planned, {
+        category: "mesh_ops",
+        reason: `预览组网配置差分 (${node.name})`,
+      });
+    }),
+  );
+
+  return summarizeConfigDiffPlan(
+    "mesh",
+    `组网管理配置差分预览（${targetNodes.length} 台节点）`,
+    hosts,
+  );
 }
 
 /**

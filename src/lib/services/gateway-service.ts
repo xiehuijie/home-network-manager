@@ -1,3 +1,9 @@
+import {
+  type ConfigDiffPlan,
+  type PlannedFileWrite,
+  inspectHostConfigDiff,
+  summarizeConfigDiffPlan,
+} from "../deploy/config-diff";
 import { runAsRootScript } from "../software/adapters/debian/helpers";
 import { sshHostMonitor } from "../ssh/monitor";
 import { getSshHostRecord } from "../ssh/store";
@@ -111,6 +117,82 @@ export function parseStreamJsonLogLine(
   } catch {
     return null;
   }
+}
+
+/**
+ * 预览服务管理（Nginx 反代 / Stream 转发 / SSL 证书）下发前的文件差分。
+ */
+export async function previewServicesDeployDiff(hostIds?: string[]): Promise<ConfigDiffPlan> {
+  const state = readServicesWorkspace();
+  const targets = hostIds && hostIds.length > 0 ? hostIds : state.targetHostIds;
+
+  if (targets.length === 0) {
+    throw new Error("请先勾选至少一台目标 Nginx 节点主机。");
+  }
+
+  const validCertIds = new Set(
+    state.certificates.filter((c) => hasCertFiles(c.id)).map((c) => c.id),
+  );
+  const httpConf = buildNginxHttpConfig(state.proxies, validCertIds);
+  const streamConf = buildNginxStreamConfig(state.streams);
+  const hasActiveStreams = state.streams.some((s) => s.enabled);
+
+  const planned: PlannedFileWrite[] = [
+    {
+      path: NGINX_HTTP_CONF_PATH,
+      content: httpConf,
+      description: `Nginx HTTP 反向代理配置（${state.proxies.length} 条规则）`,
+    },
+    {
+      path: NGINX_STREAM_CONF_PATH,
+      content: streamConf,
+      description: `Nginx Stream TCP/UDP 转发配置（${state.streams.length} 条规则）`,
+    },
+  ];
+
+  if (hasActiveStreams) {
+    planned.push({
+      path: "/etc/nginx/nginx.conf",
+      content: `include ${NGINX_STREAM_CONF_PATH};\n`,
+      description: "Nginx 主配置（若尚未引入 Stream 配置则自动追加 include）",
+      appendIfMissing: `include ${NGINX_STREAM_CONF_PATH};`,
+    });
+  }
+
+  for (const cert of state.certificates) {
+    const files = readCertFiles(cert.id);
+    if (!files) continue;
+    const label = cert.domains.join(", ") || cert.id;
+    planned.push(
+      {
+        path: `${NGINX_CERT_DIR}/${cert.id}/fullchain.pem`,
+        content: files.certPem,
+        description: `SSL 证书链 (${label})`,
+      },
+      {
+        path: `${NGINX_CERT_DIR}/${cert.id}/privkey.pem`,
+        content: files.keyPem,
+        description: `SSL 私钥 (${label})`,
+        sensitive: true,
+      },
+    );
+  }
+
+  const hosts = await Promise.all(
+    targets.map((hostId) => {
+      const hostName = getSshHostRecord(hostId)?.name ?? hostId;
+      return inspectHostConfigDiff(hostId, hostName, planned, {
+        category: "service_ops",
+        reason: `预览 Nginx 服务配置差分 (${hostName})`,
+      });
+    }),
+  );
+
+  return summarizeConfigDiffPlan(
+    "services",
+    `服务管理 Nginx 配置差分预览（${targets.length} 台节点）`,
+    hosts,
+  );
 }
 
 /**
