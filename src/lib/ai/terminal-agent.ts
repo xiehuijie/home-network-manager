@@ -8,9 +8,20 @@ import { assessCommandRisk, type ApprovalPolicy, type CommandRiskLevel } from ".
 import { buildLanguageModel } from "./provider-registry";
 import { resolveActiveAiProfile } from "./store";
 
+export type AiTerminalHistoryCommand = {
+  toolCallId?: string;
+  command: string;
+  reason?: string;
+  status: "completed" | "failed" | "rejected";
+  exitCode?: number | null;
+  output?: string;
+  rejectedReason?: string;
+};
+
 export type AiTerminalChatMessageInput = {
   role: "user" | "assistant";
   content: string;
+  commands?: AiTerminalHistoryCommand[];
 };
 
 export type AiTerminalSseEvent =
@@ -169,12 +180,101 @@ ${hostInfoLines}
 2. **禁止使用会阻塞挂起的交互式命令**：严禁运行 \`top\`（请用 \`top -bn1 | head -n 25\` 或 \`ps aux --sort=-%cpu | head -n 15\`）、\`htop\`、\`vim\`、\`nano\`、\`less\`、\`more\`、\`tail -f\`、\`watch\` 等会持续占屏等待输入的命令。\`ping\` 必须加 \`-c 4\`，\`journalctl\` 必须加 \`--no-pager -n 50\`。
 3. **命令简洁、精准、兼容**：例如查监听端口优先使用 \`ss -tulpn\`（若权限受限可提醒或结合 \`netstat\`），查服务用 \`systemctl status <name> --no-pager\`，输出过长时主动用 \`head\` / \`grep\` 过滤关键信息。
 4. **安全与风险分级**：如实评估 \`riskLevel\`（只读查询填 \`safe\`，写文件/重启服务等填 \`caution\`，删除/关机/改防火墙/停止服务等填 \`danger\`）。高危或变更命令会先弹出给管理员审批；若管理员拒绝执行，请尊重决定并给出安全的替代建议或手动命令说明。
-5. **清晰总结**：命令执行完成后，用简洁易读的中文 Markdown 给管理员总结关键结果（合适时使用表格或要点列表突出端口、进程、异常项与建议）。`;
+5. **清晰总结**：命令执行完成后，用简洁易读的中文 Markdown 给管理员总结关键结果（合适时使用表格或要点列表突出端口、进程、异常项与建议）。
+6. **严禁伪造命令执行**：每当需要查询或修改主机状态（包括用户要求“重试”或“再次确认”时），必须真正调用 \`run_terminal_command\` 工具执行命令；严禁在纯文本回复中手写伪造的命令执行标记（如 \`[命令: ...]\`）或编造未实际执行的终端输出。`;
 
   return [params.globalPrompt, params.profilePrompt, corePrompt]
     .map((s) => s?.trim())
     .filter(Boolean)
     .join("\n\n");
+}
+
+const HISTORY_COMMAND_OUTPUT_LIMIT = 2000;
+
+function truncateHistoryOutput(raw: string | undefined): string {
+  const text = (raw ?? "").trim();
+  if (text.length <= HISTORY_COMMAND_OUTPUT_LIMIT) {
+    return text || "(无输出)";
+  }
+  return `${text.slice(0, HISTORY_COMMAND_OUTPUT_LIMIT)}\n...(输出过长已截断)`;
+}
+
+/**
+ * 将前端对话历史重建为标准的 AI SDK ModelMessage（含真实 tool-call / tool-result 消息对），
+ * 避免把历史命令拼接进 assistant 纯文本导致模型模仿该文本格式“虚空调用命令”。
+ */
+export function buildTerminalModelMessages(
+  messages: readonly AiTerminalChatMessageInput[],
+): ModelMessage[] {
+  const result: ModelMessage[] = [];
+  const recent = messages.slice(-24);
+
+  recent.forEach((m, msgIdx) => {
+    const trimmedContent = m.content.trim();
+    if (m.role === "user") {
+      if (trimmedContent.length > 0) {
+        result.push({ role: "user", content: m.content });
+      }
+      return;
+    }
+
+    const validCommands = (m.commands ?? []).filter(
+      (c) => typeof c.command === "string" && c.command.trim().length > 0,
+    );
+
+    if (validCommands.length > 0) {
+      const resolvedCalls = validCommands.map((c, cmdIdx) => ({
+        ...c,
+        toolCallId:
+          typeof c.toolCallId === "string" && c.toolCallId.trim().length > 0
+            ? c.toolCallId.trim()
+            : `hist_${msgIdx}_${cmdIdx}`,
+      }));
+
+      result.push({
+        role: "assistant",
+        content: resolvedCalls.map((c) => ({
+          type: "tool-call" as const,
+          toolCallId: c.toolCallId,
+          toolName: "run_terminal_command",
+          input: {
+            command: c.command.trim(),
+            reason: c.reason?.trim() || "执行终端诊断命令",
+          },
+        })),
+      });
+
+      result.push({
+        role: "tool",
+        content: resolvedCalls.map((c) => ({
+          type: "tool-result" as const,
+          toolCallId: c.toolCallId,
+          toolName: "run_terminal_command",
+          output: {
+            type: "json" as const,
+            value:
+              c.status === "rejected"
+                ? {
+                    executed: false,
+                    rejectedByAdmin: true,
+                    message: c.rejectedReason?.trim() || "管理员拒绝了该命令。",
+                  }
+                : {
+                    executed: true,
+                    exitCode: c.exitCode ?? null,
+                    output: truncateHistoryOutput(c.output),
+                  },
+          },
+        })),
+      });
+    }
+
+    if (trimmedContent.length > 0) {
+      result.push({ role: "assistant", content: m.content });
+    }
+  });
+
+  return result;
 }
 
 /**
@@ -216,13 +316,7 @@ export async function runAiTerminalTurn(params: {
     kernel: hostRecord?.lastTelemetry?.kernel,
   });
 
-  const modelMessages: ModelMessage[] = params.messages
-    .filter((m) => m.content.trim().length > 0)
-    .slice(-24)
-    .map((m) => ({
-      role: m.role,
-      content: m.content,
-    }));
+  const modelMessages = buildTerminalModelMessages(params.messages);
 
   const runTerminalCommandTool = tool({
     description:

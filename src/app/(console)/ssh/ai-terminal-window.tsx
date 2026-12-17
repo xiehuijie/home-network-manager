@@ -617,24 +617,22 @@ export function AiTerminalWindow({
       const historyForApi = [
         ...messages.map((m) => ({
           role: m.role,
-          content:
-            m.role === "assistant"
-              ? [
-                  m.commands.length > 0
-                    ? m.commands
-                        .map(
-                          (c) =>
-                            `[命令: ${c.command} | 状态: ${c.status}${
-                              c.exitCode !== undefined ? ` | exit=${c.exitCode}` : ""
-                            }]`,
-                        )
-                        .join("\n")
-                    : "",
-                  m.content,
-                ]
-                  .filter(Boolean)
-                  .join("\n\n")
-              : m.content,
+          content: m.content,
+          ...(m.role === "assistant" && m.commands.length > 0
+            ? {
+                commands: m.commands
+                  .filter((c) => c.status === "completed" || c.status === "rejected")
+                  .map((c) => ({
+                    toolCallId: c.toolCallId,
+                    command: c.command,
+                    reason: c.aiReason,
+                    status: c.status,
+                    exitCode: c.exitCode,
+                    output: c.output,
+                    rejectedReason: c.rejectReason,
+                  })),
+              }
+            : {}),
         })),
         { role: "user" as const, content: prompt },
       ];
