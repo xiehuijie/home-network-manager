@@ -1,8 +1,15 @@
-import type { Client, ClientChannel } from "ssh2";
+import type { ClientChannel } from "ssh2";
 
-import { connectSshHost, execSshCommand } from "./client";
+import { sshActivityStore } from "./activity-store";
+import { sshConnectionPool } from "./connection-pool";
+import { sshExecutor } from "./executor";
 import { getSshHostRecord, listSshHostRecords, saveSshHostTelemetry } from "./store";
-import type { SshHostRecord, SshHostRuntimeStatus, SshHostTelemetry } from "./types";
+import type {
+  SshExecutionMeta,
+  SshHostRecord,
+  SshHostRuntimeStatus,
+  SshHostTelemetry,
+} from "./types";
 
 /**
  * 兼容标准 Linux（Debian/Ubuntu/CentOS/PVE/Synology）与精简 BusyBox/OpenWrt 的单次采集脚本。
@@ -97,68 +104,85 @@ export function parseTelemetryOutput(raw: string, collectedAt: string): SshHostT
 
 type MonitorEntry = {
   hostId: string;
-  client: Client | null;
   status: SshHostRuntimeStatus["status"];
   lastCheckedAt?: string;
   error?: string;
   telemetry?: SshHostTelemetry;
   inflight: Promise<SshHostRuntimeStatus> | null;
-  /** 建连并发去重，防止多路并发命令同时触发重复握手并互相覆盖 client */
-  connectPromise: Promise<Client> | null;
-  /** 单主机并发 SSH exec 通道计数与等待队列（严格低于 OpenSSH 默认 MaxSessions=10） */
-  activeExecs: number;
-  execWaiters: Array<() => void>;
+  unsubDisconnect?: () => void;
+};
+
+type SharedMonitorState = {
+  entries: Map<string, MonitorEntry>;
+  started: boolean;
+  pollTimer: ReturnType<typeof setInterval> | null;
 };
 
 const POLL_INTERVAL_MS = 60_000;
-const MAX_CONCURRENT_EXEC_PER_HOST = 4;
 
-const MONITOR_VERSION = 6;
+const globalForMonitor = globalThis as unknown as {
+  __hncSshMonitorState?: SharedMonitorState;
+};
 
-class SshHostMonitor {
-  readonly version = MONITOR_VERSION;
-  private readonly entries = new Map<string, MonitorEntry>();
-  private readonly pollTimer: ReturnType<typeof setInterval>;
-  private started = false;
+function getSharedMonitorState(): SharedMonitorState {
+  if (!globalForMonitor.__hncSshMonitorState) {
+    globalForMonitor.__hncSshMonitorState = {
+      entries: new Map(),
+      started: false,
+      pollTimer: null,
+    };
+  }
+  return globalForMonitor.__hncSshMonitorState;
+}
 
-  constructor() {
-    this.pollTimer = setInterval(() => {
-      void this.refreshAllHosts();
-    }, POLL_INTERVAL_MS);
-    this.pollTimer.unref?.();
+/**
+ * 后台保活探活与主机遥测采集器（底层连接池与命令执行统一委托至 SshConnectionPool / SshExecutor）。
+ */
+export class SshHostMonitor {
+  private readonly shared: SharedMonitorState;
+
+  constructor(shared?: SharedMonitorState) {
+    this.shared = shared ?? getSharedMonitorState();
+    if (!this.shared.pollTimer) {
+      this.shared.pollTimer = setInterval(() => {
+        void this.refreshAllHosts();
+      }, POLL_INTERVAL_MS);
+      this.shared.pollTimer.unref?.();
+    }
   }
 
   dispose(): void {
-    clearInterval(this.pollTimer);
-    for (const entry of Array.from(this.entries.values())) {
-      this.closeEntryClient(entry);
+    if (this.shared.pollTimer) {
+      clearInterval(this.shared.pollTimer);
+      this.shared.pollTimer = null;
     }
-    this.entries.clear();
+    for (const entry of this.shared.entries.values()) {
+      entry.unsubDisconnect?.();
+    }
+    this.shared.entries.clear();
+    sshConnectionPool.dispose();
   }
 
-  /**
-   * 确保后台巡检已启动：首次访问接口时立即异步唤醒对所有已配置主机的连接与采集。
-   */
   ensureStarted(): void {
-    if (this.started) return;
-    this.started = true;
+    if (this.shared.started) return;
+    this.shared.started = true;
     void this.refreshAllHosts();
   }
 
   private getOrCreateEntry(record: SshHostRecord): MonitorEntry {
-    let entry = this.entries.get(record.id);
+    let entry = this.shared.entries.get(record.id);
     if (!entry) {
       entry = {
         hostId: record.id,
-        client: null,
-        status: "offline",
+        status: sshConnectionPool.hasActiveClient(record.id) ? "online" : "offline",
         telemetry: record.lastTelemetry,
         inflight: null,
-        connectPromise: null,
-        activeExecs: 0,
-        execWaiters: [],
       };
-      this.entries.set(record.id, entry);
+      entry.unsubDisconnect = sshConnectionPool.onHostDisconnect(record.id, (reason) => {
+        entry!.status = "offline";
+        entry!.error = reason;
+      });
+      this.shared.entries.set(record.id, entry);
     } else if (!entry.telemetry && record.lastTelemetry) {
       entry.telemetry = record.lastTelemetry;
     }
@@ -175,49 +199,16 @@ class SshHostMonitor {
     };
   }
 
-  private attachClientLifecycle(entry: MonitorEntry, client: Client): void {
-    const onDisconnect = () => {
-      if (entry.client === client) {
-        entry.client = null;
-        entry.status = "offline";
-      }
-    };
-    client.on("close", onDisconnect);
-    client.on("end", onDisconnect);
-    client.on("error", (err) => {
-      if (entry.client === client) {
-        entry.client = null;
-        entry.status = "offline";
-        entry.error = err.message || "SSH 保活连接断开";
-      }
-    });
-  }
-
-  private closeEntryClient(entry: MonitorEntry): void {
-    if (entry.client) {
-      const client = entry.client;
-      entry.client = null;
-      try {
-        client.end();
-      } catch {
-        // ignore
-      }
-    }
-  }
-
-  /**
-   * 立即返回当前内存/历史状态快照（不阻塞 HTTP GET）。
-   */
   getStatusesSnapshot(): Record<string, SshHostRuntimeStatus> {
     this.ensureStarted();
     const records = listSshHostRecords();
     const activeIds = new Set(records.map((r) => r.id));
 
-    // 清理已删除主机的残留保活连接
-    for (const [id, entry] of Array.from(this.entries.entries())) {
+    for (const [id, entry] of Array.from(this.shared.entries.entries())) {
       if (!activeIds.has(id)) {
-        this.closeEntryClient(entry);
-        this.entries.delete(id);
+        entry.unsubDisconnect?.();
+        sshConnectionPool.removeHost(id);
+        this.shared.entries.delete(id);
       }
     }
 
@@ -229,17 +220,15 @@ class SshHostMonitor {
     return result;
   }
 
-  /**
-   * 采集单台主机：若已有存活的 SSH 长连接则直接复用执行 exec；否则自动重连并保持连接。
-   */
   async refreshHost(hostId: string, forceReconnect = false): Promise<SshHostRuntimeStatus | null> {
     const record = getSshHostRecord(hostId);
     if (!record) {
-      const existing = this.entries.get(hostId);
+      const existing = this.shared.entries.get(hostId);
       if (existing) {
-        this.closeEntryClient(existing);
-        this.entries.delete(hostId);
+        existing.unsubDisconnect?.();
+        this.shared.entries.delete(hostId);
       }
+      sshConnectionPool.removeHost(hostId);
       return null;
     }
 
@@ -250,10 +239,10 @@ class SshHostMonitor {
 
     const task = (async (): Promise<SshHostRuntimeStatus> => {
       if (forceReconnect) {
-        this.closeEntryClient(entry);
+        sshConnectionPool.invalidateHost(hostId, "手动刷新，重建保活长连接");
       }
 
-      if (!entry.client) {
+      if (!sshConnectionPool.hasActiveClient(hostId)) {
         entry.status = "connecting";
       }
 
@@ -261,16 +250,17 @@ class SshHostMonitor {
       entry.lastCheckedAt = checkedAt;
 
       try {
-        if (!entry.client) {
-          const established = await connectSshHost(record, {
-            allowUntrustedForProbe: false,
-            timeoutMs: 8_000,
-          });
-          entry.client = established.client;
-          this.attachClientLifecycle(entry, established.client);
-        }
+        await sshConnectionPool.ensureClient(record, 8_000);
+        const keepaliveActivityId = sshConnectionPool.getKeepaliveActivityId(hostId) ?? undefined;
 
-        const execResult = await execSshCommand(entry.client, TELEMETRY_PROBE_SCRIPT);
+        const execResult = await sshExecutor.exec(record.id, TELEMETRY_PROBE_SCRIPT, {
+          meta: {
+            category: "host_keepalive",
+            reason: forceReconnect ? "手动刷新状态探活" : "定时保活探活",
+            appendToActivityId: keepaliveActivityId,
+          },
+        });
+
         const collectedAt = new Date().toISOString();
         const telemetry = parseTelemetryOutput(execResult.stdout, collectedAt);
         const hasAnyMetric = Boolean(
@@ -284,14 +274,16 @@ class SshHostMonitor {
 
         entry.status = "online";
         entry.error = undefined;
-        // 若本次 exec 意外返回空输出，保留上一次有效历史快照，避免覆盖成空对象
         if (hasAnyMetric) {
           entry.telemetry = telemetry;
           saveSshHostTelemetry(record.id, telemetry);
         }
         entry.lastCheckedAt = collectedAt;
       } catch (err) {
-        this.closeEntryClient(entry);
+        sshConnectionPool.invalidateHost(
+          hostId,
+          err instanceof Error ? err.message : "主机探活失败",
+        );
         entry.status = "offline";
         entry.error = err instanceof Error ? err.message : "无法连接到主机";
         entry.lastCheckedAt = new Date().toISOString();
@@ -310,207 +302,52 @@ class SshHostMonitor {
     }
   }
 
-  private async withHostExecSlot<T>(entry: MonitorEntry, fn: () => Promise<T>): Promise<T> {
-    if (entry.activeExecs >= MAX_CONCURRENT_EXEC_PER_HOST) {
-      await new Promise<void>((resolve) => {
-        entry.execWaiters.push(resolve);
-      });
-    }
-    entry.activeExecs += 1;
-    try {
-      return await fn();
-    } finally {
-      entry.activeExecs = Math.max(0, entry.activeExecs - 1);
-      const next = entry.execWaiters.shift();
-      if (next) next();
-    }
-  }
-
-  private async ensureEntryClient(entry: MonitorEntry, record: SshHostRecord): Promise<Client> {
-    if (entry.client) return entry.client;
-    if (entry.connectPromise) return entry.connectPromise;
-
-    const promise = (async (): Promise<Client> => {
-      const established = await connectSshHost(record, {
-        allowUntrustedForProbe: false,
-        timeoutMs: 10_000,
-      });
-      entry.client = established.client;
-      entry.status = "online";
-      this.attachClientLifecycle(entry, established.client);
-      return established.client;
-    })();
-
-    entry.connectPromise = promise;
-    try {
-      return await promise;
-    } finally {
-      if (entry.connectPromise === promise) {
-        entry.connectPromise = null;
-      }
-    }
-  }
-
   /**
-   * 在指定主机的保活 SSH 连接上执行单条远程命令（若尚未建连则自动建立并纳入保活池）。
-   * 内置单主机并发信号量（最多 4 路并发 exec）与建连去重，避免批量探测时触发 OpenSSH MaxSessions=10 拒绝通道。
+   * 兼容薄转发：委托至统一执行引擎 sshExecutor（自动注入主机代理 Hook 与会话日志）。
    */
-  async runCommandOnHost(
+  runCommandOnHost(
     hostId: string,
     command: string,
+    meta?: SshExecutionMeta,
   ): Promise<{ stdout: string; stderr: string; code: number | null }> {
-    const record = getSshHostRecord(hostId);
-    if (!record) {
-      throw new Error("未找到指定的主机配置。");
-    }
-
-    const entry = this.getOrCreateEntry(record);
-
-    return this.withHostExecSlot(entry, async () => {
-      const usedClient = await this.ensureEntryClient(entry, record);
-      try {
-        return await execSshCommand(usedClient, command);
-      } catch {
-        // 仅当出错的 client 仍是当前活跃连接时清理重连，避免误杀其他并发请求刚建好的新连接
-        if (entry.client === usedClient) {
-          this.closeEntryClient(entry);
-        }
-        const retryClient = await this.ensureEntryClient(entry, record);
-        return execSshCommand(retryClient, command);
-      }
-    });
+    return sshExecutor.exec(hostId, command, { meta });
   }
 
   /**
-   * 通过指定主机的保活 SSH 连接打开一条指向远端目标地址的 TCP 转发通道（`forwardOut`）。
-   * 供通用服务预览代理直接访问远端主机 `127.0.0.1:<port>` 或内网服务，无需暴露公网端口。
+   * 兼容薄转发：委托至统一执行引擎 sshExecutor.openTcpStream。
    */
-  async openTcpStreamOnHost(
+  openTcpStreamOnHost(
     hostId: string,
     dstHost: string,
     dstPort: number,
+    meta?: SshExecutionMeta,
   ): Promise<ClientChannel> {
-    const record = getSshHostRecord(hostId);
-    if (!record) {
-      throw new Error("未找到指定的主机配置。");
-    }
-
-    const entry = this.getOrCreateEntry(record);
-    const ensureConnected = async (): Promise<Client> => {
-      if (entry.client) return entry.client;
-      const established = await connectSshHost(record, {
-        allowUntrustedForProbe: false,
-        timeoutMs: 10_000,
-      });
-      entry.client = established.client;
-      entry.status = "online";
-      this.attachClientLifecycle(entry, established.client);
-      return established.client;
-    };
-
-    const forwardOnce = (client: Client) =>
-      new Promise<ClientChannel>((resolve, reject) => {
-        client.forwardOut("127.0.0.1", 0, dstHost, dstPort, (err, stream) => {
-          if (err) {
-            reject(err);
-            return;
-          }
-          resolve(stream);
-        });
-      });
-
-    const client = await ensureConnected();
-    try {
-      return await forwardOnce(client);
-    } catch {
-      this.closeEntryClient(entry);
-      const freshClient = await ensureConnected();
-      return forwardOnce(freshClient);
-    }
+    return sshExecutor.openTcpStream(hostId, dstHost, dstPort, { meta });
   }
 
   /**
-   * 以流式方式在指定主机的保活 SSH 连接上执行单条远程命令，实时回调输出片段。
+   * 兼容薄转发：委托至统一执行引擎 sshExecutor.execStream。
    */
-  async runCommandStreamOnHost(
+  runCommandStreamOnHost(
     hostId: string,
     command: string,
     onChunk: (chunk: string) => void,
     signal?: AbortSignal,
+    meta?: SshExecutionMeta,
   ): Promise<{ code: number | null }> {
-    const record = getSshHostRecord(hostId);
-    if (!record) {
-      throw new Error("未找到指定的主机配置。");
-    }
-
-    const entry = this.getOrCreateEntry(record);
-    if (!entry.client) {
-      const established = await connectSshHost(record, {
-        allowUntrustedForProbe: false,
-        timeoutMs: 10_000,
-      });
-      entry.client = established.client;
-      entry.status = "online";
-      this.attachClientLifecycle(entry, established.client);
-    }
-
-    const execOnce = (client: Client) =>
-      new Promise<{ code: number | null }>((resolve, reject) => {
-        client.exec(command, (err, stream) => {
-          if (err) {
-            reject(err);
-            return;
-          }
-
-          const onAbort = () => {
-            try {
-              stream.close();
-            } catch {
-              // ignore
-            }
-          };
-          signal?.addEventListener("abort", onAbort, { once: true });
-
-          stream.on("data", (data: Buffer) => {
-            onChunk(data.toString("utf8"));
-          });
-          stream.stderr.on("data", (data: Buffer) => {
-            onChunk(data.toString("utf8"));
-          });
-          stream.on("close", (code: number | null) => {
-            signal?.removeEventListener("abort", onAbort);
-            resolve({ code });
-          });
-        });
-      });
-
-    try {
-      return await execOnce(entry.client);
-    } catch {
-      this.closeEntryClient(entry);
-      const established = await connectSshHost(record, {
-        allowUntrustedForProbe: false,
-        timeoutMs: 10_000,
-      });
-      entry.client = established.client;
-      entry.status = "online";
-      this.attachClientLifecycle(entry, established.client);
-      return execOnce(entry.client);
-    }
+    return sshExecutor.execStream(hostId, command, onChunk, { signal, meta });
   }
 
-  /**
-   * 并发刷新全部已配置主机，返回最新状态映射表。
-   */
   async refreshAllHosts(forceReconnect = false): Promise<Record<string, SshHostRuntimeStatus>> {
-    this.started = true;
+    this.shared.started = true;
     const records = listSshHostRecords();
     const activeIds = new Set(records.map((r) => r.id));
 
-    for (const [id, entry] of Array.from(this.entries.entries())) {
+    for (const [id, entry] of Array.from(this.shared.entries.entries())) {
       if (!activeIds.has(id)) {
-        this.closeEntryClient(entry);
-        this.entries.delete(id);
+        entry.unsubDisconnect?.();
+        sshConnectionPool.removeHost(id);
+        this.shared.entries.delete(id);
       }
     }
 
@@ -530,50 +367,20 @@ class SshHostMonitor {
     return result;
   }
 
-  /**
-   * 主机配置变更（如修改 IP/端口/密码/指纹）时断开旧连接并立即后台重连一次。
-   */
   handleHostConfigChanged(hostId: string): void {
-    const entry = this.entries.get(hostId);
-    if (entry) {
-      this.closeEntryClient(entry);
-    }
+    sshConnectionPool.invalidateHost(hostId, "主机配置已更新，重建长连接");
     void this.refreshHost(hostId, true);
   }
 
-  /**
-   * 主机删除时立即释放其后台长连接。
-   */
   handleHostDeleted(hostId: string): void {
-    const entry = this.entries.get(hostId);
+    const entry = this.shared.entries.get(hostId);
     if (entry) {
-      this.closeEntryClient(entry);
-      this.entries.delete(hostId);
+      entry.unsubDisconnect?.();
+      this.shared.entries.delete(hostId);
     }
+    sshConnectionPool.removeHost(hostId);
+    sshActivityStore.closeAllForHost(hostId, "主机已删除，会话关闭");
   }
 }
 
-declare global {
-  var __hncSshHostMonitor: SshHostMonitor | undefined;
-}
-
-function getOrCreateMonitor(): SshHostMonitor {
-  const existing = globalThis.__hncSshHostMonitor;
-  if (
-    existing &&
-    existing.version === MONITOR_VERSION &&
-    typeof existing.runCommandOnHost === "function" &&
-    typeof existing.runCommandStreamOnHost === "function" &&
-    typeof existing.openTcpStreamOnHost === "function"
-  ) {
-    return existing;
-  }
-  if (existing && typeof existing.dispose === "function") {
-    existing.dispose();
-  }
-  const fresh = new SshHostMonitor();
-  globalThis.__hncSshHostMonitor = fresh;
-  return fresh;
-}
-
-export const sshHostMonitor: SshHostMonitor = getOrCreateMonitor();
+export const sshHostMonitor: SshHostMonitor = new SshHostMonitor();

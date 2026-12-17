@@ -4,6 +4,7 @@ import { join, resolve } from "node:path";
 
 import type {
   SshHostCreateInput,
+  SshHostProxyConfig,
   SshHostPublic,
   SshHostRecord,
   SshHostTelemetry,
@@ -89,6 +90,56 @@ export function normalizeFingerprint(fp: string | undefined): string | undefined
   return trimmed;
 }
 
+const ALLOWED_PROXY_PROTOCOLS = new Set(["http:", "https:", "socks5:", "socks5h:"]);
+
+export function normalizeHostProxy(
+  input: SshHostProxyConfig | null | undefined,
+): SshHostProxyConfig | undefined {
+  if (!input) {
+    return undefined;
+  }
+
+  const enabled = Boolean(input.enabled);
+  const rawUrl = typeof input.url === "string" ? input.url.replace(/[\r\n\0]/g, "").trim() : "";
+  const rawNoProxy =
+    typeof input.noProxy === "string" ? input.noProxy.replace(/[\r\n\0]/g, "").trim() : "";
+
+  if (!enabled && !rawUrl && !rawNoProxy) {
+    return undefined;
+  }
+
+  if (enabled) {
+    if (!rawUrl) {
+      throw new Error("启用主机代理时必须填写代理地址（例如 http://192.168.10.10:7890）。");
+    }
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      throw new Error("主机代理地址格式无效，请输入完整的代理 URL（如 http://host:port）。");
+    }
+    if (!ALLOWED_PROXY_PROTOCOLS.has(parsed.protocol)) {
+      throw new Error("主机代理仅支持 http://、https://、socks5:// 或 socks5h:// 协议。");
+    }
+  } else if (rawUrl) {
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      throw new Error("主机代理地址格式无效，请输入完整的代理 URL（如 http://host:port）。");
+    }
+    if (!ALLOWED_PROXY_PROTOCOLS.has(parsed.protocol)) {
+      throw new Error("主机代理仅支持 http://、https://、socks5:// 或 socks5h:// 协议。");
+    }
+  }
+
+  return {
+    enabled,
+    url: rawUrl,
+    ...(rawNoProxy ? { noProxy: rawNoProxy } : {}),
+  };
+}
+
 export function createSshHost(input: SshHostCreateInput): SshHostPublic {
   const records = readAllHostRecords();
   const now = new Date().toISOString();
@@ -112,6 +163,7 @@ export function createSshHost(input: SshHostCreateInput): SshHostPublic {
     fingerprintPolicy: input.fingerprintPolicy ?? "strict",
     tags: normalizeTags(input.tags),
     description: input.description?.trim() || undefined,
+    proxy: normalizeHostProxy(input.proxy),
     createdAt: now,
     updatedAt: now,
   };
@@ -173,6 +225,7 @@ export function updateSshHost(id: string, patch: SshHostUpdateInput): SshHostPub
     tags: patch.tags !== undefined ? normalizeTags(patch.tags) : current.tags,
     description:
       patch.description !== undefined ? patch.description.trim() || undefined : current.description,
+    proxy: patch.proxy !== undefined ? normalizeHostProxy(patch.proxy) : current.proxy,
     updatedAt: new Date().toISOString(),
   };
 

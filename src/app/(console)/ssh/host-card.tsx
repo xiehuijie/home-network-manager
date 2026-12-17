@@ -20,6 +20,8 @@ type HostCardProps = {
   openingTerminal: boolean;
   onRefresh: (hostId: string) => void;
   onViewLogs: (hostId: string) => void;
+  onViewSessionLogs: (host: SshHostPublic) => void;
+  onEditProxy: (host: SshHostPublic) => void;
   onEdit: (host: SshHostPublic) => void;
   onDeleted: (hostId: string) => void;
   onOpenTerminal: (host: SshHostPublic) => void;
@@ -103,6 +105,8 @@ export function HostCard({
   openingTerminal,
   onRefresh,
   onViewLogs,
+  onViewSessionLogs,
+  onEditProxy,
   onEdit,
   onDeleted,
   onOpenTerminal,
@@ -156,6 +160,14 @@ export function HostCard({
                 OFFLINE
               </GlassBadge>
             )}
+            {host.proxy?.enabled && host.proxy.url ? (
+              <span
+                title={`会话代理已启用: ${host.proxy.url}`}
+                className="rounded-full bg-violet-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold text-violet-700 dark:text-violet-300"
+              >
+                PROXY
+              </span>
+            ) : null}
           </div>
 
           <p className="mt-1 font-mono text-xs opacity-70">
@@ -199,8 +211,14 @@ export function HostCard({
               >
                 {openingTerminal ? "正在打开 AI 终端…" : "AI 终端"}
               </GlassDropdownMenuItem>
+              <GlassDropdownMenuItem onSelect={() => onViewSessionLogs(host)}>
+                查看 SSH 会话日志
+              </GlassDropdownMenuItem>
               <GlassDropdownMenuItem onSelect={() => onViewLogs(host.id)}>
                 查看 SSH 登录日志
+              </GlassDropdownMenuItem>
+              <GlassDropdownMenuItem onSelect={() => onEditProxy(host)}>
+                主机代理设置
               </GlassDropdownMenuItem>
               <GlassDropdownMenuItem onSelect={() => onEdit(host)}>
                 编辑主机配置

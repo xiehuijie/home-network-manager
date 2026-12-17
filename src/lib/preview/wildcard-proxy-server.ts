@@ -116,6 +116,10 @@ async function openUpstreamStream(session: PreviewProxySession): Promise<Duplex>
       session.hostId,
       session.targetHost,
       session.targetPort,
+      {
+        category: "tcp_tunnel",
+        reason: `内网面板预览 TCP 转发 (${session.title} → ${session.targetHost}:${session.targetPort})`,
+      },
     );
     if (session.scheme === "https") {
       return tls.connect({

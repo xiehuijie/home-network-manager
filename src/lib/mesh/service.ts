@@ -68,7 +68,10 @@ async function probeSingleNodeCapability(
   ].join("\n");
 
   try {
-    const res = await sshHostMonitor.runCommandOnHost(hostId, script);
+    const res = await sshHostMonitor.runCommandOnHost(hostId, script, {
+      category: "mesh_ops",
+      reason: "校验 Mesh 节点 WireGuard 环境与能力",
+    });
     let canElevate = false;
     let wgInstalled = false;
     let wgVersion: string | undefined;
@@ -263,7 +266,10 @@ async function deploySingleNode(
   ].join("\n");
 
   try {
-    const res = await sshHostMonitor.runCommandOnHost(node.hostId, runAsRootScript(rootScript));
+    const res = await sshHostMonitor.runCommandOnHost(node.hostId, runAsRootScript(rootScript), {
+      category: "mesh_ops",
+      reason: `下发 Mesh WireGuard 配置 (${node.name})`,
+    });
     const combinedLog = [res.stdout, res.stderr].filter(Boolean).join("\n").trim();
     const ok = res.code === 0;
     return {
@@ -409,6 +415,10 @@ export async function testMeshConnectivity(): Promise<MeshWorkspaceState> {
         const res = await sshHostMonitor.runCommandOnHost(
           node.hostId,
           runAsRootScript(`wg show ${iface} dump`),
+          {
+            category: "mesh_ops",
+            reason: `采集 Mesh 隧道握手状态 (${iface})`,
+          },
         );
         if (res.code !== 0) {
           return {
@@ -464,6 +474,10 @@ export async function testMeshConnectivity(): Promise<MeshWorkspaceState> {
               const res = await sshHostMonitor.runCommandOnHost(
                 from.hostId,
                 `LC_ALL=C ping -c 2 -W 2 ${target.ip}`,
+                {
+                  category: "mesh_ops",
+                  reason: `Mesh 互联互通测试 (${from.name} → ${target.ip})`,
+                },
               );
               const { latencyMs, packetLoss } = parsePingLatency(`${res.stdout}\n${res.stderr}`);
               const ok = res.code === 0;

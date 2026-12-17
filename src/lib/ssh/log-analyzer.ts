@@ -291,6 +291,9 @@ export function parseSshAuditOutput(hostId: string, rawOutput: string): SshLogAu
 }
 
 export async function collectHostSshAuditLogs(hostId: string): Promise<SshLogAuditReport> {
-  const execResult = await sshHostMonitor.runCommandOnHost(hostId, SSH_LOG_COLLECT_SCRIPT);
+  const execResult = await sshHostMonitor.runCommandOnHost(hostId, SSH_LOG_COLLECT_SCRIPT, {
+    category: "log_audit",
+    reason: "采集主机 SSH 登录与拦截审计日志",
+  });
   return parseSshAuditOutput(hostId, execResult.stdout);
 }

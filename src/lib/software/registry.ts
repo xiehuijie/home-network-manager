@@ -1,4 +1,5 @@
-import { sshHostMonitor } from "../ssh/monitor";
+import { sshExecutor } from "../ssh/executor";
+import type { SshExecutionMeta } from "../ssh/types";
 
 import { DebianSystemAdapter } from "./adapters/debian";
 import { type ManagedSoftware, SystemAdapter } from "./base";
@@ -149,12 +150,19 @@ export function listSystemAdapterMetas(): SystemAdapterMeta[] {
   return listSystemAdapters().map((a) => a.getMeta());
 }
 
-/** 工厂函数：为指定 SSH 主机创建统一执行上下文 */
-export function createSshExecutionContext(hostId: string): HostExecutionContext {
+/** 工厂函数：为指定 SSH 主机创建统一执行上下文（携带明确的任务分类与启动原因） */
+export function createSshExecutionContext(
+  hostId: string,
+  meta?: SshExecutionMeta,
+): HostExecutionContext {
+  const effectiveMeta: SshExecutionMeta = meta ?? {
+    category: "software_probe",
+    reason: "软件管理远程执行",
+  };
   return {
     hostId,
     async runCommand(command: string) {
-      const res = await sshHostMonitor.runCommandOnHost(hostId, command);
+      const res = await sshExecutor.exec(hostId, command, { meta: effectiveMeta });
       return {
         stdout: res.stdout,
         stderr: res.stderr,
@@ -162,7 +170,10 @@ export function createSshExecutionContext(hostId: string): HostExecutionContext 
       };
     },
     async streamCommand(command: string, onChunk: (chunk: string) => void, signal?: AbortSignal) {
-      const res = await sshHostMonitor.runCommandStreamOnHost(hostId, command, onChunk, signal);
+      const res = await sshExecutor.execStream(hostId, command, onChunk, {
+        signal,
+        meta: effectiveMeta,
+      });
       return {
         ok: res.code === 0,
         exitCode: res.code,

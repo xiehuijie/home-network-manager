@@ -8,6 +8,8 @@ import type { SshHostPublic, SshHostRuntimeStatus } from "@/lib/ssh/types";
 import { useTerminalDesktop } from "../terminal-desktop-context";
 import { HostCard } from "./host-card";
 import { HostFormModal } from "./host-form-modal";
+import { HostProxyModal } from "./host-proxy-modal";
+import { HostSessionLogsModal } from "./host-session-logs-modal";
 import { SshLogAuditPanel } from "./ssh-log-audit-panel";
 
 function SpinnerIcon({ spinning }: { spinning: boolean }) {
@@ -38,6 +40,8 @@ export function SshManager() {
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [modalOpen, setModalOpen] = useState(false);
   const [editingHost, setEditingHost] = useState<SshHostPublic | null>(null);
+  const [proxyHost, setProxyHost] = useState<SshHostPublic | null>(null);
+  const [sessionLogsHost, setSessionLogsHost] = useState<SshHostPublic | null>(null);
   const [viewTab, setViewTab] = useState<"hosts" | "logs">("hosts");
   const [auditHostId, setAuditHostId] = useState<string>("");
 
@@ -330,6 +334,12 @@ export function SshManager() {
                 setAuditHostId(id);
                 setViewTab("logs");
               }}
+              onViewSessionLogs={(target) => {
+                setSessionLogsHost(target);
+              }}
+              onEditProxy={(target) => {
+                setProxyHost(target);
+              }}
               onEdit={(target) => {
                 setEditingHost(target);
                 setModalOpen(true);
@@ -350,6 +360,16 @@ export function SshManager() {
         }}
         onSaved={handleHostSaved}
       />
+
+      <HostProxyModal
+        host={proxyHost}
+        onClose={() => setProxyHost(null)}
+        onSaved={(updated) => {
+          setHosts((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
+        }}
+      />
+
+      <HostSessionLogsModal host={sessionLogsHost} onClose={() => setSessionLogsHost(null)} />
     </div>
   );
 }

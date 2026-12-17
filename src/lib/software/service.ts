@@ -178,7 +178,12 @@ export class HostSoftwareService {
     verification: SystemAdapterVerification;
     state: HostSoftwareState;
   }> {
-    const ctx = ctxOverride ?? createSshExecutionContext(hostId);
+    const ctx =
+      ctxOverride ??
+      createSshExecutionContext(hostId, {
+        category: "software_probe",
+        reason: "校验主机系统适配器与环境",
+      });
     const detection = await detectHostSystemAdapters(ctx);
 
     const requested =
@@ -244,7 +249,14 @@ export class HostSoftwareService {
       }
     }
 
-    const ctx = ctxOverride ?? createSshExecutionContext(hostId);
+    const ctx =
+      ctxOverride ??
+      createSshExecutionContext(hostId, {
+        category: "software_probe",
+        reason: options.softwareId
+          ? `探测软件状态 (${options.softwareId})`
+          : "刷新主机预置软件与系统更新状态",
+      });
 
     const task = (async (): Promise<HostSoftwareState> => {
       try {
@@ -340,7 +352,30 @@ export class HostSoftwareService {
     const cachedSnapshot = current.software.find((s) => s.id === software.meta.id);
     const unitOverride = cachedSnapshot?.service.unit;
 
-    const ctx = ctxOverride ?? createSshExecutionContext(hostId);
+    const actionCategory =
+      action === "install"
+        ? "software_install"
+        : action === "upgrade"
+          ? "software_upgrade"
+          : action === "uninstall"
+            ? "software_uninstall"
+            : "software_action";
+    const actionLabelMap: Record<SoftwareActionKind, string> = {
+      install: "安装",
+      upgrade: "升级",
+      uninstall: "卸载",
+      "svc-start": "启动服务",
+      "svc-stop": "停止服务",
+      "svc-restart": "重启服务",
+      "svc-enable": "启用开机自启",
+      "svc-disable": "关闭开机自启",
+    };
+    const ctx =
+      ctxOverride ??
+      createSshExecutionContext(hostId, {
+        category: actionCategory,
+        reason: `${actionLabelMap[action]} ${software.meta.name}`,
+      });
     const result = await software.executeAction(ctx, action, onChunk, signal, unitOverride);
 
     // 动作结束后立即在后端刷新该软件的缓存状态，确保所有前端窗口看到最新结果
@@ -377,7 +412,12 @@ export class HostSoftwareService {
       throw new Error(`系统适配器「${adapter.label}」未注册软件：${softwareId}`);
     }
 
-    const ctx = ctxOverride ?? createSshExecutionContext(hostId);
+    const ctx =
+      ctxOverride ??
+      createSshExecutionContext(hostId, {
+        category: "software_action",
+        reason: `执行软件扩展操作 ${software.meta.name} (${extraActionId})`,
+      });
     const result = await software.executeExtraAction(ctx, extraActionId, onChunk, signal);
 
     try {
@@ -407,7 +447,12 @@ export class HostSoftwareService {
     }
 
     const adapter = getSystemAdapter(current.adapterId);
-    const ctx = ctxOverride ?? createSshExecutionContext(hostId);
+    const ctx =
+      ctxOverride ??
+      createSshExecutionContext(hostId, {
+        category: "software_action",
+        reason: `执行系统维护操作 (${actionId})`,
+      });
     const result = await adapter.runSystemAction(ctx, actionId, onChunk, signal);
 
     if (result.ok) {
@@ -438,7 +483,12 @@ export class HostSoftwareService {
     }
 
     const adapter = getSystemAdapter(current.adapterId);
-    const ctx = ctxOverride ?? createSshExecutionContext(hostId);
+    const ctx =
+      ctxOverride ??
+      createSshExecutionContext(hostId, {
+        category: "software_upgrade",
+        reason: `升级系统软件包 ${packageName}`,
+      });
     const result = await adapter.upgradeSystemPackage(ctx, packageName, onChunk, signal);
 
     if (result.ok) {

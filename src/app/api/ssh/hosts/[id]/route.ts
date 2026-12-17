@@ -72,8 +72,26 @@ export async function PATCH(request: Request, context: RouteContext) {
     patch.tags = body.tags.filter((item): item is string => typeof item === "string");
   }
   if (typeof body.description === "string") patch.description = body.description;
+  if (body.proxy !== undefined) {
+    if (body.proxy === null) {
+      patch.proxy = null;
+    } else if (typeof body.proxy === "object") {
+      const p = body.proxy as Record<string, unknown>;
+      patch.proxy = {
+        enabled: Boolean(p.enabled),
+        url: typeof p.url === "string" ? p.url : "",
+        noProxy: typeof p.noProxy === "string" ? p.noProxy : undefined,
+      };
+    }
+  }
 
-  const updated = updateSshHost(id, patch);
+  let updated;
+  try {
+    updated = updateSshHost(id, patch);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "主机配置参数无效。";
+    return NextResponse.json({ ok: false, error: message }, { status: 400 });
+  }
   if (!updated) {
     return NextResponse.json({ ok: false, error: "未找到该主机配置。" }, { status: 404 });
   }

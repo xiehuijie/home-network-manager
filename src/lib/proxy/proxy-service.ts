@@ -139,7 +139,10 @@ export async function verifyProxyNodes(hostIds?: string[]): Promise<{
     targetIds.map(async (hostId): Promise<[string, ProxyNodeCapability]> => {
       const hostName = getSshHostRecord(hostId)?.name ?? hostId;
       try {
-        const res = await sshHostMonitor.runCommandOnHost(hostId, runAsRootScript(probeScript));
+        const res = await sshHostMonitor.runCommandOnHost(hostId, runAsRootScript(probeScript), {
+          category: "proxy_ops",
+          reason: "探测透明代理节点 Mihomo 状态与环境",
+        });
         return [hostId, parseProxyCapabilityProbeOutput(res.stdout, hostId, hostName)];
       } catch (err) {
         const msg = err instanceof Error ? err.message : "SSH 连接或检测失败";
@@ -329,6 +332,10 @@ export async function deployTransparentProxyToNodes(
       onLog?.(`\n=== [${hostName}] 开始推送 Mihomo 透明代理配置并重启服务 ===\n`);
       try {
         let collected = "";
+        const deployMeta = {
+          category: "proxy_ops" as const,
+          reason: `下发透明代理 Mihomo 配置 (${hostName})`,
+        };
         const res = onLog
           ? await sshHostMonitor.runCommandStreamOnHost(
               hostId,
@@ -337,8 +344,14 @@ export async function deployTransparentProxyToNodes(
                 collected += chunk;
                 onLog(chunk);
               },
+              undefined,
+              deployMeta,
             )
-          : await sshHostMonitor.runCommandOnHost(hostId, runAsRootScript(deployScript));
+          : await sshHostMonitor.runCommandOnHost(
+              hostId,
+              runAsRootScript(deployScript),
+              deployMeta,
+            );
         const output = onLog
           ? collected.trim()
           : [
@@ -385,7 +398,10 @@ export async function controlMihomoServiceOnNode(
   action: "start" | "stop" | "restart",
 ): Promise<TransparentProxyWorkspaceState> {
   const script = `systemctl ${action} ${MIHOMO_SERVICE_NAME}`;
-  const res = await sshHostMonitor.runCommandOnHost(hostId, runAsRootScript(script));
+  const res = await sshHostMonitor.runCommandOnHost(hostId, runAsRootScript(script), {
+    category: "proxy_ops",
+    reason: `透明代理服务控制 (systemctl ${action} ${MIHOMO_SERVICE_NAME})`,
+  });
   if (res.code !== 0) {
     throw new Error(res.stderr.trim() || `执行 systemctl ${action} 失败`);
   }

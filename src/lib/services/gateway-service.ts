@@ -183,6 +183,10 @@ export async function deployServicesToGateways(
       onLog?.(`\n=== [${hostName}] 开始推送 Nginx 配置与证书 ===\n`);
       try {
         let collected = "";
+        const deployMeta = {
+          category: "service_ops" as const,
+          reason: `下发 Nginx 反代与转发网关配置 (${hostName})`,
+        };
         const res = onLog
           ? await sshHostMonitor.runCommandStreamOnHost(
               hostId,
@@ -191,8 +195,10 @@ export async function deployServicesToGateways(
                 collected += chunk;
                 onLog(chunk);
               },
+              undefined,
+              deployMeta,
             )
-          : await sshHostMonitor.runCommandOnHost(hostId, runAsRootScript(rootScript));
+          : await sshHostMonitor.runCommandOnHost(hostId, runAsRootScript(rootScript), deployMeta);
         const ok = res.code === 0;
         const log = onLog
           ? collected.trim()
@@ -258,7 +264,10 @@ async function fetchIncrementalLogLines(
     "fi",
   ].join("\n");
 
-  const res = await sshHostMonitor.runCommandOnHost(hostId, runAsRootScript(script));
+  const res = await sshHostMonitor.runCommandOnHost(hostId, runAsRootScript(script), {
+    category: "service_ops",
+    reason: `采集 Nginx 网关流量访问日志 (${logKind})`,
+  });
   if (res.stdout.includes("__NO_FILE__")) {
     return [];
   }
@@ -486,7 +495,10 @@ export async function verifyNginxNodes(
     targetIds.map(async (hostId): Promise<[string, NginxHostCapability]> => {
       const hostName = getSshHostRecord(hostId)?.name ?? hostId;
       try {
-        const res = await sshHostMonitor.runCommandOnHost(hostId, runAsRootScript(probeScript));
+        const res = await sshHostMonitor.runCommandOnHost(hostId, runAsRootScript(probeScript), {
+          category: "service_ops",
+          reason: "校验 Nginx 服务节点版本与模块能力",
+        });
         return [hostId, parseNginxCapabilityProbeOutput(res.stdout, hostId, hostName)];
       } catch (err) {
         const msg = err instanceof Error ? err.message : "SSH 连接或检测失败";

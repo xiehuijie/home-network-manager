@@ -75,7 +75,10 @@ export async function importDdnsGoCredentialsFromHost(
     "fi",
   ].join("\n");
 
-  const res = await sshHostMonitor.runCommandOnHost(hostId, runAsRootScript(probeScript));
+  const res = await sshHostMonitor.runCommandOnHost(hostId, runAsRootScript(probeScript), {
+    category: "service_ops",
+    reason: "读取节点 DDNS-Go 配置以复用 DNS 凭证",
+  });
   const pathMatch = /__DDNS_PATH__=(.*)/.exec(res.stdout);
   const sourcePath = pathMatch?.[1]?.trim() ?? "";
   const yamlMatch = /__DDNS_YAML_BEGIN__\r?\n([\s\S]*?)__DDNS_YAML_END__/.exec(res.stdout);

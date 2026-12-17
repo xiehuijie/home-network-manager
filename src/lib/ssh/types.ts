@@ -2,6 +2,64 @@ export type SshAuthType = "password" | "privateKey";
 
 export type SshFingerprintPolicy = "strict" | "tofu";
 
+export type SshHostProxyConfig = {
+  enabled: boolean;
+  /** 支持 http:// | https:// | socks5:// | socks5h:// */
+  url: string;
+  /** 逗号分隔的免代理列表，留空时自动使用局域网默认白名单 */
+  noProxy?: string;
+};
+
+export type SshActivityCategory =
+  | "host_keepalive"
+  | "terminal_manual"
+  | "terminal_ai"
+  | "software_probe"
+  | "software_install"
+  | "software_upgrade"
+  | "software_uninstall"
+  | "software_action"
+  | "mesh_ops"
+  | "proxy_ops"
+  | "service_ops"
+  | "log_audit"
+  | "tcp_tunnel"
+  | "connection_test"
+  | "other";
+
+export type SshActivityStatus = "active" | "completed" | "failed" | "closed";
+
+export type SshActivitySummary = {
+  id: string;
+  hostId: string;
+  hostName: string;
+  category: SshActivityCategory;
+  reason: string;
+  commandPreview?: string;
+  asRoot: boolean;
+  proxyUrl?: string;
+  status: SshActivityStatus;
+  exitCode?: number | null;
+  error?: string;
+  transcriptBytes: number;
+  startedAt: string;
+  lastActivityAt: string;
+  endedAt?: string;
+  durationMs?: number;
+};
+
+export type SshActivityDetail = SshActivitySummary & {
+  transcript: string;
+};
+
+export type SshExecutionMeta = {
+  category: SshActivityCategory;
+  reason: string;
+  /** 若提供，则将本次命令往来追加到已存在的活跃会话（例如长连接保活探活会话） */
+  appendToActivityId?: string;
+  refId?: string;
+};
+
 export type SshHostTelemetry = {
   /** 系统发行版名称与版本，例如 Debian GNU/Linux 13 (trixie) / OpenWrt 23.05 */
   osVersion?: string;
@@ -57,6 +115,8 @@ export type SshHostRecord = {
   /** 标签，用于分类展示（如 router / nas / pve / docker） */
   tags: string[];
   description?: string;
+  /** 主机级会话代理配置（启用后该主机的所有 SSH 会话与命令均自动注入代理环境变量） */
+  proxy?: SshHostProxyConfig;
   createdAt: string;
   updatedAt: string;
   lastConnectedAt?: string;
@@ -84,6 +144,7 @@ export type SshHostCreateInput = {
   fingerprintPolicy?: SshFingerprintPolicy;
   tags?: string[];
   description?: string;
+  proxy?: SshHostProxyConfig | null;
 };
 
 export type SshHostUpdateInput = Partial<SshHostCreateInput>;
@@ -108,6 +169,9 @@ export type SshTerminalSessionInfo = {
   hostName: string;
   hostAddress: string;
   username: string;
+  mode?: "terminal" | "ai-terminal";
+  activityId?: string;
+  proxyApplied?: string;
   status: "connecting" | "ready" | "closed" | "error";
   createdAt: string;
   lastActivityAt: string;

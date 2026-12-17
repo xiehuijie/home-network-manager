@@ -414,6 +414,7 @@ export function TerminalDesktopProvider({ children }: { children: ReactNode }) {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             hostId: host.id,
+            mode,
             cols: mode === "ai-terminal" ? 90 : 120,
             rows: 32,
           }),

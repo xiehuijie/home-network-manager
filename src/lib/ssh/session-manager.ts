@@ -1,7 +1,9 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import type { Client, ClientChannel } from "ssh2";
 
+import { sshActivityStore } from "./activity-store";
 import { connectSshHost } from "./client";
+import { buildInteractiveProxyInitCommand } from "./proxy-hook";
 import { getSshHostRecord } from "./store";
 import type { SshTerminalSessionInfo } from "./types";
 
@@ -18,6 +20,9 @@ type ManagedTerminalSession = {
   hostName: string;
   hostAddress: string;
   username: string;
+  mode: "terminal" | "ai-terminal";
+  activityId?: string;
+  proxyApplied?: string;
   status: SshTerminalSessionInfo["status"];
   createdAt: string;
   lastActivityAt: string;
@@ -79,15 +84,37 @@ function truncateForAi(text: string): { text: string; truncated: boolean } {
   };
 }
 
-class SshTerminalSessionManager {
-  private readonly sessions = new Map<string, ManagedTerminalSession>();
-  private readonly cleanupTimer: ReturnType<typeof setInterval>;
+type SharedSessionState = {
+  sessions: Map<string, ManagedTerminalSession>;
+  cleanupTimer: ReturnType<typeof setInterval> | null;
+};
 
-  constructor() {
-    this.cleanupTimer = setInterval(() => {
-      this.sweepIdleSessions();
-    }, 60_000);
-    this.cleanupTimer.unref?.();
+const globalForSessions = globalThis as unknown as {
+  __hncSshSessionsState?: SharedSessionState;
+};
+
+function getSharedSessionState(): SharedSessionState {
+  if (!globalForSessions.__hncSshSessionsState) {
+    globalForSessions.__hncSshSessionsState = {
+      sessions: new Map(),
+      cleanupTimer: null,
+    };
+  }
+  return globalForSessions.__hncSshSessionsState;
+}
+
+class SshTerminalSessionManager {
+  private readonly sessions: Map<string, ManagedTerminalSession>;
+
+  constructor(shared?: SharedSessionState) {
+    const state = shared ?? getSharedSessionState();
+    this.sessions = state.sessions;
+    if (!state.cleanupTimer) {
+      state.cleanupTimer = setInterval(() => {
+        this.sweepIdleSessions();
+      }, 60_000);
+      state.cleanupTimer.unref?.();
+    }
   }
 
   private toInfo(session: ManagedTerminalSession): SshTerminalSessionInfo {
@@ -97,6 +124,9 @@ class SshTerminalSessionManager {
       hostName: session.hostName,
       hostAddress: session.hostAddress,
       username: session.username,
+      mode: session.mode,
+      activityId: session.activityId,
+      proxyApplied: session.proxyApplied,
       status: session.status,
       createdAt: session.createdAt,
       lastActivityAt: session.lastActivityAt,
@@ -145,12 +175,14 @@ class SshTerminalSessionManager {
     hostId: string,
     cols: number = 120,
     rows: number = 34,
+    options?: { mode?: "terminal" | "ai-terminal" },
   ): Promise<SshTerminalSessionInfo> {
     const record = getSshHostRecord(hostId);
     if (!record) {
       throw new Error("未找到指定的主机配置。");
     }
 
+    const mode = options?.mode === "ai-terminal" ? "ai-terminal" : "terminal";
     const established = await connectSshHost(record, {
       allowUntrustedForProbe: false,
       timeoutMs: 12_000,
@@ -177,14 +209,35 @@ class SshTerminalSessionManager {
       );
     });
 
+    const proxyInit = buildInteractiveProxyInitCommand(record.proxy);
     const now = new Date().toISOString();
     const id = randomUUID();
+
+    const activity = sshActivityStore.openActivity({
+      hostId: record.id,
+      hostName: record.name,
+      category: mode === "ai-terminal" ? "terminal_ai" : "terminal_manual",
+      reason:
+        mode === "ai-terminal"
+          ? `AI 终端会话 (${record.username}@${record.host}:${record.port})`
+          : `用户手动打开终端 (${record.username}@${record.host}:${record.port})`,
+      proxyUrl: proxyInit?.proxyUrl,
+      initialTranscript: [
+        `[${new Date().toLocaleTimeString("zh-CN", { hour12: false })}] === ${mode === "ai-terminal" ? "AI 终端" : "手动终端"}会话已建立 ===`,
+        proxyInit ? `[代理 Hook] 已自动注入会话代理: ${proxyInit.proxyUrl}` : "[代理 Hook] 未启用",
+        "",
+      ].join("\n"),
+    });
+
     const session: ManagedTerminalSession = {
       id,
       hostId: record.id,
       hostName: record.name,
       hostAddress: `${record.host}:${record.port}`,
       username: record.username,
+      mode,
+      activityId: activity.id,
+      proxyApplied: proxyInit?.proxyUrl,
       status: "ready",
       createdAt: now,
       lastActivityAt: now,
@@ -200,6 +253,12 @@ class SshTerminalSessionManager {
       const text = data.toString("utf8");
       session.lastActivityAt = new Date().toISOString();
       this.appendBuffer(session, text);
+      if (session.activityId) {
+        const clean = stripAnsiSequences(text);
+        if (clean) {
+          sshActivityStore.appendTranscript(session.activityId, clean);
+        }
+      }
       this.emit(session, { type: "output", data: text });
     });
 
@@ -207,6 +266,12 @@ class SshTerminalSessionManager {
       const text = data.toString("utf8");
       session.lastActivityAt = new Date().toISOString();
       this.appendBuffer(session, text);
+      if (session.activityId) {
+        const clean = stripAnsiSequences(text);
+        if (clean) {
+          sshActivityStore.appendTranscript(session.activityId, clean);
+        }
+      }
       this.emit(session, { type: "output", data: text });
     });
 
@@ -225,6 +290,16 @@ class SshTerminalSessionManager {
     });
 
     this.sessions.set(id, session);
+
+    // 交互式会话前置 Hook：自动注入主机代理环境变量
+    if (proxyInit) {
+      try {
+        channel.write(proxyInit.command);
+      } catch {
+        // ignore
+      }
+    }
+
     return this.toInfo(session);
   }
 
@@ -233,6 +308,16 @@ class SshTerminalSessionManager {
     if (!session) return;
     if (session.status !== "closed") {
       session.status = "closed";
+      if (session.activityId) {
+        sshActivityStore.appendTranscript(
+          session.activityId,
+          `\n[${new Date().toLocaleTimeString("zh-CN", { hour12: false })}] [会话结束] ${reason}\n`,
+        );
+        sshActivityStore.closeActivity(session.activityId, {
+          status: "closed",
+          error: reason,
+        });
+      }
       this.emit(session, { type: "closed", reason });
     }
     session.listeners.clear();
@@ -457,36 +542,4 @@ class SshTerminalSessionManager {
   }
 }
 
-const SESSION_MANAGER_VERSION = 2;
-
-declare global {
-  var __hncSshSessionManager: SshTerminalSessionManager | undefined;
-  var __hncSshSessionManagerVersion: number | undefined;
-}
-
-function resolveSessionManager(): SshTerminalSessionManager {
-  if (
-    globalThis.__hncSshSessionManager &&
-    globalThis.__hncSshSessionManagerVersion === SESSION_MANAGER_VERSION
-  ) {
-    return globalThis.__hncSshSessionManager;
-  }
-  const fresh = new SshTerminalSessionManager();
-  // HMR 升级时迁移旧实例里的活跃终端会话，避免断开已打开的终端
-  const prev = globalThis.__hncSshSessionManager as
-    | { sessions?: Map<string, ManagedTerminalSession> }
-    | undefined;
-  if (prev?.sessions) {
-    for (const [id, sess] of prev.sessions.entries()) {
-      (fresh as unknown as { sessions: Map<string, ManagedTerminalSession> }).sessions.set(
-        id,
-        sess,
-      );
-    }
-  }
-  globalThis.__hncSshSessionManager = fresh;
-  globalThis.__hncSshSessionManagerVersion = SESSION_MANAGER_VERSION;
-  return fresh;
-}
-
-export const sshSessionManager: SshTerminalSessionManager = resolveSessionManager();
+export const sshSessionManager: SshTerminalSessionManager = new SshTerminalSessionManager();

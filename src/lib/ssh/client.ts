@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
 import { Client, type ConnectConfig } from "ssh2";
 
+import { sshActivityStore } from "./activity-store";
+import { wrapCommandWithHooks } from "./proxy-hook";
 import { setSshHostTrustedFingerprint, touchSshHostConnectedAt } from "./store";
 import type { SshConnectionTestResult, SshHostRecord } from "./types";
 
@@ -291,6 +293,24 @@ export async function testSshHostConnection(
   record: SshHostRecord,
 ): Promise<SshConnectionTestResult> {
   const startedAt = Date.now();
+  const { wrappedCommand, appliedProxyUrl } = wrapCommandWithHooks(
+    "uname -srm 2>/dev/null || hostname",
+    { proxy: record.proxy },
+  );
+  const activity =
+    record.id && record.id !== "probe"
+      ? sshActivityStore.openActivity({
+          hostId: record.id,
+          hostName: record.name || record.host,
+          category: "connection_test",
+          reason: `SSH 连接测试 (${record.username}@${record.host}:${record.port})`,
+          commandPreview: "uname -srm 2>/dev/null || hostname",
+          proxyUrl: appliedProxyUrl,
+          initialTranscript: `[连接测试] ${record.username}@${record.host}:${record.port}${
+            appliedProxyUrl ? ` [代理: ${appliedProxyUrl}]` : ""
+          }\n`,
+        })
+      : null;
 
   try {
     const established = await connectSshHost(record, {
@@ -300,9 +320,12 @@ export async function testSshHostConnection(
 
     let remoteInfo: string | undefined;
     try {
-      const result = await execSshCommand(established.client, "uname -srm 2>/dev/null || hostname");
+      const result = await execSshCommand(established.client, wrappedCommand);
       if (result.stdout) {
         remoteInfo = result.stdout;
+      }
+      if (activity && result.stdout) {
+        sshActivityStore.appendTranscript(activity.id, `${result.stdout}\n`);
       }
     } catch {
       // 某些精简嵌入式路由器不支持 exec 或 uname，忽略采集错误
@@ -315,6 +338,25 @@ export async function testSshHostConnection(
       established.fingerprintStatus === "matched" ||
       (established.fingerprintStatus === "untrusted" && record.fingerprintPolicy === "tofu");
 
+    const errorMsg =
+      established.fingerprintStatus === "mismatch"
+        ? "连接认证成功，但远端主机指纹与当前可信指纹不一致！请核实主机是否重装或存在中间人风险。"
+        : established.fingerprintStatus === "untrusted" && record.fingerprintPolicy === "strict"
+          ? "连接认证成功，但该主机尚未设置可信指纹。点击「设为可信指纹」后即可开启终端。"
+          : undefined;
+
+    if (activity) {
+      sshActivityStore.appendTranscript(
+        activity.id,
+        `结果: ${isFingerprintAllowed ? "通过" : "指纹校验未通过"} (耗时 ${latencyMs}ms)\n`,
+      );
+      sshActivityStore.closeActivity(activity.id, {
+        status: isFingerprintAllowed ? "completed" : "failed",
+        exitCode: isFingerprintAllowed ? 0 : 1,
+        error: errorMsg,
+      });
+    }
+
     return {
       ok: isFingerprintAllowed,
       latencyMs,
@@ -322,12 +364,7 @@ export async function testSshHostConnection(
       expectedFingerprint: record.trustedFingerprint,
       fingerprintStatus: established.fingerprintStatus,
       remoteInfo,
-      error:
-        established.fingerprintStatus === "mismatch"
-          ? "连接认证成功，但远端主机指纹与当前可信指纹不一致！请核实主机是否重装或存在中间人风险。"
-          : established.fingerprintStatus === "untrusted" && record.fingerprintPolicy === "strict"
-            ? "连接认证成功，但该主机尚未设置可信指纹。点击「设为可信指纹」后即可开启终端。"
-            : undefined,
+      error: errorMsg,
     };
   } catch (err) {
     const latencyMs = Date.now() - startedAt;
@@ -335,13 +372,21 @@ export async function testSshHostConnection(
       fingerprint?: string;
       fingerprintStatus?: "untrusted" | "mismatch";
     };
+    const errorMsg = typedErr.message || "SSH 连接测试失败。";
+    if (activity) {
+      sshActivityStore.appendTranscript(activity.id, `[ERROR] ${errorMsg}\n`);
+      sshActivityStore.closeActivity(activity.id, {
+        status: "failed",
+        error: errorMsg,
+      });
+    }
     return {
       ok: false,
       latencyMs,
       fingerprint: typedErr.fingerprint,
       expectedFingerprint: record.trustedFingerprint,
       fingerprintStatus: typedErr.fingerprintStatus ?? "unknown",
-      error: typedErr.message || "SSH 连接测试失败。",
+      error: errorMsg,
     };
   }
 }
