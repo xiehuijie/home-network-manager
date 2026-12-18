@@ -3,8 +3,7 @@ import { Resolver } from "node:dns/promises";
 import acme from "acme-client";
 import { parse as parseYaml } from "yaml";
 
-import { runAsRootScript } from "../software/adapters/debian/helpers";
-import { sshHostMonitor } from "../ssh/monitor";
+import { sshExecutor } from "../ssh/executor";
 
 import {
   createDns01TxtRecord,
@@ -58,11 +57,14 @@ export async function importDdnsGoCredentialsFromHost(
     "fi",
   ].join("\n");
 
-  const res = await sshHostMonitor.runCommandOnHost(hostId, runAsRootScript(probeScript), {
-    category: "services",
-    kind: "task",
-    reason: "读取节点 DDNS-Go 配置以复用 DNS 凭证",
-    metadata: { action: "SSL 证书凭证读取" },
+  const res = await sshExecutor.exec(hostId, probeScript, {
+    asRoot: true,
+    meta: {
+      category: "services",
+      kind: "task",
+      reason: "读取节点 DDNS-Go 配置以复用 DNS 凭证",
+      metadata: { action: "SSL 证书凭证读取" },
+    },
   });
   const pathMatch = /__DDNS_PATH__=(.*)/.exec(res.stdout);
   const sourcePath = pathMatch?.[1]?.trim() ?? "";

@@ -4,8 +4,8 @@ import {
   inspectHostConfigDiff,
   summarizeConfigDiffPlan,
 } from "../deploy/config-diff";
-import { runAsRootScript } from "../software/adapters/debian/helpers";
-import { sshHostMonitor } from "../ssh/monitor";
+import { deployToHosts } from "../deploy/host-deployer";
+import { sshExecutor } from "../ssh/executor";
 import { getSshHostRecord } from "../ssh/store";
 
 import {
@@ -288,64 +288,23 @@ export async function deployServicesToGateways(
     'echo "[OK] Nginx 配置已校验并重载生效"',
   ].join("\n");
 
-  const results: ServiceNodeDeployResult[] = await Promise.all(
-    targets.map(async (hostId) => {
-      const deployedAt = new Date().toISOString();
+  const results: ServiceNodeDeployResult[] = await deployToHosts(
+    targets.map((hostId) => {
       const hostName = getSshHostRecord(hostId)?.name ?? hostId;
-      onLog?.(`\n=== [${hostName}] 开始推送 Nginx 配置与证书 ===\n`);
-      try {
-        let collected = "";
-        const deployMeta = {
+      return {
+        hostId,
+        hostName,
+        script: rootScript,
+        banner: `=== [${hostName}] 开始推送 Nginx 配置与证书 ===`,
+        meta: {
           category: "services" as const,
           kind: "task" as const,
           reason: `下发 Nginx 反代与转发网关配置 (${hostName})`,
           metadata: { action: "配置下发" },
-        };
-        const res = onLog
-          ? await sshHostMonitor.runCommandStreamOnHost(
-              hostId,
-              runAsRootScript(rootScript),
-              (chunk) => {
-                collected += chunk;
-                onLog(chunk);
-              },
-              undefined,
-              deployMeta,
-            )
-          : await sshHostMonitor.runCommandOnHost(hostId, runAsRootScript(rootScript), deployMeta);
-        const ok = res.code === 0;
-        const log = onLog
-          ? collected.trim()
-          : [(res as { stdout?: string }).stdout ?? "", (res as { stderr?: string }).stderr ?? ""]
-              .filter(Boolean)
-              .join("\n")
-              .trim();
-        if (ok) {
-          onLog?.(`\x1b[32m[OK] ${hostName} Nginx 重载生效\x1b[0m\n`);
-        } else {
-          onLog?.(`\x1b[31m[FAIL] ${hostName} 退出码 ${res.code ?? "unknown"}\x1b[0m\n`);
-        }
-        return {
-          hostId,
-          hostName,
-          ok,
-          deployedAt,
-          log,
-          error: ok ? undefined : `命令返回退出码 ${res.code ?? "unknown"}`,
-        };
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : "下发 Nginx 配置失败";
-        onLog?.(`\x1b[31m[FAIL] ${hostName}: ${msg}\x1b[0m\n`);
-        return {
-          hostId,
-          hostName,
-          ok: false,
-          deployedAt,
-          log: "",
-          error: msg,
-        };
-      }
+        },
+      };
     }),
+    { onLog },
   );
 
   const okCount = results.filter((r) => r.ok).length;
@@ -393,11 +352,14 @@ async function fetchIncrementalLogLines(
     "fi",
   ].join("\n");
 
-  const res = await sshHostMonitor.runCommandOnHost(hostId, runAsRootScript(script), {
-    category: "services",
-    kind: "task",
-    reason: `采集 Nginx 网关流量访问日志 (${logKind})`,
-    metadata: { action: "流量采集", target: logKind },
+  const res = await sshExecutor.exec(hostId, script, {
+    asRoot: true,
+    meta: {
+      category: "services",
+      kind: "task",
+      reason: `采集 Nginx 网关流量访问日志 (${logKind})`,
+      metadata: { action: "流量采集", target: logKind },
+    },
   });
   if (res.stdout.includes("__NO_FILE__")) {
     return [];
@@ -627,11 +589,14 @@ export async function verifyNginxNodes(
     targetIds.map(async (hostId): Promise<[string, NginxHostCapability]> => {
       const hostName = getSshHostRecord(hostId)?.name ?? hostId;
       try {
-        const res = await sshHostMonitor.runCommandOnHost(hostId, runAsRootScript(probeScript), {
-          category: "services",
-          kind: "task",
-          reason: "校验 Nginx 服务节点版本与模块能力",
-          metadata: { action: "环境校验" },
+        const res = await sshExecutor.exec(hostId, probeScript, {
+          asRoot: true,
+          meta: {
+            category: "services",
+            kind: "task",
+            reason: "校验 Nginx 服务节点版本与模块能力",
+            metadata: { action: "环境校验" },
+          },
         });
         return [hostId, parseNginxCapabilityProbeOutput(res.stdout, hostId, hostName)];
       } catch (err) {

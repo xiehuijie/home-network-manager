@@ -1,15 +1,8 @@
-import type { ClientChannel } from "ssh2";
-
 import { sshActivityStore } from "./activity-store";
 import { sshConnectionPool } from "./connection-pool";
 import { sshExecutor } from "./executor";
 import { getSshHostRecord, listSshHostRecords, saveSshHostTelemetry } from "./store";
-import type {
-  SshExecutionMeta,
-  SshHostRecord,
-  SshHostRuntimeStatus,
-  SshHostTelemetry,
-} from "./types";
+import type { SshHostRecord, SshHostRuntimeStatus, SshHostTelemetry } from "./types";
 
 /**
  * 兼容标准 Linux（Debian/Ubuntu/CentOS/PVE/Synology）与精简 BusyBox/OpenWrt 的单次采集脚本。
@@ -302,42 +295,6 @@ export class SshHostMonitor {
         entry.inflight = null;
       }
     }
-  }
-
-  /**
-   * 兼容薄转发：委托至统一执行引擎 sshExecutor（自动注入主机代理 Hook 与会话日志）。
-   */
-  runCommandOnHost(
-    hostId: string,
-    command: string,
-    meta?: SshExecutionMeta,
-  ): Promise<{ stdout: string; stderr: string; code: number | null }> {
-    return sshExecutor.exec(hostId, command, { meta });
-  }
-
-  /**
-   * 兼容薄转发：委托至统一执行引擎 sshExecutor.openTcpStream。
-   */
-  openTcpStreamOnHost(
-    hostId: string,
-    dstHost: string,
-    dstPort: number,
-    meta?: SshExecutionMeta,
-  ): Promise<ClientChannel> {
-    return sshExecutor.openTcpStream(hostId, dstHost, dstPort, { meta });
-  }
-
-  /**
-   * 兼容薄转发：委托至统一执行引擎 sshExecutor.execStream。
-   */
-  runCommandStreamOnHost(
-    hostId: string,
-    command: string,
-    onChunk: (chunk: string) => void,
-    signal?: AbortSignal,
-    meta?: SshExecutionMeta,
-  ): Promise<{ code: number | null }> {
-    return sshExecutor.execStream(hostId, command, onChunk, { signal, meta });
   }
 
   async refreshAllHosts(forceReconnect = false): Promise<Record<string, SshHostRuntimeStatus>> {

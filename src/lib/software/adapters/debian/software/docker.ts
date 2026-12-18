@@ -304,7 +304,8 @@ export async function syncDockerDaemonProxyOnHost(hostId: string): Promise<void>
       buildDockerDaemonProxySyncScript(proxy, { restartIfActive: true }),
     ].join("\n");
 
-    await sshExecutor.exec(hostId, runAsRootScript(checkAndSyncScript), {
+    await sshExecutor.exec(hostId, checkAndSyncScript, {
+      asRoot: true,
       meta: {
         category: "software",
         kind: "task",

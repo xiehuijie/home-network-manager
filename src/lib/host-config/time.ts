@@ -1,14 +1,11 @@
 import { sshExecutor } from "../ssh/executor";
+import { shellQuote } from "../ssh/shell";
 
 import type { HostTimeInfo, UpdateHostTimeInput } from "./types";
 
 const TIMEZONE_REGEX = /^[A-Za-z0-9_+-]+(?:\/[A-Za-z0-9_+-]+){0,3}$/;
 const NTP_SERVER_REGEX = /^[a-zA-Z0-9.:-]+$/;
 const DATETIME_REGEX = /^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}$/;
-
-function shellQuote(val: string): string {
-  return `'${val.replaceAll("'", "'\\''")}'`;
-}
 
 export function parseHostTimeOutput(output: string): HostTimeInfo {
   const lines = output.split(/\r?\n/);

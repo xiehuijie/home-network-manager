@@ -1,4 +1,6 @@
+import { withHostDeployLock } from "../deploy/host-lock";
 import { runWithTaskActivity } from "../ssh/executor";
+import type { SshExecutionMeta } from "../ssh/types";
 import { JsonFileStore } from "../storage/json-store";
 import { DATA_FILES } from "../storage/registry";
 
@@ -354,6 +356,64 @@ export class HostSoftwareService {
   }
 
   /**
+   * 统一的已校验适配器流式任务执行封装：
+   * - 校验主机系统适配器已就绪；
+   * - 按 hostId 加互斥锁防止同机并发维护冲突；
+   * - 复用外部任务上下文或自动开启/收尾 SSH 活动审计记录；
+   * - 动作完成后按需自动同步服务端软件缓存。
+   */
+  private async runVerifiedStreamAction(options: {
+    hostId: string;
+    meta: SshExecutionMeta & { asRoot?: boolean };
+    onChunk: (chunk: string) => void;
+    signal?: AbortSignal;
+    ctxOverride?: HostExecutionContext;
+    syncAfter?: {
+      softwareId?: string;
+      label: string;
+      onlyOnOk?: boolean;
+    };
+    runner: (ctx: HostExecutionContext) => Promise<StreamActionResult>;
+  }): Promise<StreamActionResult> {
+    const { hostId, meta, onChunk, signal, ctxOverride, syncAfter, runner } = options;
+
+    const executeWithCtx = async (ctx: HostExecutionContext): Promise<StreamActionResult> => {
+      const result = await runner(ctx);
+      if (syncAfter && !signal?.aborted && (!syncAfter.onlyOnOk || result.ok)) {
+        try {
+          onChunk(`\n[sync] ${syncAfter.label}\n`);
+          await this.refreshHostSoftware(
+            hostId,
+            syncAfter.softwareId ? { softwareId: syncAfter.softwareId } : {},
+            ctx,
+          );
+        } catch {
+          // 不覆盖主动作结果
+        }
+      }
+      return result;
+    };
+
+    return withHostDeployLock(hostId, () => {
+      if (ctxOverride) {
+        return executeWithCtx(ctxOverride);
+      }
+      return runWithTaskActivity(
+        hostId,
+        meta,
+        (activityId) =>
+          executeWithCtx(
+            createSshExecutionContext(hostId, {
+              ...meta,
+              appendToActivityId: activityId || undefined,
+            }),
+          ),
+        (res) => ({ ok: res.ok, exitCode: res.exitCode }),
+      );
+    });
+  }
+
+  /**
    * 流式执行单款受管软件的操作（安装 / 升级 / 卸载 / 服务控制），并在完成后自动刷新后端缓存。
    */
   async streamSoftwareAction(
@@ -389,47 +449,29 @@ export class HostSoftwareService {
       "svc-enable": "启用开机自启",
       "svc-disable": "关闭开机自启",
     };
-    const actionMeta = {
-      category: "software" as const,
-      kind: "task" as const,
-      asRoot: true,
-      reason: `${actionLabelMap[action]} ${software.meta.name}`,
-      metadata: {
-        action: actionLabelMap[action],
-        adapter: adapter.label,
-        packageName: software.meta.name,
-      },
-    };
 
-    const runAction = async (ctx: HostExecutionContext): Promise<StreamActionResult> => {
-      const result = await software.executeAction(ctx, action, onChunk, signal, unitOverride);
-      // 动作结束后立即在后端刷新该软件的缓存状态，确保所有前端窗口看到最新结果（复用同一会话上下文）
-      if (!signal?.aborted) {
-        try {
-          onChunk(`\n[sync] 正在同步「${software.meta.name}」最新状态到服务端缓存...\n`);
-          await this.refreshHostSoftware(hostId, { softwareId: software.meta.id }, ctx);
-        } catch {
-          // 不覆盖主动作结果
-        }
-      }
-      return result;
-    };
-
-    if (ctxOverride) {
-      return runAction(ctxOverride);
-    }
-    return runWithTaskActivity(
+    return this.runVerifiedStreamAction({
       hostId,
-      actionMeta,
-      (activityId) =>
-        runAction(
-          createSshExecutionContext(hostId, {
-            ...actionMeta,
-            appendToActivityId: activityId || undefined,
-          }),
-        ),
-      (res) => ({ ok: res.ok, exitCode: res.exitCode }),
-    );
+      onChunk,
+      signal,
+      ctxOverride,
+      meta: {
+        category: "software",
+        kind: "task",
+        asRoot: true,
+        reason: `${actionLabelMap[action]} ${software.meta.name}`,
+        metadata: {
+          action: actionLabelMap[action],
+          adapter: adapter.label,
+          packageName: software.meta.name,
+        },
+      },
+      syncAfter: {
+        softwareId: software.meta.id,
+        label: `正在同步「${software.meta.name}」最新状态到服务端缓存...`,
+      },
+      runner: (ctx) => software.executeAction(ctx, action, onChunk, signal, unitOverride),
+    });
   }
 
   /**
@@ -458,47 +500,30 @@ export class HostSoftwareService {
     const cachedSnap = current.software.find((s) => s.id === software.meta.id);
     const extraMeta = cachedSnap?.extraActions?.find((a) => a.id === extraActionId);
     const extraLabel = extraMeta?.label ?? extraActionId;
-    const extraActionMeta = {
-      category: "software" as const,
-      kind: "task" as const,
-      asRoot: true,
-      reason: `执行软件特殊操作：${software.meta.name} · ${extraLabel}`,
-      metadata: {
-        action: "特殊操作",
-        adapter: adapter.label,
-        packageName: software.meta.name,
-        extraAction: extraLabel,
-      },
-    };
 
-    const runExtra = async (ctx: HostExecutionContext): Promise<StreamActionResult> => {
-      const result = await software.executeExtraAction(ctx, extraActionId, onChunk, signal);
-      if (!signal?.aborted) {
-        try {
-          onChunk(`\n[sync] 正在同步「${software.meta.name}」最新状态到服务端缓存...\n`);
-          await this.refreshHostSoftware(hostId, { softwareId: software.meta.id }, ctx);
-        } catch {
-          // 不覆盖主动作结果
-        }
-      }
-      return result;
-    };
-
-    if (ctxOverride) {
-      return runExtra(ctxOverride);
-    }
-    return runWithTaskActivity(
+    return this.runVerifiedStreamAction({
       hostId,
-      extraActionMeta,
-      (activityId) =>
-        runExtra(
-          createSshExecutionContext(hostId, {
-            ...extraActionMeta,
-            appendToActivityId: activityId || undefined,
-          }),
-        ),
-      (res) => ({ ok: res.ok, exitCode: res.exitCode }),
-    );
+      onChunk,
+      signal,
+      ctxOverride,
+      meta: {
+        category: "software",
+        kind: "task",
+        asRoot: true,
+        reason: `执行软件特殊操作：${software.meta.name} · ${extraLabel}`,
+        metadata: {
+          action: "特殊操作",
+          adapter: adapter.label,
+          packageName: software.meta.name,
+          extraAction: extraLabel,
+        },
+      },
+      syncAfter: {
+        softwareId: software.meta.id,
+        label: `正在同步「${software.meta.name}」最新状态到服务端缓存...`,
+      },
+      runner: (ctx) => software.executeExtraAction(ctx, extraActionId, onChunk, signal),
+    });
   }
 
   /**
@@ -520,46 +545,29 @@ export class HostSoftwareService {
     const adapter = getSystemAdapter(current.adapterId);
     const sysActionMeta = adapter.getSystemActions().find((a) => a.id === actionId);
     const sysActionLabel = sysActionMeta?.label ?? actionId;
-    const sysMeta = {
-      category: "software" as const,
-      kind: "task" as const,
-      asRoot: true,
-      reason: `执行系统维护操作：${sysActionLabel}`,
-      metadata: {
-        action: "系统维护",
-        adapter: adapter.label,
-        extraAction: sysActionLabel,
-      },
-    };
 
-    const runSys = async (ctx: HostExecutionContext): Promise<StreamActionResult> => {
-      const result = await adapter.runSystemAction(ctx, actionId, onChunk, signal);
-      if (result.ok && !signal?.aborted) {
-        try {
-          onChunk("\n[sync] 正在刷新主机软件与系统更新缓存...\n");
-          await this.refreshHostSoftware(hostId, {}, ctx);
-        } catch {
-          // ignore
-        }
-      }
-      return result;
-    };
-
-    if (ctxOverride) {
-      return runSys(ctxOverride);
-    }
-    return runWithTaskActivity(
+    return this.runVerifiedStreamAction({
       hostId,
-      sysMeta,
-      (activityId) =>
-        runSys(
-          createSshExecutionContext(hostId, {
-            ...sysMeta,
-            appendToActivityId: activityId || undefined,
-          }),
-        ),
-      (res) => ({ ok: res.ok, exitCode: res.exitCode }),
-    );
+      onChunk,
+      signal,
+      ctxOverride,
+      meta: {
+        category: "software",
+        kind: "task",
+        asRoot: true,
+        reason: `执行系统维护操作：${sysActionLabel}`,
+        metadata: {
+          action: "系统维护",
+          adapter: adapter.label,
+          extraAction: sysActionLabel,
+        },
+      },
+      syncAfter: {
+        label: "正在刷新主机软件与系统更新缓存...",
+        onlyOnOk: true,
+      },
+      runner: (ctx) => adapter.runSystemAction(ctx, actionId, onChunk, signal),
+    });
   }
 
   /**
@@ -578,46 +586,29 @@ export class HostSoftwareService {
     }
 
     const adapter = getSystemAdapter(current.adapterId);
-    const pkgMeta = {
-      category: "software" as const,
-      kind: "task" as const,
-      asRoot: true,
-      reason: `升级系统软件包 ${packageName}`,
-      metadata: {
-        action: "系统包升级",
-        adapter: adapter.label,
-        packageName,
-      },
-    };
 
-    const runPkg = async (ctx: HostExecutionContext): Promise<StreamActionResult> => {
-      const result = await adapter.upgradeSystemPackage(ctx, packageName, onChunk, signal);
-      if (result.ok && !signal?.aborted) {
-        try {
-          onChunk("\n[sync] 正在刷新主机软件与系统更新缓存...\n");
-          await this.refreshHostSoftware(hostId, {}, ctx);
-        } catch {
-          // ignore
-        }
-      }
-      return result;
-    };
-
-    if (ctxOverride) {
-      return runPkg(ctxOverride);
-    }
-    return runWithTaskActivity(
+    return this.runVerifiedStreamAction({
       hostId,
-      pkgMeta,
-      (activityId) =>
-        runPkg(
-          createSshExecutionContext(hostId, {
-            ...pkgMeta,
-            appendToActivityId: activityId || undefined,
-          }),
-        ),
-      (res) => ({ ok: res.ok, exitCode: res.exitCode }),
-    );
+      onChunk,
+      signal,
+      ctxOverride,
+      meta: {
+        category: "software",
+        kind: "task",
+        asRoot: true,
+        reason: `升级系统软件包 ${packageName}`,
+        metadata: {
+          action: "系统包升级",
+          adapter: adapter.label,
+          packageName,
+        },
+      },
+      syncAfter: {
+        label: "正在刷新主机软件与系统更新缓存...",
+        onlyOnOk: true,
+      },
+      runner: (ctx) => adapter.upgradeSystemPackage(ctx, packageName, onChunk, signal),
+    });
   }
 
   listAdapters(): SystemAdapterMeta[] {

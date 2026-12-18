@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 
 import { sshExecutor } from "../ssh/executor";
+import { shellQuote } from "../ssh/shell";
 import { getSshHostRecord } from "../ssh/store";
 
 import type {
@@ -21,10 +22,6 @@ const ALLOWED_KEY_TYPES = new Set([
   "sk-ssh-ed25519@openssh.com",
   "sk-ecdsa-sha2-nistp256@openssh.com",
 ]);
-
-function shellQuote(val: string): string {
-  return `'${val.replaceAll("'", "'\\''")}'`;
-}
 
 export function computePublicKeyFingerprint(keyBody: string): string {
   try {

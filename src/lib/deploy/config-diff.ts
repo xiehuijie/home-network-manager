@@ -1,5 +1,4 @@
-import { runAsRootScript } from "../software/adapters/debian/helpers";
-import { sshHostMonitor } from "../ssh/monitor";
+import { sshExecutor } from "../ssh/executor";
 import type { SshExecutionMeta } from "../ssh/types";
 
 export type ConfigDiffScope = "mesh" | "proxy" | "services";
@@ -398,11 +397,10 @@ export async function inspectHostConfigDiff(
   });
 
   try {
-    const res = await sshHostMonitor.runCommandOnHost(
-      hostId,
-      runAsRootScript(readLines.join("\n")),
+    const res = await sshExecutor.exec(hostId, readLines.join("\n"), {
+      asRoot: true,
       meta,
-    );
+    });
     if (res.code !== 0) {
       const errMsg = (res.stderr || res.stdout || `退出码 ${res.code ?? "unknown"}`).trim();
       return buildErrorHostDiff(hostId, hostName, plannedFiles, errMsg);

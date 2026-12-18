@@ -4,10 +4,9 @@ import {
   inspectHostConfigDiff,
   summarizeConfigDiffPlan,
 } from "../deploy/config-diff";
+import { deployToHosts } from "../deploy/host-deployer";
 import { getGitHubAccessSettings, resolveGitHubUrl } from "../github/access";
-
-import { runAsRootScript } from "../software/adapters/debian/helpers";
-import { sshHostMonitor } from "../ssh/monitor";
+import { sshExecutor } from "../ssh/executor";
 import { getSshHostRecord } from "../ssh/store";
 
 import {
@@ -145,11 +144,14 @@ export async function verifyProxyNodes(hostIds?: string[]): Promise<{
     targetIds.map(async (hostId): Promise<[string, ProxyNodeCapability]> => {
       const hostName = getSshHostRecord(hostId)?.name ?? hostId;
       try {
-        const res = await sshHostMonitor.runCommandOnHost(hostId, runAsRootScript(probeScript), {
-          category: "proxy",
-          kind: "task",
-          reason: "探测透明代理节点 Mihomo 状态与环境",
-          metadata: { action: "状态探测" },
+        const res = await sshExecutor.exec(hostId, probeScript, {
+          asRoot: true,
+          meta: {
+            category: "proxy",
+            kind: "task",
+            reason: "探测透明代理节点 Mihomo 状态与环境",
+            metadata: { action: "状态探测" },
+          },
         });
         return [hostId, parseProxyCapabilityProbeOutput(res.stdout, hostId, hostName)];
       } catch (err) {
@@ -423,63 +425,23 @@ export async function deployTransparentProxyToNodes(
     "fi",
   ].join("\n");
 
-  const results: ProxyNodeDeployResult[] = await Promise.all(
-    targetIds.map(async (hostId): Promise<ProxyNodeDeployResult> => {
+  const results: ProxyNodeDeployResult[] = await deployToHosts(
+    targetIds.map((hostId) => {
       const hostName = getSshHostRecord(hostId)?.name ?? hostId;
-      const deployedAt = new Date().toISOString();
-      onLog?.(`\n=== [${hostName}] 开始推送 Mihomo 透明代理配置并重启服务 ===\n`);
-      try {
-        let collected = "";
-        const deployMeta = {
+      return {
+        hostId,
+        hostName,
+        script: deployScript,
+        banner: `=== [${hostName}] 开始推送 Mihomo 透明代理配置并重启服务 ===`,
+        meta: {
           category: "proxy" as const,
           kind: "task" as const,
           reason: `下发透明代理 Mihomo 配置 (${hostName})`,
           metadata: { action: "配置下发" },
-        };
-        const res = onLog
-          ? await sshHostMonitor.runCommandStreamOnHost(
-              hostId,
-              runAsRootScript(deployScript),
-              (chunk) => {
-                collected += chunk;
-                onLog(chunk);
-              },
-              undefined,
-              deployMeta,
-            )
-          : await sshHostMonitor.runCommandOnHost(
-              hostId,
-              runAsRootScript(deployScript),
-              deployMeta,
-            );
-        const output = onLog
-          ? collected.trim()
-          : [
-              ((res as { stdout?: string }).stdout ?? "").trim(),
-              ((res as { stderr?: string }).stderr ?? "").trim(),
-            ]
-              .filter(Boolean)
-              .join("\n");
-        const ok = res.code === 0;
-        if (ok) {
-          onLog?.(`\x1b[32m[OK] ${hostName} Mihomo 配置下发并启动成功\x1b[0m\n`);
-        } else {
-          onLog?.(`\x1b[31m[FAIL] ${hostName} 退出码 ${res.code ?? "unknown"}\x1b[0m\n`);
-        }
-        return {
-          hostId,
-          hostName,
-          ok,
-          deployedAt,
-          log: output || (ok ? "下发并启动成功。" : "下发失败。"),
-          error: ok ? undefined : `退出码 ${res.code ?? "unknown"}`,
-        };
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : "下发失败";
-        onLog?.(`\x1b[31m[FAIL] ${hostName}: ${msg}\x1b[0m\n`);
-        return { hostId, hostName, ok: false, deployedAt, log: msg, error: msg };
-      }
+        },
+      };
     }),
+    { onLog },
   );
 
   saveProxyDeployResults(results, [
@@ -506,11 +468,14 @@ export async function controlMihomoServiceOnNode(
   action: "start" | "stop" | "restart",
 ): Promise<TransparentProxyWorkspaceState> {
   const script = `systemctl ${action} ${MIHOMO_SERVICE_NAME}`;
-  const res = await sshHostMonitor.runCommandOnHost(hostId, runAsRootScript(script), {
-    category: "proxy",
-    kind: "task",
-    reason: `透明代理服务控制 (systemctl ${action} ${MIHOMO_SERVICE_NAME})`,
-    metadata: { action: `服务${action}` },
+  const res = await sshExecutor.exec(hostId, script, {
+    asRoot: true,
+    meta: {
+      category: "proxy",
+      kind: "task",
+      reason: `透明代理服务控制 (systemctl ${action} ${MIHOMO_SERVICE_NAME})`,
+      metadata: { action: `服务${action}` },
+    },
   });
   if (res.code !== 0) {
     throw new Error(res.stderr.trim() || `执行 systemctl ${action} 失败`);

@@ -1,4 +1,4 @@
-import { sshHostMonitor } from "./monitor";
+import { sshExecutor } from "./executor";
 
 export type SshAcceptedSessionEntry = {
   id: string;
@@ -291,11 +291,13 @@ export function parseSshAuditOutput(hostId: string, rawOutput: string): SshLogAu
 }
 
 export async function collectHostSshAuditLogs(hostId: string): Promise<SshLogAuditReport> {
-  const execResult = await sshHostMonitor.runCommandOnHost(hostId, SSH_LOG_COLLECT_SCRIPT, {
-    category: "host",
-    kind: "task",
-    reason: "采集主机 SSH 登录与拦截审计日志",
-    metadata: { action: "登录日志审计" },
+  const execResult = await sshExecutor.exec(hostId, SSH_LOG_COLLECT_SCRIPT, {
+    meta: {
+      category: "host",
+      kind: "task",
+      reason: "采集主机 SSH 登录与拦截审计日志",
+      metadata: { action: "登录日志审计" },
+    },
   });
   return parseSshAuditOutput(hostId, execResult.stdout);
 }

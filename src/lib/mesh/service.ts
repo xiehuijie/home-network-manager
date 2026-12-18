@@ -5,8 +5,8 @@ import {
   summarizeConfigDiffPlan,
 } from "../deploy/config-diff";
 import type { ConfigFileSnapshot } from "../deploy/history-types";
-import { runAsRootScript } from "../software/adapters/debian/helpers";
-import { sshHostMonitor } from "../ssh/monitor";
+import { withHostDeployLock } from "../deploy/host-lock";
+import { sshExecutor } from "../ssh/executor";
 
 import {
   buildHubRoamingWireGuardConfig,
@@ -76,11 +76,13 @@ async function probeSingleNodeCapability(
   ].join("\n");
 
   try {
-    const res = await sshHostMonitor.runCommandOnHost(hostId, script, {
-      category: "mesh",
-      kind: "task",
-      reason: "校验 Mesh 节点 WireGuard 环境与能力",
-      metadata: { action: "环境校验" },
+    const res = await sshExecutor.exec(hostId, script, {
+      meta: {
+        category: "mesh",
+        kind: "task",
+        reason: "校验 Mesh 节点 WireGuard 环境与能力",
+        metadata: { action: "环境校验" },
+      },
     });
     let canElevate = false;
     let wgInstalled = false;
@@ -282,34 +284,39 @@ async function deploySingleNode(
     ...roamLines,
   ].join("\n");
 
-  try {
-    const res = await sshHostMonitor.runCommandOnHost(node.hostId, runAsRootScript(rootScript), {
-      category: "mesh",
-      kind: "task",
-      reason: `下发 Mesh WireGuard 配置 (${node.name})`,
-      metadata: { action: "配置下发" },
-    });
-    const combinedLog = [res.stdout, res.stderr].filter(Boolean).join("\n").trim();
-    const ok = res.code === 0;
-    return {
-      hostId: node.hostId,
-      nodeName: node.name,
-      ok,
-      deployedAt,
-      log: combinedLog,
-      error: ok ? undefined : `命令返回退出码 ${res.code ?? "unknown"}`,
-    };
-  } catch (err) {
-    const message = err instanceof Error ? err.message : "下发配置失败";
-    return {
-      hostId: node.hostId,
-      nodeName: node.name,
-      ok: false,
-      deployedAt,
-      log: "",
-      error: message,
-    };
-  }
+  return withHostDeployLock(node.hostId, async () => {
+    try {
+      const res = await sshExecutor.exec(node.hostId, rootScript, {
+        asRoot: true,
+        meta: {
+          category: "mesh",
+          kind: "task",
+          reason: `下发 Mesh WireGuard 配置 (${node.name})`,
+          metadata: { action: "配置下发" },
+        },
+      });
+      const combinedLog = [res.stdout, res.stderr].filter(Boolean).join("\n").trim();
+      const ok = res.code === 0;
+      return {
+        hostId: node.hostId,
+        nodeName: node.name,
+        ok,
+        deployedAt,
+        log: combinedLog,
+        error: ok ? undefined : `命令返回退出码 ${res.code ?? "unknown"}`,
+      };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "下发配置失败";
+      return {
+        hostId: node.hostId,
+        nodeName: node.name,
+        ok: false,
+        deployedAt,
+        log: "",
+        error: message,
+      };
+    }
+  });
 }
 
 const MESH_SYSCTL_CONF_PATH = "/etc/sysctl.d/99-home-network-mesh.conf";
@@ -540,16 +547,15 @@ async function collectWgInterfaceDump(
   reason: string,
 ): Promise<MeshRoamingInterfaceRuntime> {
   try {
-    const res = await sshHostMonitor.runCommandOnHost(
-      hostId,
-      runAsRootScript(`${WG_PATH_PREFIX}wg show ${ifaceName} dump`),
-      {
+    const res = await sshExecutor.exec(hostId, `${WG_PATH_PREFIX}wg show ${ifaceName} dump`, {
+      asRoot: true,
+      meta: {
         category: "mesh",
         kind: "task",
         reason,
         metadata: { action: "状态采集", target: ifaceName },
       },
-    );
+    });
     if (res.code !== 0) {
       return {
         interfaceName: ifaceName,
@@ -696,19 +702,21 @@ export async function testMeshConnectivity(): Promise<MeshWorkspaceState> {
     pingTasks.push(
       (async (): Promise<MeshPingCheckItem> => {
         try {
-          const res = await sshHostMonitor.runCommandOnHost(
+          const res = await sshExecutor.exec(
             params.from.hostId,
             `LC_ALL=C ping -c 2 -W 2 ${params.targetIp}`,
             {
-              category: "mesh",
-              kind: "task",
-              reason:
-                params.targetType === "roaming"
-                  ? `漫游设备连通性与延迟测试 (${params.from.name} → ${params.toName} ${params.targetIp})`
-                  : `Mesh 互联互通测试 (${params.from.name} → ${params.targetIp})`,
-              metadata: {
-                action: params.targetType === "roaming" ? "漫游延迟测试" : "连通性测试",
-                target: params.targetIp,
+              meta: {
+                category: "mesh",
+                kind: "task",
+                reason:
+                  params.targetType === "roaming"
+                    ? `漫游设备连通性与延迟测试 (${params.from.name} → ${params.toName} ${params.targetIp})`
+                    : `Mesh 互联互通测试 (${params.from.name} → ${params.targetIp})`,
+                metadata: {
+                  action: params.targetType === "roaming" ? "漫游延迟测试" : "连通性测试",
+                  target: params.targetIp,
+                },
               },
             },
           );

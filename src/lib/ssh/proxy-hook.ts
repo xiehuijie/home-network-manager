@@ -1,4 +1,7 @@
+import { shellSingleQuote } from "./shell";
 import type { SshHostProxyConfig } from "./types";
+
+export { shellSingleQuote };
 
 export const DEFAULT_HOST_NO_PROXY =
   "127.0.0.1,localhost,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10";
@@ -7,13 +10,6 @@ export type EffectiveHostProxy = {
   url: string;
   noProxy: string;
 };
-
-/**
- * 安全的 POSIX sh 单引号转义：把内部 `'` 替换为 `'\''`。
- */
-export function shellSingleQuote(value: string): string {
-  return `'${value.replaceAll("'", "'\\''")}'`;
-}
 
 /**
  * 解析当前主机是否处于已启用代理状态，返回归一化后的代理 URL 与 no_proxy。
