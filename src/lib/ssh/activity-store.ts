@@ -3,6 +3,8 @@ import { mkdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 
+import { runSqliteMigrations, type SqliteMigrationStep } from "../sqlite-migrator";
+
 import type {
   SshActivityCategory,
   SshActivityDetail,
@@ -72,69 +74,174 @@ function getDbFilePath(): string {
   return join(dir, "ssh-activity.db");
 }
 
+export type SshActivityBackupRow = {
+  id: string;
+  host_id: string;
+  host_name: string;
+  category: string;
+  kind: string;
+  reason: string;
+  command_preview: string | null;
+  as_root: number;
+  proxy_url: string | null;
+  metadata_json: string | null;
+  status: string;
+  exit_code: number | null;
+  error: string | null;
+  transcript: string;
+  transcript_bytes: number;
+  started_at: string;
+  last_activity_at: string;
+  ended_at: string | null;
+  duration_ms: number | null;
+};
+
+const SSH_ACTIVITY_MIGRATIONS: readonly SqliteMigrationStep[] = [
+  {
+    version: 1,
+    description: "Initialize ssh_activities table, indexes, and legacy category normalization",
+    up: (db) => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS ssh_activities (
+          id TEXT PRIMARY KEY,
+          host_id TEXT NOT NULL,
+          host_name TEXT NOT NULL,
+          category TEXT NOT NULL,
+          kind TEXT NOT NULL DEFAULT 'task',
+          reason TEXT NOT NULL,
+          command_preview TEXT,
+          as_root INTEGER NOT NULL DEFAULT 0,
+          proxy_url TEXT,
+          metadata_json TEXT,
+          status TEXT NOT NULL,
+          exit_code INTEGER,
+          error TEXT,
+          transcript TEXT NOT NULL DEFAULT '',
+          transcript_bytes INTEGER NOT NULL DEFAULT 0,
+          started_at TEXT NOT NULL,
+          last_activity_at TEXT NOT NULL,
+          ended_at TEXT,
+          duration_ms INTEGER
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_ssh_act_host_started
+          ON ssh_activities(host_id, started_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_ssh_act_host_status
+          ON ssh_activities(host_id, status, last_activity_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_ssh_act_host_cat
+          ON ssh_activities(host_id, category, started_at DESC);
+      `);
+
+      // 兼容旧版数据库结构：按需补充 kind 与 metadata_json 列，并将旧细粒度分类迁移至模块分类
+      const cols = db.prepare("PRAGMA table_info(ssh_activities)").all() as Array<{ name: string }>;
+      const colNames = new Set(cols.map((c) => c.name));
+      if (!colNames.has("kind")) {
+        db.exec("ALTER TABLE ssh_activities ADD COLUMN kind TEXT NOT NULL DEFAULT 'task'");
+      }
+      if (!colNames.has("metadata_json")) {
+        db.exec("ALTER TABLE ssh_activities ADD COLUMN metadata_json TEXT");
+      }
+
+      // 一次性平滑迁移旧分类名称到按模块划分的新分类
+      db.exec(`
+        UPDATE ssh_activities SET category = 'host', kind = 'session', metadata_json = COALESCE(metadata_json, '{"action":"保活长连接"}') WHERE category = 'host_keepalive';
+        UPDATE ssh_activities SET category = 'host', kind = 'task', metadata_json = COALESCE(metadata_json, '{"action":"连接测试"}') WHERE category = 'connection_test';
+        UPDATE ssh_activities SET category = 'host', kind = 'task', metadata_json = COALESCE(metadata_json, '{"action":"登录日志审计"}') WHERE category = 'log_audit';
+        UPDATE ssh_activities SET category = 'terminal', kind = 'session', metadata_json = COALESCE(metadata_json, '{"action":"手动终端","terminalMode":"manual"}') WHERE category = 'terminal_manual';
+        UPDATE ssh_activities SET category = 'terminal', kind = 'session', metadata_json = COALESCE(metadata_json, '{"action":"AI 终端","terminalMode":"ai"}') WHERE category = 'terminal_ai';
+        UPDATE ssh_activities SET category = 'software', kind = 'task', metadata_json = COALESCE(metadata_json, '{"action":"软件探测"}') WHERE category = 'software_probe';
+        UPDATE ssh_activities SET category = 'software', kind = 'task', metadata_json = COALESCE(metadata_json, '{"action":"安装"}') WHERE category = 'software_install';
+        UPDATE ssh_activities SET category = 'software', kind = 'task', metadata_json = COALESCE(metadata_json, '{"action":"升级"}') WHERE category = 'software_upgrade';
+        UPDATE ssh_activities SET category = 'software', kind = 'task', metadata_json = COALESCE(metadata_json, '{"action":"卸载"}') WHERE category = 'software_uninstall';
+        UPDATE ssh_activities SET category = 'software', kind = 'task', metadata_json = COALESCE(metadata_json, '{"action":"软件维护"}') WHERE category = 'software_action';
+        UPDATE ssh_activities SET category = 'mesh', kind = 'task' WHERE category = 'mesh_ops';
+        UPDATE ssh_activities SET category = 'proxy', kind = 'task' WHERE category = 'proxy_ops';
+        UPDATE ssh_activities SET category = 'services', kind = 'task' WHERE category = 'service_ops';
+        UPDATE ssh_activities SET category = 'tunnel', kind = 'session' WHERE category = 'tcp_tunnel';
+        UPDATE ssh_activities SET category = 'files', kind = 'task' WHERE category = 'file_transfer';
+      `);
+    },
+  },
+];
+
 function initSchema(db: DatabaseSync): void {
   db.exec(`
     PRAGMA journal_mode = WAL;
     PRAGMA synchronous = NORMAL;
-
-    CREATE TABLE IF NOT EXISTS ssh_activities (
-      id TEXT PRIMARY KEY,
-      host_id TEXT NOT NULL,
-      host_name TEXT NOT NULL,
-      category TEXT NOT NULL,
-      kind TEXT NOT NULL DEFAULT 'task',
-      reason TEXT NOT NULL,
-      command_preview TEXT,
-      as_root INTEGER NOT NULL DEFAULT 0,
-      proxy_url TEXT,
-      metadata_json TEXT,
-      status TEXT NOT NULL,
-      exit_code INTEGER,
-      error TEXT,
-      transcript TEXT NOT NULL DEFAULT '',
-      transcript_bytes INTEGER NOT NULL DEFAULT 0,
-      started_at TEXT NOT NULL,
-      last_activity_at TEXT NOT NULL,
-      ended_at TEXT,
-      duration_ms INTEGER
-    );
-
-    CREATE INDEX IF NOT EXISTS idx_ssh_act_host_started
-      ON ssh_activities(host_id, started_at DESC);
-    CREATE INDEX IF NOT EXISTS idx_ssh_act_host_status
-      ON ssh_activities(host_id, status, last_activity_at DESC);
-    CREATE INDEX IF NOT EXISTS idx_ssh_act_host_cat
-      ON ssh_activities(host_id, category, started_at DESC);
   `);
+  runSqliteMigrations(db, SSH_ACTIVITY_MIGRATIONS);
+}
 
-  // 兼容旧版数据库结构：按需补充 kind 与 metadata_json 列，并将旧细粒度分类迁移至模块分类
-  const cols = db.prepare("PRAGMA table_info(ssh_activities)").all() as Array<{ name: string }>;
-  const colNames = new Set(cols.map((c) => c.name));
-  if (!colNames.has("kind")) {
-    db.exec("ALTER TABLE ssh_activities ADD COLUMN kind TEXT NOT NULL DEFAULT 'task'");
-  }
-  if (!colNames.has("metadata_json")) {
-    db.exec("ALTER TABLE ssh_activities ADD COLUMN metadata_json TEXT");
-  }
+/**
+ * 在暂存目录中从备份数据重建全新的 ssh-activity.db 文件，
+ * 并将导出瞬间处于 active 状态的记录安全归档为 closed。
+ */
+export function writeSshActivityDatabaseForRestore(
+  dbPath: string,
+  rows: readonly SshActivityBackupRow[],
+  exportedAtIso: string,
+): void {
+  const db = new DatabaseSync(dbPath);
+  try {
+    initSchema(db);
+    if (rows.length > 0) {
+      const stmt = db.prepare(`
+        INSERT OR REPLACE INTO ssh_activities (
+          id, host_id, host_name, category, kind, reason, command_preview,
+          as_root, proxy_url, metadata_json, status, exit_code, error,
+          transcript, transcript_bytes, started_at, last_activity_at, ended_at, duration_ms
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        for (const row of rows) {
+          const isActive = row.status === "active";
+          const normalizedStatus = isActive ? "closed" : row.status;
+          const normalizedEndedAt = isActive
+            ? (row.ended_at ?? exportedAtIso)
+            : (row.ended_at ?? null);
+          const normalizedError = isActive
+            ? (row.error ?? "备份导出时处于活跃状态，恢复后自动归档")
+            : (row.error ?? null);
 
-  // 一次性平滑迁移旧分类名称到按模块划分的新分类
-  db.exec(`
-    UPDATE ssh_activities SET category = 'host', kind = 'session', metadata_json = COALESCE(metadata_json, '{"action":"保活长连接"}') WHERE category = 'host_keepalive';
-    UPDATE ssh_activities SET category = 'host', kind = 'task', metadata_json = COALESCE(metadata_json, '{"action":"连接测试"}') WHERE category = 'connection_test';
-    UPDATE ssh_activities SET category = 'host', kind = 'task', metadata_json = COALESCE(metadata_json, '{"action":"登录日志审计"}') WHERE category = 'log_audit';
-    UPDATE ssh_activities SET category = 'terminal', kind = 'session', metadata_json = COALESCE(metadata_json, '{"action":"手动终端","terminalMode":"manual"}') WHERE category = 'terminal_manual';
-    UPDATE ssh_activities SET category = 'terminal', kind = 'session', metadata_json = COALESCE(metadata_json, '{"action":"AI 终端","terminalMode":"ai"}') WHERE category = 'terminal_ai';
-    UPDATE ssh_activities SET category = 'software', kind = 'task', metadata_json = COALESCE(metadata_json, '{"action":"软件探测"}') WHERE category = 'software_probe';
-    UPDATE ssh_activities SET category = 'software', kind = 'task', metadata_json = COALESCE(metadata_json, '{"action":"安装"}') WHERE category = 'software_install';
-    UPDATE ssh_activities SET category = 'software', kind = 'task', metadata_json = COALESCE(metadata_json, '{"action":"升级"}') WHERE category = 'software_upgrade';
-    UPDATE ssh_activities SET category = 'software', kind = 'task', metadata_json = COALESCE(metadata_json, '{"action":"卸载"}') WHERE category = 'software_uninstall';
-    UPDATE ssh_activities SET category = 'software', kind = 'task', metadata_json = COALESCE(metadata_json, '{"action":"软件维护"}') WHERE category = 'software_action';
-    UPDATE ssh_activities SET category = 'mesh', kind = 'task' WHERE category = 'mesh_ops';
-    UPDATE ssh_activities SET category = 'proxy', kind = 'task' WHERE category = 'proxy_ops';
-    UPDATE ssh_activities SET category = 'services', kind = 'task' WHERE category = 'service_ops';
-    UPDATE ssh_activities SET category = 'tunnel', kind = 'session' WHERE category = 'tcp_tunnel';
-    UPDATE ssh_activities SET category = 'files', kind = 'task' WHERE category = 'file_transfer';
-  `);
+          stmt.run(
+            row.id,
+            row.host_id,
+            row.host_name,
+            row.category,
+            row.kind || "task",
+            row.reason,
+            row.command_preview ?? null,
+            row.as_root ? 1 : 0,
+            row.proxy_url ?? null,
+            row.metadata_json ?? null,
+            normalizedStatus,
+            row.exit_code ?? null,
+            normalizedError,
+            row.transcript ?? "",
+            Number(row.transcript_bytes ?? 0),
+            row.started_at,
+            row.last_activity_at || row.started_at,
+            normalizedEndedAt,
+            row.duration_ms ?? null,
+          );
+        }
+        db.exec("COMMIT");
+      } catch (err) {
+        try {
+          db.exec("ROLLBACK");
+        } catch {
+          // ignore
+        }
+        throw err;
+      }
+    }
+    // 切换为 DELETE 日志模式后关闭，避免暂存目录遗留额外 -wal/-shm 文件
+    db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+    db.exec("PRAGMA journal_mode = DELETE;");
+  } finally {
+    db.close();
+  }
 }
 
 function trimTranscriptRolling(raw: string): string {
@@ -699,6 +806,86 @@ export class SshActivityStore {
       if (entry.summary.hostId === hostId) {
         this.closeActivity(id, { status: "closed", error: reason });
       }
+    }
+  }
+
+  /**
+   * 导出全量 SSH 会话活动记录：先将内存中未刷盘的活跃会话缓冲同步到 SQLite，再无截断导出全表。
+   */
+  exportAllRowsForBackup(): SshActivityBackupRow[] {
+    for (const entry of this.shared.activeEntries.values()) {
+      this.flushEntryToDb(entry);
+    }
+    const db = this.getDb();
+    const rows = db
+      .prepare(
+        `SELECT id, host_id, host_name, category, kind, reason, command_preview,
+                as_root, proxy_url, metadata_json, status, exit_code, error,
+                transcript, transcript_bytes, started_at, last_activity_at, ended_at, duration_ms
+         FROM ssh_activities
+         ORDER BY started_at ASC`,
+      )
+      .all() as ActivityRow[];
+
+    return rows.map((row) => ({
+      id: row.id,
+      host_id: row.host_id,
+      host_name: row.host_name,
+      category: row.category,
+      kind: row.kind ?? "task",
+      reason: row.reason,
+      command_preview: row.command_preview ?? null,
+      as_root: Number(row.as_root ?? 0),
+      proxy_url: row.proxy_url ?? null,
+      metadata_json: row.metadata_json ?? null,
+      status: row.status,
+      exit_code: row.exit_code ?? null,
+      error: row.error ?? null,
+      transcript: row.transcript ?? "",
+      transcript_bytes: Number(row.transcript_bytes ?? 0),
+      started_at: row.started_at,
+      last_activity_at: row.last_activity_at,
+      ended_at: row.ended_at ?? null,
+      duration_ms: row.duration_ms ?? null,
+    }));
+  }
+
+  /**
+   * 备份恢复前彻底释放所有内存活跃订阅者、防抖定时器与 SQLite 文件句柄（防止 Windows/Linux 文件锁冲突）。
+   */
+  prepareForRestore(): void {
+    const nowIso = new Date().toISOString();
+    for (const entry of this.shared.activeEntries.values()) {
+      if (entry.flushTimer) {
+        clearTimeout(entry.flushTimer);
+        entry.flushTimer = null;
+      }
+      entry.dirty = false;
+      for (const listener of entry.listeners) {
+        try {
+          listener({
+            type: "done",
+            status: "closed",
+            exitCode: null,
+            error: "系统正在恢复备份配置，会话已重置",
+            endedAt: nowIso,
+            durationMs: 0,
+          });
+        } catch {
+          // ignore
+        }
+      }
+      entry.listeners.clear();
+    }
+    this.shared.activeEntries.clear();
+    if (this.shared.db) {
+      try {
+        this.shared.db.close();
+      } catch {
+        // ignore
+      }
+      this.shared.db = null;
+      this.shared.dbPath = null;
     }
   }
 

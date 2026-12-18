@@ -381,3 +381,11 @@ export function extractTokenFromHost(rawHost: string | undefined): string | null
   if (!/^pv-[a-f0-9]{12}$/.test(label)) return null;
   return label;
 }
+
+/**
+ * 备份恢复前清空所有活跃的内网 Web 预览会话与一次性票据。
+ */
+export function clearAllPreviewSessions(): void {
+  sessions.clear();
+  tickets.clear();
+}

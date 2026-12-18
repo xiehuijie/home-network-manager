@@ -549,6 +549,12 @@ class SshTerminalSessionManager {
       }
     }
   }
+
+  closeAllSessions(reason = "系统正在导入备份配置，终端会话已自动关闭。"): void {
+    for (const id of Array.from(this.sessions.keys())) {
+      this.closeSession(id, reason);
+    }
+  }
 }
 
 export const sshSessionManager: SshTerminalSessionManager = new SshTerminalSessionManager();

@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { jsonSchema, stepCountIs, streamText, tool, type ModelMessage } from "ai";
 
-import { sshSessionManager } from "@/lib/ssh/session-manager";
-import { getSshHostRecord } from "@/lib/ssh/store";
+import { sshSessionManager } from "../ssh/session-manager";
+import { getSshHostRecord } from "../ssh/store";
 
 import { assessCommandRisk, type ApprovalPolicy, type CommandRiskLevel } from "./command-safety";
 import { buildLanguageModel } from "./provider-registry";
@@ -102,6 +102,20 @@ export function resolveAiTerminalApproval(
   pendingApprovals.delete(approvalId);
   entry.resolve({ approved, note });
   return true;
+}
+
+/**
+ * 备份恢复前拒绝并清空所有等待人工确认的 AI 终端命令。
+ */
+export function clearPendingAiTerminalApprovals(reason = "系统正在导入备份配置，审批已取消"): void {
+  for (const [approvalId, entry] of Array.from(pendingApprovals.entries())) {
+    pendingApprovals.delete(approvalId);
+    try {
+      entry.resolve({ approved: false, note: reason });
+    } catch {
+      // ignore
+    }
+  }
 }
 
 function waitForApproval(

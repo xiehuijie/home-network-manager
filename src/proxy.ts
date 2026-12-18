@@ -1,9 +1,14 @@
 import { NextResponse, type NextRequest } from "next/server";
 
-import { AUTH_COOKIE_NAME, verifySessionToken } from "@/lib/auth";
+import { AUTH_COOKIE_NAME, isAdminPasswordConfigured, verifySessionToken } from "@/lib/auth";
 
 const PUBLIC_PATHS = new Set(["/login"]);
 const PUBLIC_API_PATHS = new Set(["/api/auth/login", "/api/auth/logout"]);
+/** 仅在系统尚未初始化管理员密码时放行的首次备份恢复接口 */
+const INITIAL_SETUP_BACKUP_API_PATHS = new Set([
+  "/api/settings/backup/inspect",
+  "/api/settings/backup/import",
+]);
 
 export function proxy(request: NextRequest) {
   const { pathname, search } = request.nextUrl;
@@ -13,6 +18,11 @@ export function proxy(request: NextRequest) {
 
   // 放行登录/登出公开接口
   if (PUBLIC_API_PATHS.has(pathname)) {
+    return NextResponse.next();
+  }
+
+  // 未初始化密码的新空实例：允许通过备份恢复接口执行预检与导入初始化
+  if (INITIAL_SETUP_BACKUP_API_PATHS.has(pathname) && !isAdminPasswordConfigured()) {
     return NextResponse.next();
   }
 

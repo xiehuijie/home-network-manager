@@ -7,6 +7,8 @@ import { useRef, useState, type FormEvent } from "react";
 import { GlassActionButton, GlassBadge, GlassCard } from "@home-network/liquid-glass";
 import { GlassInput } from "@home-network/liquid-glass/glass-input";
 
+import { BackupRestoreDialog } from "@/app/components/backup-restore-dialog";
+
 type LoginFormProps = {
   nextPath: string;
   passwordConfigured: boolean;
@@ -44,6 +46,7 @@ export function LoginForm({ nextPath, passwordConfigured }: LoginFormProps) {
   const [confirmPassword, setConfirmPassword] = useState("");
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [resetKey, setResetKey] = useState(0);
+  const [restoreDialogOpen, setRestoreDialogOpen] = useState(false);
   const actionWrapRef = useRef<HTMLDivElement | null>(null);
   const targetRouteRef = useRef<string>(nextPath || "/dashboard");
 
@@ -233,7 +236,27 @@ export function LoginForm({ nextPath, passwordConfigured }: LoginFormProps) {
             </GlassActionButton>
           </div>
         </form>
+
+        {isSetupMode ? (
+          <div className="border-t border-black/8 pt-4 text-center dark:border-white/10">
+            <button
+              type="button"
+              onClick={() => setRestoreDialogOpen(true)}
+              className="text-xs font-medium text-sky-700 underline-offset-4 transition hover:underline dark:text-sky-300"
+            >
+              已有备份数据包（*.bin）？从备份直接恢复并初始化
+            </button>
+          </div>
+        ) : null}
       </div>
+
+      {isSetupMode ? (
+        <BackupRestoreDialog
+          open={restoreDialogOpen}
+          onOpenChange={setRestoreDialogOpen}
+          mode="initial-setup"
+        />
+      ) : null}
     </GlassCard>
   );
 }

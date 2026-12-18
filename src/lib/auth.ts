@@ -19,7 +19,7 @@ export type AuthPasswordStatus = {
   updatedAt: string | null;
 };
 
-type StoredAuthRecord = {
+export type StoredAuthRecord = {
   version: 1;
   passwordHash: string;
   sessionVersion: string;
@@ -109,6 +109,58 @@ function validateNewPassword(password: string): void {
   if (password.length < MIN_ADMIN_PASSWORD_LENGTH) {
     throw new Error(`密码长度至少需要 ${MIN_ADMIN_PASSWORD_LENGTH} 位。`);
   }
+}
+
+export function isValidScryptHash(storedHash: unknown): storedHash is string {
+  if (typeof storedHash !== "string") {
+    return false;
+  }
+  const parts = storedHash.split("$");
+  if (parts.length !== 3 || parts[0] !== "scrypt") {
+    return false;
+  }
+  const [, salt, expectedHex] = parts;
+  return Boolean(
+    salt &&
+    expectedHex &&
+    /^[a-f0-9]+$/i.test(salt) &&
+    /^[a-f0-9]+$/i.test(expectedHex) &&
+    expectedHex.length >= 64 &&
+    expectedHex.length % 2 === 0,
+  );
+}
+
+export function verifyPasswordAgainstHash(password: string, storedHash: string): boolean {
+  if (!password || !isValidScryptHash(storedHash)) {
+    return false;
+  }
+  return verifyScryptHash(password, storedHash);
+}
+
+/**
+ * 导出当前管理员密码哈希记录供全量备份使用。
+ */
+export function exportAuthRecordForBackup(): StoredAuthRecord | null {
+  return readStoredAuthRecord();
+}
+
+/**
+ * 基于备份包中的认证记录构造恢复记录：
+ * 保留原密码 scrypt 哈希与更新时间，同时强制轮换 sessionVersion 以立即失效旧设备登录会话。
+ */
+export function createRestoredAuthRecord(record: StoredAuthRecord): StoredAuthRecord {
+  if (!isValidScryptHash(record.passwordHash)) {
+    throw new Error("备份数据包中的管理员密码哈希格式无效。");
+  }
+  return {
+    version: 1,
+    passwordHash: record.passwordHash,
+    sessionVersion: randomBytes(16).toString("hex"),
+    updatedAt:
+      typeof record.updatedAt === "string" && record.updatedAt
+        ? record.updatedAt
+        : new Date().toISOString(),
+  };
 }
 
 /**

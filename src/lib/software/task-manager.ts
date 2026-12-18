@@ -367,6 +367,23 @@ export class SoftwareTaskManager {
     this.tasks.delete(taskId);
     return { ok: true };
   }
+
+  hasRunningTasks(): boolean {
+    for (const task of this.tasks.values()) {
+      if (task.status === "running") {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  clearFinishedTasks(): void {
+    for (const [id, task] of Array.from(this.tasks.entries())) {
+      if (task.status !== "running") {
+        this.tasks.delete(id);
+      }
+    }
+  }
 }
 
 const globalForTasks = globalThis as unknown as {

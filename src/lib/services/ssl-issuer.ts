@@ -147,6 +147,11 @@ export function isCertificateIssuing(certId: string): boolean {
   return issuingCertTasks.has(certId);
 }
 
+/** 查询当前是否存在正在执行中的 ACME 证书签发任务 */
+export function hasIssuingCertificates(): boolean {
+  return issuingCertTasks.size > 0;
+}
+
 /**
  * 在后端异步启动 ACME 证书签发任务并立即持久化 `status: "issuing"`，
  * 浏览器刷新或切换页面后均可从后端实时获取真实签发状态。

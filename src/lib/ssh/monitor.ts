@@ -383,6 +383,17 @@ export class SshHostMonitor {
     sshConnectionPool.removeHost(hostId);
     sshActivityStore.closeAllForHost(hostId, "主机已删除，会话关闭");
   }
+
+  /**
+   * 备份恢复前重置所有主机监控状态并断开长连接池（保留轮询定时器供恢复后重新探活）。
+   */
+  resetForRestore(): void {
+    for (const entry of this.shared.entries.values()) {
+      entry.unsubDisconnect?.();
+    }
+    this.shared.entries.clear();
+    sshConnectionPool.dispose();
+  }
 }
 
 export const sshHostMonitor: SshHostMonitor = new SshHostMonitor();

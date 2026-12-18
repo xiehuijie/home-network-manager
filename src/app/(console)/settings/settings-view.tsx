@@ -14,6 +14,7 @@ import { GlassSelect } from "@home-network/liquid-glass/glass-select";
 import { BorderBeam } from "@home-network/magic-ui/border-beam";
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
 
+import { BackupRestorePanel } from "@/app/components/backup-restore-dialog";
 import { DraggableGlassDialog } from "../components/draggable-glass-dialog";
 
 import {
@@ -31,7 +32,7 @@ import type {
 } from "@/lib/github/access";
 import { applyThemePreference, getStoredThemePreference, type ThemePreference } from "@/lib/theme";
 
-type SettingsSection = "appearance" | "network" | "security" | "ai";
+type SettingsSection = "appearance" | "network" | "security" | "backup" | "ai";
 
 const SAMPLE_GITHUB_URL =
   "https://github.com/jeessy2/ddns-go/releases/download/v6.18.2/ddns-go_6.18.2_linux_x86_64.tar.gz";
@@ -164,6 +165,10 @@ export function SettingsView() {
   const [updatingPassword, setUpdatingPassword] = useState(false);
   const [passwordError, setPasswordError] = useState<string | null>(null);
   const [passwordSuccess, setPasswordSuccess] = useState<string | null>(null);
+
+  // 数据备份导出状态
+  const [exportingBackup, setExportingBackup] = useState(false);
+  const [exportError, setExportError] = useState<string | null>(null);
 
   // 网络与镜像（GitHub 访问方式）状态
   const [githubPresets, setGithubPresets] =
@@ -448,6 +453,40 @@ export function SettingsView() {
     setTestResult(null);
   }
 
+  async function handleExportBackup() {
+    if (exportingBackup) return;
+    setExportingBackup(true);
+    setExportError(null);
+    try {
+      const res = await fetch(
+        `/api/settings/backup/export?theme=${encodeURIComponent(themePref)}`,
+        { method: "GET" },
+      );
+      if (!res.ok) {
+        const data = (await res.json().catch(() => null)) as { error?: string } | null;
+        setExportError(data?.error ?? "导出全量备份失败，请重试。");
+        return;
+      }
+      const disposition = res.headers.get("content-disposition") ?? "";
+      const filenameMatch = /filename="([^"]+)"/i.exec(disposition);
+      const filename = filenameMatch?.[1] ?? "home-network-backup.bin";
+
+      const blob = await res.blob();
+      const url = window.URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.URL.revokeObjectURL(url);
+    } catch {
+      setExportError("网络请求异常，无法下载备份文件。");
+    } finally {
+      setExportingBackup(false);
+    }
+  }
+
   async function handleSaveGlobal(patch?: Partial<AiSettingsConfig>) {
     setSavingGlobal(true);
     setGlobalSavedHint(false);
@@ -620,6 +659,7 @@ export function SettingsView() {
               { id: "appearance", title: "外观与主题", desc: "浅色 / 深色 / 跟随系统" },
               { id: "network", title: "网络与镜像", desc: "GitHub 访问方式与加速镜像" },
               { id: "security", title: "账号与安全", desc: "修改管理员登录密码" },
+              { id: "backup", title: "数据与备份", desc: "全量二进制导出与覆盖恢复" },
               { id: "ai", title: "AI 助手", desc: "服务商、密钥与模型网关" },
             ] as const
           ).map((item) => {
@@ -652,7 +692,7 @@ export function SettingsView() {
                 </p>
               </div>
 
-              <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl bg-black/[0.03] p-4 dark:bg-white/[0.04]">
+              <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-slate-900/10 bg-white/55 p-4 dark:border-white/10 dark:bg-white/[0.04]">
                 <div>
                   <div className="text-xs font-medium">界面色彩模式</div>
                   <div className="mt-0.5 text-[11px] opacity-60">
@@ -975,6 +1015,67 @@ export function SettingsView() {
                 文件，刷新登录页后即可重新设置管理员密码并登录。
               </p>
             </GlassCard>
+          ) : section === "backup" ? (
+            <>
+              <GlassCard className="flex flex-col gap-4 p-5">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <h2 className="text-base font-semibold tracking-tight">导出全量配置备份</h2>
+                    <p className="mt-0.5 text-xs opacity-65">
+                      将控制台全部配置、证书私钥与完整 SQLite 数据库（SSH
+                      会话历史、网关流量日志与采集偏移量）打包压缩为单文件{" "}
+                      <code className="font-mono">*.bin</code> 二进制备份包，内置魔术头、版本号与
+                      SHA-256 完整性校验。
+                    </p>
+                  </div>
+                  <GlassBadge tint={0.72} className="bg-sky-500 text-white">
+                    v1 · Gzip 二进制
+                  </GlassBadge>
+                </div>
+
+                <div className="rounded-2xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-[11px] leading-relaxed text-amber-800 dark:text-amber-200">
+                  安全提示：备份包未加密，解压后包含所有 SSH 私钥与密码、WireGuard 密钥、SSL
+                  证书私钥、DNS API 凭证、机场订阅链接与 AI
+                  模型密钥，请妥善保管，切勿上传至公开仓库或公网分享链接。
+                </div>
+
+                {exportError ? (
+                  <div
+                    role="alert"
+                    className="rounded-2xl border border-rose-500/30 bg-rose-500/12 px-3.5 py-2 text-xs text-rose-700 dark:text-rose-200"
+                  >
+                    {exportError}
+                  </div>
+                ) : null}
+
+                <div className="flex flex-wrap items-center gap-3 pt-1">
+                  <GlassButton
+                    type="button"
+                    material="tinted"
+                    className="bg-sky-600 text-white"
+                    onClick={() => void handleExportBackup()}
+                    disabled={exportingBackup}
+                  >
+                    {exportingBackup ? "正在打包导出…" : "导出全量备份 (.bin)"}
+                  </GlassButton>
+                  <span className="text-[11px] opacity-60">
+                    包含管理员登录密码哈希、SSH
+                    主机、会话历史、组网、透明代理、服务网关、证书与系统设置
+                  </span>
+                </div>
+              </GlassCard>
+
+              <GlassCard className="flex flex-col gap-4 p-5">
+                <div>
+                  <h2 className="text-base font-semibold tracking-tight">导入备份并全量覆盖恢复</h2>
+                  <p className="mt-0.5 text-xs opacity-65">
+                    导入会清空当前实例已有的全部配置与历史数据并完全切换为备份包内容。导入前将自动预检结构与版本迁移路径，并要求二次确认及输入该备份包的管理员密码。
+                  </p>
+                </div>
+
+                <BackupRestorePanel mode="overwrite" />
+              </GlassCard>
+            </>
           ) : (
             <>
               {/* AI 助手局部顶部操作 */}
@@ -1253,7 +1354,6 @@ export function SettingsView() {
               API Key {currentPreset.requiresApiKey ? "*" : "（本地免鉴权可留空）"}
             </span>
             <GlassInput
-              type="password"
               className="w-full! min-w-0 font-mono"
               placeholder="sk-..."
               value={apiKey}
@@ -1263,7 +1363,7 @@ export function SettingsView() {
             />
           </label>
 
-          <div className="flex min-w-0 flex-col gap-2 rounded-2xl bg-black/[0.03] p-3 dark:bg-white/[0.04]">
+          <div className="flex min-w-0 flex-col gap-2 rounded-2xl border border-slate-900/10 bg-white/55 p-3 dark:border-white/10 dark:bg-white/[0.04]">
             <div className="flex min-w-0 flex-col gap-2 sm:flex-row sm:items-end">
               <label className="flex min-w-0 flex-1 flex-col gap-1.5">
                 <span className="text-xs font-medium opacity-75">模型 ID (Model) *</span>
