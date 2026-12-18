@@ -24,7 +24,8 @@ import {
   signVolcengineV4Headers,
   splitRootDomain,
 } from "./dns-providers";
-import { parseDdnsGoYaml } from "./ssl-issuer";
+import { buildCertZipBuffer, parseDdnsGoYaml, shouldAutoRenewCertificate } from "./ssl-issuer";
+import { setCertificateAutoRenew, upsertCertificateRecord } from "./store";
 import {
   closeTrafficDb,
   getLogOffset,
@@ -326,6 +327,56 @@ dnsconf:
       /^HMAC-SHA256 Credential=volc_ak\/20261218\/cn-north-1\/DNS\/request,/,
     );
   });
+
+  it("evaluates 7-day auto-renewal eligibility and packages certificate ZIP archive", () => {
+    const now = Date.parse("2026-12-18T00:00:00Z");
+    const baseCert = {
+      id: "cert-1",
+      name: "demo",
+      domains: ["*.example.com"],
+      source: "acme" as const,
+      dnsProvider: "tencentcloud" as const,
+      dnsCredentials: {
+        provider: "tencentcloud" as const,
+        accessKeyId: "AKID",
+        accessKeySecret: "SK",
+      },
+      autoRenew: true,
+      status: "valid" as const,
+      createdAt: "2026-10-01T00:00:00Z",
+      updatedAt: "2026-10-01T00:00:00Z",
+    };
+
+    expect(shouldAutoRenewCertificate({ ...baseCert, notAfter: "2026-12-23T00:00:00Z" }, now)).toBe(
+      true,
+    );
+    expect(shouldAutoRenewCertificate({ ...baseCert, notAfter: "2026-12-28T00:00:00Z" }, now)).toBe(
+      false,
+    );
+    expect(
+      shouldAutoRenewCertificate(
+        { ...baseCert, autoRenew: false, notAfter: "2026-12-20T00:00:00Z" },
+        now,
+      ),
+    ).toBe(false);
+    expect(
+      shouldAutoRenewCertificate(
+        { ...baseCert, source: "manual", notAfter: "2026-12-20T00:00:00Z" },
+        now,
+      ),
+    ).toBe(false);
+
+    const zip = buildCertZipBuffer([
+      { name: "fullchain.pem", content: "CERT-DATA" },
+      { name: "privkey.pem", content: "KEY-DATA" },
+    ]);
+    expect(zip.readUInt32LE(0)).toBe(0x04034b50);
+    expect(zip.readUInt32LE(zip.length - 22)).toBe(0x06054b50);
+    expect(zip.toString("utf8")).toContain("fullchain.pem");
+    expect(zip.toString("utf8")).toContain("privkey.pem");
+    expect(zip.toString("utf8")).toContain("CERT-DATA");
+    expect(zip.toString("utf8")).toContain("KEY-DATA");
+  });
 });
 
 describe("services / log parsers & SQLite traffic-db", () => {
@@ -474,6 +525,17 @@ describe("services / log parsers & SQLite traffic-db", () => {
     const filtered = queryTrafficStats({ rangeHours: 24, search: "upload" });
     expect(filtered.summary.totalRequests).toBe(1);
     expect(filtered.recentHttp[0]?.uri).toBe("/api/upload");
+
+    const { cert } = upsertCertificateRecord({
+      name: "自动续签测试证书",
+      domains: ["example.com"],
+      source: "acme",
+      dnsProvider: "tencentcloud",
+      dnsCredentials: { provider: "tencentcloud", accessKeyId: "ak", accessKeySecret: "sk" },
+    });
+    expect(cert.autoRenew).toBe(true);
+    const disabledState = setCertificateAutoRenew(cert.id, false);
+    expect(disabledState.certificates.find((c) => c.id === cert.id)?.autoRenew).toBe(false);
   });
 });
 

@@ -39,7 +39,7 @@ describe("ssh host store & fingerprint utils", () => {
     expect(fp.endsWith("=")).toBe(false);
   });
 
-  it("stores credentials in plain JSON file and masks them in public view", () => {
+  it("stores credentials in plain JSON file and exposes them in public view for editing", () => {
     const created = createSshHost({
       name: "OpenWrt Main",
       host: "192.168.1.1",
@@ -53,7 +53,7 @@ describe("ssh host store & fingerprint utils", () => {
 
     expect(created.hasPassword).toBe(true);
     expect(created.hasPrivateKey).toBe(false);
-    expect("password" in created).toBe(false);
+    expect(created.password).toBe("super-secret-router-pass");
 
     const record = getSshHostRecord(created.id);
     expect(record?.password).toBe("super-secret-router-pass");

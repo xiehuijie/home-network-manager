@@ -21,12 +21,11 @@ function getHostsFilePath(): string {
 }
 
 export function toPublicHost(record: SshHostRecord): SshHostPublic {
-  const { password, passphrase, ...rest } = record;
   return {
-    ...rest,
-    hasPassword: Boolean(password && password.length > 0),
+    ...record,
+    hasPassword: Boolean(record.password && record.password.length > 0),
     hasPrivateKey: Boolean(record.privateKey && record.privateKey.length > 0),
-    hasPassphrase: Boolean(passphrase && passphrase.length > 0),
+    hasPassphrase: Boolean(record.passphrase && record.passphrase.length > 0),
   };
 }
 
@@ -214,7 +213,7 @@ export function updateSshHost(id: string, patch: SshHostUpdateInput): SshHostPub
         ? patch.passphrase !== undefined
           ? patch.passphrase.length > 0
             ? patch.passphrase
-            : current.passphrase
+            : undefined
           : current.passphrase
         : undefined,
     trustedFingerprint:

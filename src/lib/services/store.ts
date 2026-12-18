@@ -132,13 +132,15 @@ function writeServicesWorkspace(state: ServicesWorkspaceState): ServicesWorkspac
 
 export function toPublicCertificates(certs: SslCertificateRecord[]): SslCertificatePublic[] {
   return certs.map((c) => {
-    const { dnsCredentials, ...rest } = c;
+    const creds = c.dnsCredentials;
     return {
-      ...rest,
+      ...c,
       hasCertFiles: hasCertFiles(c.id),
       hasDnsCredentials: Boolean(
-        dnsCredentials &&
-        (dnsCredentials.apiToken || (dnsCredentials.accessKeyId && dnsCredentials.accessKeySecret)),
+        creds &&
+        (creds.apiToken ||
+          (creds.accessKeyId && creds.accessKeySecret) ||
+          (creds.provider === "godaddy" && creds.accessKeySecret)),
       ),
     };
   });
@@ -308,6 +310,7 @@ export function upsertCertificateRecord(input: {
   email?: string;
   dnsProvider?: DnsProviderId;
   dnsCredentials?: DnsProviderCredentials;
+  autoRenew?: boolean;
   certPem?: string;
   keyPem?: string;
   status?: SslCertificateRecord["status"];
@@ -339,6 +342,8 @@ export function upsertCertificateRecord(input: {
     email: input.email?.trim() || existing?.email,
     dnsProvider: input.dnsProvider ?? existing?.dnsProvider,
     dnsCredentials: input.dnsCredentials ?? existing?.dnsCredentials,
+    autoRenew:
+      input.source === "acme" ? (input.autoRenew ?? existing?.autoRenew ?? true) : undefined,
     status: input.status ?? (hasCertFiles(id) ? "valid" : "pending"),
     issuer: input.issuer ?? existing?.issuer,
     notBefore: input.notBefore ?? existing?.notBefore,
@@ -361,6 +366,26 @@ export function upsertCertificateRecord(input: {
   });
 
   return { state: next, cert };
+}
+
+export function setCertificateAutoRenew(id: string, autoRenew: boolean): ServicesWorkspaceState {
+  const state = readServicesWorkspace();
+  const existing = state.certificates.find((c) => c.id === id);
+  if (!existing) {
+    throw new Error("未找到指定的证书配置。");
+  }
+  if (existing.source !== "acme") {
+    throw new Error("仅 ACME 自动签发证书支持自动续签。");
+  }
+  const now = new Date().toISOString();
+  return writeServicesWorkspace({
+    ...state,
+    version: state.version + 1,
+    certificates: state.certificates.map((c) =>
+      c.id === id ? { ...c, autoRenew, updatedAt: now } : c,
+    ),
+    updatedAt: now,
+  });
 }
 
 export function deleteCertificateRecord(id: string): ServicesWorkspaceState {

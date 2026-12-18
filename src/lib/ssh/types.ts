@@ -158,8 +158,8 @@ export type SshHostRecord = {
   lastTelemetry?: SshHostTelemetry;
 };
 
-/** 暴露给前端展示的主机配置视图（私有自托管面板，编辑时可查看与修改私钥） */
-export type SshHostPublic = Omit<SshHostRecord, "password" | "passphrase"> & {
+/** 暴露给前端展示的主机配置视图（私有自托管面板，编辑时明文回显密码、私钥与口令便于复制修改） */
+export type SshHostPublic = SshHostRecord & {
   hasPassword: boolean;
   hasPrivateKey: boolean;
   hasPassphrase: boolean;

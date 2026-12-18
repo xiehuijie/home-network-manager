@@ -2,11 +2,18 @@ import { NextResponse } from "next/server";
 
 import { isSupportedDnsProvider } from "@/lib/services/dns-providers";
 import {
+  buildCertZipBuffer,
   importDdnsGoCredentialsFromHost,
   parseX509Metadata,
   startAcmeCertificateIssuance,
 } from "@/lib/services/ssl-issuer";
-import { deleteCertificateRecord, upsertCertificateRecord } from "@/lib/services/store";
+import {
+  deleteCertificateRecord,
+  readCertFiles,
+  readServicesWorkspace,
+  setCertificateAutoRenew,
+  upsertCertificateRecord,
+} from "@/lib/services/store";
 import type { DnsProviderCredentials, DnsProviderId } from "@/lib/services/types";
 import { getServerSession } from "@/lib/session";
 
@@ -14,6 +21,52 @@ import { buildServicesApiPayload } from "@/lib/services/payload";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
+
+export async function GET(request: Request) {
+  const session = await getServerSession();
+  if (!session) {
+    return NextResponse.json({ ok: false, error: "未授权访问。" }, { status: 401 });
+  }
+
+  const id = new URL(request.url).searchParams.get("id")?.trim();
+  if (!id) {
+    return NextResponse.json({ ok: false, error: "缺少证书 ID。" }, { status: 400 });
+  }
+
+  const state = readServicesWorkspace();
+  const cert = state.certificates.find((c) => c.id === id);
+  if (!cert) {
+    return NextResponse.json({ ok: false, error: "未找到指定的证书配置。" }, { status: 404 });
+  }
+
+  const files = readCertFiles(id);
+  if (!files) {
+    return NextResponse.json(
+      { ok: false, error: "该证书尚未签发或未上传证书文件。" },
+      { status: 404 },
+    );
+  }
+
+  const zipBuffer = buildCertZipBuffer([
+    { name: "fullchain.pem", content: files.certPem },
+    { name: "privkey.pem", content: files.keyPem },
+  ]);
+
+  const rawBase = (cert.domains[0] || cert.name || cert.id)
+    .replace(/^\*\./, "wildcard.")
+    .replace(/[^a-zA-Z0-9._-]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+  const fileName = `${rawBase || cert.id}-ssl-cert.zip`;
+
+  return new Response(new Uint8Array(zipBuffer), {
+    status: 200,
+    headers: {
+      "Content-Type": "application/zip",
+      "Content-Disposition": `attachment; filename="${fileName}"; filename*=UTF-8''${encodeURIComponent(fileName)}`,
+      "Cache-Control": "no-store",
+    },
+  });
+}
 
 export async function POST(request: Request) {
   const session = await getServerSession();
@@ -49,6 +102,16 @@ export async function POST(request: Request) {
         return NextResponse.json({ ok: false, error: "缺少证书 ID。" }, { status: 400 });
       }
       const nextState = startAcmeCertificateIssuance(id);
+      return NextResponse.json(buildServicesApiPayload(nextState));
+    }
+
+    // 2.5 启用 / 禁用 ACME 证书到期前 7 日自动续签
+    if (body.action === "toggle-auto-renew") {
+      const id = typeof body.id === "string" ? body.id.trim() : "";
+      if (!id) {
+        return NextResponse.json({ ok: false, error: "缺少证书 ID。" }, { status: 400 });
+      }
+      const nextState = setCertificateAutoRenew(id, Boolean(body.autoRenew));
       return NextResponse.json(buildServicesApiPayload(nextState));
     }
 
@@ -94,6 +157,7 @@ export async function POST(request: Request) {
       email: typeof body.email === "string" ? body.email : undefined,
       dnsProvider,
       dnsCredentials,
+      autoRenew: typeof body.autoRenew === "boolean" ? body.autoRenew : undefined,
       certPem,
       keyPem,
       status: source === "manual" && certPem && keyPem ? "valid" : undefined,

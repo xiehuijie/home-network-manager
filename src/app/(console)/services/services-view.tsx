@@ -1,7 +1,15 @@
 "use client";
 
-import { GlassButton, GlassCard, GlassTabs } from "@home-network/liquid-glass";
+import {
+  GlassButton,
+  GlassButtonGroup,
+  GlassButtonGroupItem,
+  GlassButtonGroupSeparator,
+  GlassCard,
+  GlassTabs,
+} from "@home-network/liquid-glass";
 import { Checkbox as GlassCheckbox } from "@home-network/liquid-glass/controls/Checkbox";
+import { Switch as GlassSwitch } from "@home-network/liquid-glass/controls/Switch";
 import { GlassInput } from "@home-network/liquid-glass/glass-input";
 import { GlassSelect } from "@home-network/liquid-glass/glass-select";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -112,10 +120,12 @@ export function ServicesView() {
   const [cApiToken, setCApiToken] = useState("");
   const [cCertPem, setCCertPem] = useState("");
   const [cKeyPem, setCKeyPem] = useState("");
+  const [cAutoRenew, setCAutoRenew] = useState(true);
   const [ddnsHostId, setDdnsHostId] = useState("");
   const [importingDdns, setImportingDdns] = useState(false);
   const [savingCert, setSavingCert] = useState(false);
   const [issuingCertId, setIssuingCertId] = useState<string | null>(null);
+  const [togglingAutoRenewId, setTogglingAutoRenewId] = useState<string | null>(null);
 
   const applyPayload = useCallback(
     (
@@ -476,11 +486,12 @@ export function ServicesView() {
     setCSource(cert?.source ?? "acme");
     setCEmail(cert?.email ?? "");
     setCProvider(cert?.dnsProvider ?? "alidns");
-    setCKeyId("");
-    setCKeySecret("");
-    setCApiToken("");
+    setCKeyId(cert?.dnsCredentials?.accessKeyId ?? "");
+    setCKeySecret(cert?.dnsCredentials?.accessKeySecret ?? "");
+    setCApiToken(cert?.dnsCredentials?.apiToken ?? "");
     setCCertPem("");
     setCKeyPem("");
+    setCAutoRenew(cert?.autoRenew !== false);
     setCertDialogOpen(true);
   };
 
@@ -538,6 +549,7 @@ export function ServicesView() {
           accessKeyId: cSource === "acme" ? cKeyId : undefined,
           accessKeySecret: cSource === "acme" ? cKeySecret : undefined,
           apiToken: cSource === "acme" ? cApiToken : undefined,
+          autoRenew: cSource === "acme" ? cAutoRenew : undefined,
           certPem: cSource === "manual" ? cCertPem : undefined,
           keyPem: cSource === "manual" ? cKeyPem : undefined,
         }),
@@ -587,6 +599,51 @@ export function ServicesView() {
     } finally {
       setIssuingCertId(null);
     }
+  };
+
+  const handleToggleAutoRenew = async (cert: SslCertificatePublic, nextAutoRenew: boolean) => {
+    setTogglingAutoRenewId(cert.id);
+    setError(null);
+    try {
+      const res = await fetch("/api/services/certificates", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "toggle-auto-renew",
+          id: cert.id,
+          autoRenew: nextAutoRenew,
+        }),
+      });
+      const data = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        state?: ServicesPublicState;
+        httpConfig?: string;
+        streamConfig?: string;
+        error?: string;
+      } | null;
+      if (!res.ok || !data?.ok) {
+        setError(data?.error ?? "更新自动续签状态失败。");
+        return;
+      }
+      applyPayload(data);
+      setNotice(
+        nextAutoRenew
+          ? `已开启「${cert.name}」到期前 7 日自动续签。`
+          : `已关闭「${cert.name}」自动续签。`,
+      );
+    } finally {
+      setTogglingAutoRenewId(null);
+    }
+  };
+
+  const handleDownloadCert = (cert: SslCertificatePublic) => {
+    const url = `/api/services/certificates?id=${encodeURIComponent(cert.id)}`;
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "";
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
   };
 
   const handleDeleteCert = async (cert: SslCertificatePublic) => {
@@ -1056,6 +1113,14 @@ export function ServicesView() {
                           {cert.notAfter ? (
                             <div className="mt-0.5 text-[11px] opacity-55">
                               到期时间：{new Date(cert.notAfter).toLocaleDateString("zh-CN")}
+                              {(() => {
+                                const daysLeft = Math.ceil(
+                                  (Date.parse(cert.notAfter) - Date.now()) / (24 * 60 * 60 * 1000),
+                                );
+                                if (!Number.isFinite(daysLeft)) return "";
+                                if (daysLeft <= 0) return "（已过期）";
+                                return `（剩余 ${daysLeft} 天）`;
+                              })()}
                               {cert.issuer ? ` · ${cert.issuer}` : ""}
                             </div>
                           ) : null}
@@ -1066,33 +1131,57 @@ export function ServicesView() {
                           ) : null}
                         </div>
 
-                        <div className="flex flex-wrap items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-3">
                           {cert.source === "acme" ? (
-                            <GlassButton
-                              size="sm"
-                              material="tinted"
-                              className="bg-sky-600 text-white"
-                              disabled={isIssuing}
-                              onClick={() => void handleIssueCert(cert)}
-                            >
-                              {isIssuing ? "签发中…" : cert.hasCertFiles ? "续签" : "立即签发"}
-                            </GlassButton>
+                            <div className="flex items-center">
+                              <GlassSwitch
+                                size="sm"
+                                label="7天自动续签"
+                                labelSide="left"
+                                checked={cert.autoRenew !== false}
+                                disabled={isIssuing || togglingAutoRenewId === cert.id}
+                                onChange={(checked) => void handleToggleAutoRenew(cert, checked)}
+                              />
+                            </div>
                           ) : null}
-                          <GlassButton
+
+                          <GlassButtonGroup
                             size="sm"
-                            disabled={isIssuing}
-                            onClick={() => openCertModal(cert)}
+                            material="clear"
+                            aria-label={`${cert.name} 证书操作`}
                           >
-                            编辑
-                          </GlassButton>
-                          <GlassButton
-                            size="sm"
-                            disabled={isIssuing}
-                            className="text-rose-600 dark:text-rose-400"
-                            onClick={() => void handleDeleteCert(cert)}
-                          >
-                            删除
-                          </GlassButton>
+                            {cert.source === "acme" ? (
+                              <GlassButtonGroupItem
+                                disabled={isIssuing}
+                                className="text-sky-600 dark:text-sky-400"
+                                onClick={() => void handleIssueCert(cert)}
+                              >
+                                {isIssuing ? "签发中…" : cert.hasCertFiles ? "续签" : "立即签发"}
+                              </GlassButtonGroupItem>
+                            ) : null}
+                            {cert.hasCertFiles ? (
+                              <GlassButtonGroupItem
+                                disabled={isIssuing}
+                                onClick={() => handleDownloadCert(cert)}
+                              >
+                                下载
+                              </GlassButtonGroupItem>
+                            ) : null}
+                            <GlassButtonGroupItem
+                              disabled={isIssuing}
+                              onClick={() => openCertModal(cert)}
+                            >
+                              编辑
+                            </GlassButtonGroupItem>
+                            <GlassButtonGroupSeparator />
+                            <GlassButtonGroupItem
+                              disabled={isIssuing}
+                              className="text-rose-600 dark:text-rose-400"
+                              onClick={() => void handleDeleteCert(cert)}
+                            >
+                              删除
+                            </GlassButtonGroupItem>
+                          </GlassButtonGroup>
                         </div>
                       </div>
                     );
@@ -1535,14 +1624,10 @@ export function ServicesView() {
                       <GlassInput
                         size="sm"
                         clearable={false}
-                        className="w-full!"
+                        className="w-full! font-mono"
                         value={cApiToken}
                         onValueChange={setCApiToken}
-                        placeholder={
-                          editingCertId
-                            ? "留空则保留已保存凭证"
-                            : (providerMeta.tokenPlaceholder ?? "输入 API Token")
-                        }
+                        placeholder={providerMeta.tokenPlaceholder ?? "输入 API Token"}
                       />
                     </div>
                   ) : (
@@ -1554,14 +1639,10 @@ export function ServicesView() {
                         <GlassInput
                           size="sm"
                           clearable={false}
-                          className="w-full!"
+                          className="w-full! font-mono"
                           value={cKeyId}
                           onValueChange={setCKeyId}
-                          placeholder={
-                            editingCertId
-                              ? "留空则保留已保存凭证"
-                              : (providerMeta?.idPlaceholder ?? "输入 ID / Key")
-                          }
+                          placeholder={providerMeta?.idPlaceholder ?? "输入 ID / Key"}
                         />
                       </div>
                       <div className="flex min-w-0 flex-col gap-1">
@@ -1571,18 +1652,23 @@ export function ServicesView() {
                         <GlassInput
                           size="sm"
                           clearable={false}
-                          className="w-full!"
+                          className="w-full! font-mono"
                           value={cKeySecret}
                           onValueChange={setCKeySecret}
-                          placeholder={
-                            editingCertId
-                              ? "留空则保留已保存凭证"
-                              : (providerMeta?.secretPlaceholder ?? "输入 Secret / Token")
-                          }
+                          placeholder={providerMeta?.secretPlaceholder ?? "输入 Secret / Token"}
                         />
                       </div>
                     </div>
                   )}
+                  <div className="flex items-center justify-between border-t border-slate-900/8 pt-3 dark:border-white/10">
+                    <div>
+                      <div className="text-xs font-medium">过期前 7 日自动续签</div>
+                      <div className="text-[11px] opacity-60">
+                        后台每 6 小时自动检测证书到期时间，不足 7 天时触发 ACME DNS-01 续签
+                      </div>
+                    </div>
+                    <GlassSwitch size="sm" label="" checked={cAutoRenew} onChange={setCAutoRenew} />
+                  </div>
                 </>
               );
             })()}

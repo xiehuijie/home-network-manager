@@ -89,6 +89,8 @@ export type SslCertificateRecord = {
   email?: string;
   dnsProvider?: DnsProviderId;
   dnsCredentials?: DnsProviderCredentials;
+  /** 是否开启到期前 7 日自动续签（仅 ACME 证书有效，默认 true） */
+  autoRenew?: boolean;
   status: "valid" | "pending" | "issuing" | "error";
   issuer?: string;
   notBefore?: string;
@@ -99,7 +101,7 @@ export type SslCertificateRecord = {
   updatedAt: string;
 };
 
-export type SslCertificatePublic = Omit<SslCertificateRecord, "dnsCredentials"> & {
+export type SslCertificatePublic = SslCertificateRecord & {
   hasCertFiles: boolean;
   hasDnsCredentials: boolean;
 };
