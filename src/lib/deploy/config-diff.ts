@@ -1,3 +1,5 @@
+import { diffLines } from "diff";
+
 import { sshExecutor } from "../ssh/executor";
 import type { SshExecutionMeta } from "../ssh/types";
 
@@ -81,7 +83,7 @@ function splitLines(text: string): string[] {
 }
 
 /**
- * 计算两段文本的行级差分（LCS 算法，含公共前后缀裁剪与大文件保护）。
+ * 计算两段文本的行级差分（基于 diff 库的 Myers O(ND) 算法）。
  */
 export function computeLineDiff(
   oldText: string | null,
@@ -110,104 +112,37 @@ export function computeLineDiff(
     };
   }
 
-  // 裁剪首尾公共行，大幅减少 DP 矩阵规模
-  let prefix = 0;
-  const minLen = Math.min(a.length, b.length);
-  while (prefix < minLen && a[prefix] === b[prefix]) {
-    prefix += 1;
-  }
-
-  let suffix = 0;
-  while (suffix < minLen - prefix && a[a.length - 1 - suffix] === b[b.length - 1 - suffix]) {
-    suffix += 1;
-  }
-
-  const midA = a.slice(prefix, a.length - suffix);
-  const midB = b.slice(prefix, b.length - suffix);
+  const normalizedOld = `${a.join("\n")}\n`;
+  const normalizedNew = `${b.join("\n")}\n`;
+  const changes = diffLines(normalizedOld, normalizedNew);
 
   const lines: DiffLine[] = [];
-  for (let i = 0; i < prefix; i += 1) {
-    lines.push({ type: "context", oldLine: i + 1, newLine: i + 1, text: a[i] });
-  }
-
+  let oldLine = 1;
+  let newLine = 1;
   let addedLines = 0;
   let removedLines = 0;
 
-  if (midA.length === 0 && midB.length === 0) {
-    // 完全一致
-  } else if (midA.length * midB.length > 4_000_000) {
-    // 极大文件退化为整块替换，防止内存与 CPU 飙升
-    for (let i = 0; i < midA.length; i += 1) {
-      lines.push({ type: "removed", oldLine: prefix + i + 1, text: midA[i] });
-      removedLines += 1;
-    }
-    for (let j = 0; j < midB.length; j += 1) {
-      lines.push({ type: "added", newLine: prefix + j + 1, text: midB[j] });
-      addedLines += 1;
-    }
-  } else {
-    const m = midA.length;
-    const n = midB.length;
-    const dp = new Int32Array((m + 1) * (n + 1));
-    const stride = n + 1;
-
-    for (let i = m - 1; i >= 0; i -= 1) {
-      const rowOffset = i * stride;
-      const nextRowOffset = (i + 1) * stride;
-      for (let j = n - 1; j >= 0; j -= 1) {
-        if (midA[i] === midB[j]) {
-          dp[rowOffset + j] = dp[nextRowOffset + j + 1] + 1;
-        } else {
-          const down = dp[nextRowOffset + j];
-          const right = dp[rowOffset + j + 1];
-          dp[rowOffset + j] = down >= right ? down : right;
-        }
-      }
-    }
-
-    let i = 0;
-    let j = 0;
-    while (i < m && j < n) {
-      if (midA[i] === midB[j]) {
-        lines.push({
-          type: "context",
-          oldLine: prefix + i + 1,
-          newLine: prefix + j + 1,
-          text: midA[i],
-        });
-        i += 1;
-        j += 1;
-      } else if (dp[(i + 1) * stride + j] >= dp[i * stride + (j + 1)]) {
-        lines.push({ type: "removed", oldLine: prefix + i + 1, text: midA[i] });
-        removedLines += 1;
-        i += 1;
-      } else {
-        lines.push({ type: "added", newLine: prefix + j + 1, text: midB[j] });
+  for (const part of changes) {
+    const partLines = splitLines(part.value);
+    if (part.added) {
+      for (const text of partLines) {
+        lines.push({ type: "added", newLine, text });
+        newLine += 1;
         addedLines += 1;
-        j += 1;
+      }
+    } else if (part.removed) {
+      for (const text of partLines) {
+        lines.push({ type: "removed", oldLine, text });
+        oldLine += 1;
+        removedLines += 1;
+      }
+    } else {
+      for (const text of partLines) {
+        lines.push({ type: "context", oldLine, newLine, text });
+        oldLine += 1;
+        newLine += 1;
       }
     }
-    while (i < m) {
-      lines.push({ type: "removed", oldLine: prefix + i + 1, text: midA[i] });
-      removedLines += 1;
-      i += 1;
-    }
-    while (j < n) {
-      lines.push({ type: "added", newLine: prefix + j + 1, text: midB[j] });
-      addedLines += 1;
-      j += 1;
-    }
-  }
-
-  for (let k = 0; k < suffix; k += 1) {
-    const oldIdx = a.length - suffix + k;
-    const newIdx = b.length - suffix + k;
-    lines.push({
-      type: "context",
-      oldLine: oldIdx + 1,
-      newLine: newIdx + 1,
-      text: a[oldIdx],
-    });
   }
 
   return { lines, addedLines, removedLines };

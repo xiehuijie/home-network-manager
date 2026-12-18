@@ -9,7 +9,6 @@ import {
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
-  type ReactNode,
 } from "react";
 
 import type { ApprovalPolicy, CommandRiskLevel } from "@/lib/ai/command-safety";
@@ -18,6 +17,7 @@ import type { AiAssistantProfile, AiSettingsConfig } from "@/lib/ai/types";
 import type { SshTerminalSessionInfo } from "@/lib/ssh/types";
 
 import { FloatingWindowFrame, type FloatingWindowRect } from "../components/floating-window-frame";
+import { MarkdownContent } from "../components/markdown-content";
 import { TerminalPane } from "./terminal-pane";
 import type { TerminalWindowState } from "./terminal-window";
 
@@ -100,219 +100,6 @@ function SparklesIcon({ className = "size-3.5" }: { className?: string }) {
       <path d="m12 3-1.8 5.2L5 10l5.2 1.8L12 17l1.8-5.2L19 10l-5.2-1.8L12 3Z" />
       <path d="M5 3v3M3.5 4.5h3M19 17v4M17 19h4" />
     </svg>
-  );
-}
-
-/** 轻量 Markdown 渲染：支持代码块、表格、标题、列表、粗体与行内代码 */
-function renderInlineMarkdown(text: string): ReactNode[] {
-  const parts: ReactNode[] = [];
-  const regex = /(`[^`]+`|\*\*[^*]+\*\*)/g;
-  let lastIndex = 0;
-  let match: RegExpExecArray | null;
-  let keyIdx = 0;
-
-  while ((match = regex.exec(text)) !== null) {
-    if (match.index > lastIndex) {
-      parts.push(text.slice(lastIndex, match.index));
-    }
-    const token = match[0];
-    if (token.startsWith("`") && token.endsWith("`")) {
-      parts.push(
-        <code
-          key={keyIdx++}
-          className="rounded bg-white/10 px-1.5 py-0.5 font-mono text-[11px] text-sky-300"
-        >
-          {token.slice(1, -1)}
-        </code>,
-      );
-    } else if (token.startsWith("**") && token.endsWith("**")) {
-      parts.push(
-        <strong key={keyIdx++} className="font-semibold text-white">
-          {token.slice(2, -2)}
-        </strong>,
-      );
-    }
-    lastIndex = match.index + token.length;
-  }
-  if (lastIndex < text.length) {
-    parts.push(text.slice(lastIndex));
-  }
-  return parts;
-}
-
-function SimpleMarkdown({ content }: { content: string }) {
-  const blocks = useMemo(() => {
-    const result: Array<
-      | { type: "code"; lang: string; text: string }
-      | { type: "table"; headers: string[]; rows: string[][] }
-      | { type: "text"; lines: string[] }
-    > = [];
-
-    const lines = content.split("\n");
-    let i = 0;
-    while (i < lines.length) {
-      const line = lines[i] ?? "";
-      if (line.trim().startsWith("```")) {
-        const lang = line.trim().slice(3).trim();
-        const codeLines: string[] = [];
-        i += 1;
-        while (i < lines.length && !(lines[i] ?? "").trim().startsWith("```")) {
-          codeLines.push(lines[i] ?? "");
-          i += 1;
-        }
-        i += 1;
-        result.push({ type: "code", lang, text: codeLines.join("\n") });
-        continue;
-      }
-
-      // Markdown 表格检测
-      if (
-        line.includes("|") &&
-        i + 1 < lines.length &&
-        /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1] ?? "")
-      ) {
-        const parseRow = (row: string) =>
-          row
-            .trim()
-            .replace(/^\|/, "")
-            .replace(/\|$/, "")
-            .split("|")
-            .map((cell) => cell.trim());
-
-        const headers = parseRow(line);
-        i += 2;
-        const rows: string[][] = [];
-        while (i < lines.length && (lines[i] ?? "").includes("|") && (lines[i] ?? "").trim()) {
-          rows.push(parseRow(lines[i] ?? ""));
-          i += 1;
-        }
-        result.push({ type: "table", headers, rows });
-        continue;
-      }
-
-      const textLines: string[] = [];
-      while (
-        i < lines.length &&
-        !(lines[i] ?? "").trim().startsWith("```") &&
-        !(
-          (lines[i] ?? "").includes("|") &&
-          i + 1 < lines.length &&
-          /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1] ?? "")
-        )
-      ) {
-        textLines.push(lines[i] ?? "");
-        i += 1;
-      }
-      result.push({ type: "text", lines: textLines });
-    }
-    return result;
-  }, [content]);
-
-  return (
-    <div className="space-y-2 text-[12.5px] leading-relaxed text-slate-200">
-      {blocks.map((block, bIdx) => {
-        if (block.type === "code") {
-          return (
-            <div
-              key={bIdx}
-              className="overflow-hidden rounded-xl border border-white/10 bg-slate-950/90"
-            >
-              {block.lang ? (
-                <div className="border-b border-white/8 px-3 py-1 font-mono text-[10px] text-slate-400">
-                  {block.lang}
-                </div>
-              ) : null}
-              <pre className="overflow-x-auto p-3 font-mono text-[11.5px] leading-relaxed text-sky-200">
-                <code>{block.text}</code>
-              </pre>
-            </div>
-          );
-        }
-
-        if (block.type === "table") {
-          return (
-            <div
-              key={bIdx}
-              className="overflow-x-auto rounded-xl border border-white/10 bg-slate-950/60"
-            >
-              <table className="w-full border-collapse text-left text-[11.5px]">
-                <thead>
-                  <tr className="border-b border-white/10 bg-white/5 text-slate-300">
-                    {block.headers.map((h, hIdx) => (
-                      <th key={hIdx} className="px-2.5 py-1.5 font-medium whitespace-nowrap">
-                        {renderInlineMarkdown(h)}
-                      </th>
-                    ))}
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-white/6">
-                  {block.rows.map((row, rIdx) => (
-                    <tr key={rIdx} className="hover:bg-white/[0.03]">
-                      {row.map((cell, cIdx) => (
-                        <td key={cIdx} className="px-2.5 py-1.5 align-top text-slate-200">
-                          {renderInlineMarkdown(cell)}
-                        </td>
-                      ))}
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          );
-        }
-
-        return (
-          <div key={bIdx} className="space-y-1">
-            {block.lines.map((line, lIdx) => {
-              const trimmed = line.trim();
-              if (!trimmed) return <div key={lIdx} className="h-1" />;
-              if (trimmed.startsWith("### ")) {
-                return (
-                  <h4 key={lIdx} className="pt-1 text-xs font-semibold text-sky-300">
-                    {renderInlineMarkdown(trimmed.slice(4))}
-                  </h4>
-                );
-              }
-              if (trimmed.startsWith("## ")) {
-                return (
-                  <h3 key={lIdx} className="pt-1 text-[13px] font-semibold text-white">
-                    {renderInlineMarkdown(trimmed.slice(3))}
-                  </h3>
-                );
-              }
-              if (/^[-*]\s+/.test(trimmed)) {
-                return (
-                  <div key={lIdx} className="flex gap-2 pl-1">
-                    <span className="mt-1.5 size-1.5 shrink-0 rounded-full bg-sky-400/80" />
-                    <span className="min-w-0 flex-1">
-                      {renderInlineMarkdown(trimmed.replace(/^[-*]\s+/, ""))}
-                    </span>
-                  </div>
-                );
-              }
-              if (/^\d+\.\s+/.test(trimmed)) {
-                const numMatch = /^(\d+\.)\s+(.*)$/.exec(trimmed);
-                return (
-                  <div key={lIdx} className="flex gap-1.5 pl-1">
-                    <span className="shrink-0 font-mono text-[11px] text-sky-400">
-                      {numMatch?.[1]}
-                    </span>
-                    <span className="min-w-0 flex-1">
-                      {renderInlineMarkdown(numMatch?.[2] ?? trimmed)}
-                    </span>
-                  </div>
-                );
-              }
-              return (
-                <p key={lIdx} className="break-words">
-                  {renderInlineMarkdown(line)}
-                </p>
-              );
-            })}
-          </div>
-        );
-      })}
-    </div>
   );
 }
 
@@ -1092,7 +879,7 @@ export function AiTerminalWindow({
 
                   {msg.content ? (
                     <div className="rounded-2xl rounded-tl-md border border-white/8 bg-white/[0.04] px-3.5 py-2.5">
-                      <SimpleMarkdown content={msg.content} />
+                      <MarkdownContent content={msg.content} />
                     </div>
                   ) : null}
 

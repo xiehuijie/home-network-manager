@@ -5,13 +5,13 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 
 import type {
   ConfigDiffPlan,
-  DiffLine,
   FileDiffStatus,
   HostConfigDiffResult,
   HostFileDiff,
 } from "@/lib/deploy/config-diff";
 
 import { DraggableGlassDialog } from "./draggable-glass-dialog";
+import { MonacoDiffViewer } from "./monaco-diff-viewer";
 
 export type ConfigDiffDialogProps = {
   open: boolean;
@@ -29,18 +29,6 @@ export type ConfigDiffDialogProps = {
 };
 
 type ViewMode = "split" | "unified";
-
-type DisplayDiffItem =
-  | { kind: "line"; line: DiffLine }
-  | { kind: "folded"; count: number; id: string };
-
-type SplitRow =
-  | {
-      kind: "pair";
-      left?: { lineNo?: number; text: string; type: "context" | "removed" };
-      right?: { lineNo?: number; text: string; type: "context" | "added" };
-    }
-  | { kind: "folded"; count: number; id: string };
 
 function statusBadgeInfo(status: FileDiffStatus): {
   label: string;
@@ -73,114 +61,6 @@ function statusBadgeInfo(status: FileDiffStatus): {
         dotClass: "bg-rose-500",
       };
   }
-}
-
-/**
- * 将完整的 DiffLine 列表按需折叠长段未变更上下文（保留变更前后各 3 行）。
- */
-function buildDisplayItems(lines: DiffLine[], onlyChanges: boolean): DisplayDiffItem[] {
-  if (!onlyChanges) {
-    return lines.map((line) => ({ kind: "line", line }));
-  }
-
-  const contextRadius = 3;
-  const keep = new Uint8Array(lines.length);
-  let hasChange = false;
-
-  for (let i = 0; i < lines.length; i += 1) {
-    if (lines[i].type !== "context") {
-      hasChange = true;
-      const start = Math.max(0, i - contextRadius);
-      const end = Math.min(lines.length - 1, i + contextRadius);
-      for (let k = start; k <= end; k += 1) {
-        keep[k] = 1;
-      }
-    }
-  }
-
-  if (!hasChange) {
-    return lines.map((line) => ({ kind: "line", line }));
-  }
-
-  const items: DisplayDiffItem[] = [];
-  let idx = 0;
-  while (idx < lines.length) {
-    if (keep[idx]) {
-      items.push({ kind: "line", line: lines[idx] });
-      idx += 1;
-    } else {
-      const start = idx;
-      while (idx < lines.length && !keep[idx]) {
-        idx += 1;
-      }
-      const hiddenCount = idx - start;
-      if (hiddenCount <= 2) {
-        for (let k = start; k < idx; k += 1) {
-          items.push({ kind: "line", line: lines[k] });
-        }
-      } else {
-        items.push({ kind: "folded", count: hiddenCount, id: `fold-${start}-${idx}` });
-      }
-    }
-  }
-
-  return items;
-}
-
-/**
- * 将 DisplayDiffItem 转换为左右分栏（Split）对齐行。
- */
-function buildSplitRows(items: DisplayDiffItem[]): SplitRow[] {
-  const rows: SplitRow[] = [];
-  let i = 0;
-
-  while (i < items.length) {
-    const cur = items[i];
-    if (cur.kind === "folded") {
-      rows.push({ kind: "folded", count: cur.count, id: cur.id });
-      i += 1;
-      continue;
-    }
-
-    if (cur.line.type === "context") {
-      rows.push({
-        kind: "pair",
-        left: { lineNo: cur.line.oldLine, text: cur.line.text, type: "context" },
-        right: { lineNo: cur.line.newLine, text: cur.line.text, type: "context" },
-      });
-      i += 1;
-      continue;
-    }
-
-    // 收集连续的 removed 与 added 块并配对显示
-    const removed: DiffLine[] = [];
-    const added: DiffLine[] = [];
-    while (i < items.length && items[i].kind === "line") {
-      const l = (items[i] as { kind: "line"; line: DiffLine }).line;
-      if (l.type === "removed") {
-        removed.push(l);
-        i += 1;
-      } else if (l.type === "added") {
-        added.push(l);
-        i += 1;
-      } else {
-        break;
-      }
-    }
-
-    const maxLen = Math.max(removed.length, added.length);
-    for (let k = 0; k < maxLen; k += 1) {
-      const r = removed[k];
-      const a = added[k];
-      rows.push({
-        kind: "pair",
-        left: r ? { lineNo: r.oldLine, text: r.text, type: "removed" } : undefined,
-        right: a ? { lineNo: a.newLine, text: a.text, type: "added" } : undefined,
-      });
-    }
-  }
-
-  return rows;
 }
 
 export function ConfigDiffDialog({
@@ -264,17 +144,6 @@ export function ConfigDiffDialog({
     }
     return null;
   }, [plan, selectedKey]);
-
-  const displayItems = useMemo(() => {
-    if (!selectedEntry) return [];
-    const shouldFold = onlyChanges && selectedEntry.file.status === "modified";
-    return buildDisplayItems(selectedEntry.file.lines, shouldFold);
-  }, [selectedEntry, onlyChanges]);
-
-  const splitRows = useMemo(() => {
-    if (viewMode !== "split") return [];
-    return buildSplitRows(displayItems);
-  }, [displayItems, viewMode]);
 
   const failedHostCount = useMemo(
     () => (plan ? plan.hosts.filter((h) => !h.ok).length : 0),
@@ -545,111 +414,16 @@ export function ConfigDiffDialog({
                   </div>
                 ) : null}
 
-                {/* 差分正文滚动区 */}
-                <div className="flex-1 overflow-auto font-mono text-[12px] leading-5">
-                  {viewMode === "split" ? (
-                    <div className="min-w-[640px]">
-                      {splitRows.map((row, idx) => {
-                        if (row.kind === "folded") {
-                          return (
-                            <div
-                              key={row.id}
-                              className="border-y border-slate-200/70 bg-slate-100/80 px-3 py-1 text-center text-[11px] text-slate-500 dark:border-white/10 dark:bg-slate-900/70 dark:text-slate-400"
-                            >
-                              ⋯ 已折叠 {row.count} 行未变更内容 ⋯
-                            </div>
-                          );
-                        }
-
-                        const leftBg =
-                          row.left?.type === "removed"
-                            ? "bg-rose-500/12 text-rose-900 dark:bg-rose-500/18 dark:text-rose-200"
-                            : row.left
-                              ? "text-slate-700 dark:text-slate-300"
-                              : "bg-slate-100/60 dark:bg-white/[0.02]";
-                        const rightBg =
-                          row.right?.type === "added"
-                            ? "bg-emerald-500/12 text-emerald-900 dark:bg-emerald-500/18 dark:text-emerald-200"
-                            : row.right
-                              ? "text-slate-700 dark:text-slate-300"
-                              : "bg-slate-100/60 dark:bg-white/[0.02]";
-
-                        return (
-                          <div
-                            key={idx}
-                            className="grid grid-cols-2 border-b border-slate-100/80 dark:border-white/[0.03]"
-                          >
-                            <div
-                              className={`flex min-w-0 border-r border-slate-200/80 dark:border-white/10 ${leftBg}`}
-                            >
-                              <span className="w-10 shrink-0 select-none px-1.5 text-right text-[11px] text-slate-400 dark:text-slate-500">
-                                {row.left?.lineNo ?? ""}
-                              </span>
-                              <span className="w-4 shrink-0 select-none text-center font-bold opacity-70">
-                                {row.left?.type === "removed" ? "-" : " "}
-                              </span>
-                              <span className="min-w-0 flex-1 whitespace-pre-wrap break-all pr-2">
-                                {row.left?.text ?? ""}
-                              </span>
-                            </div>
-
-                            <div className={`flex min-w-0 ${rightBg}`}>
-                              <span className="w-10 shrink-0 select-none px-1.5 text-right text-[11px] text-slate-400 dark:text-slate-500">
-                                {row.right?.lineNo ?? ""}
-                              </span>
-                              <span className="w-4 shrink-0 select-none text-center font-bold opacity-70">
-                                {row.right?.type === "added" ? "+" : " "}
-                              </span>
-                              <span className="min-w-0 flex-1 whitespace-pre-wrap break-all pr-2">
-                                {row.right?.text ?? ""}
-                              </span>
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  ) : (
-                    <div className="min-w-[520px]">
-                      {displayItems.map((item, idx) => {
-                        if (item.kind === "folded") {
-                          return (
-                            <div
-                              key={item.id}
-                              className="border-y border-slate-200/70 bg-slate-100/80 px-3 py-1 text-center text-[11px] text-slate-500 dark:border-white/10 dark:bg-slate-900/70 dark:text-slate-400"
-                            >
-                              ⋯ 已折叠 {item.count} 行未变更内容 ⋯
-                            </div>
-                          );
-                        }
-                        const l = item.line;
-                        const rowCls =
-                          l.type === "added"
-                            ? "bg-emerald-500/12 text-emerald-900 dark:bg-emerald-500/18 dark:text-emerald-200"
-                            : l.type === "removed"
-                              ? "bg-rose-500/12 text-rose-900 dark:bg-rose-500/18 dark:text-rose-200"
-                              : "text-slate-700 dark:text-slate-300";
-                        return (
-                          <div
-                            key={idx}
-                            className={`flex border-b border-slate-100/80 dark:border-white/[0.03] ${rowCls}`}
-                          >
-                            <span className="w-10 shrink-0 select-none px-1.5 text-right text-[11px] text-slate-400 dark:text-slate-500">
-                              {l.oldLine ?? ""}
-                            </span>
-                            <span className="w-10 shrink-0 select-none border-r border-slate-200/70 px-1.5 text-right text-[11px] text-slate-400 dark:border-white/10 dark:text-slate-500">
-                              {l.newLine ?? ""}
-                            </span>
-                            <span className="w-5 shrink-0 select-none text-center font-bold opacity-75">
-                              {l.type === "added" ? "+" : l.type === "removed" ? "-" : " "}
-                            </span>
-                            <span className="min-w-0 flex-1 whitespace-pre-wrap break-all pr-3">
-                              {l.text}
-                            </span>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
+                {/* 差分正文区（Monaco DiffEditor 原生语法高亮、词级差分与未变更折叠） */}
+                <div className="min-h-0 flex-1 overflow-hidden">
+                  <MonacoDiffViewer
+                    key={`${selectedEntry.host.hostId}::${selectedEntry.file.path}`}
+                    original={selectedEntry.file.oldContent ?? ""}
+                    modified={selectedEntry.file.newContent}
+                    filePath={selectedEntry.file.path}
+                    sideBySide={viewMode === "split"}
+                    hideUnchanged={onlyChanges && selectedEntry.file.status === "modified"}
+                  />
                 </div>
               </>
             ) : (
