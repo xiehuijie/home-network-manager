@@ -10,36 +10,29 @@ import {
 } from "@home-network/liquid-glass";
 import { Checkbox as GlassCheckbox } from "@home-network/liquid-glass/controls/Checkbox";
 import { Switch as GlassSwitch } from "@home-network/liquid-glass/controls/Switch";
-import { GlassInput } from "@home-network/liquid-glass/glass-input";
-import { GlassSelect } from "@home-network/liquid-glass/glass-select";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import type { DeployJobState } from "@/lib/deploy/deploy-job-manager";
 import type { DeployHistoryEntry } from "@/lib/deploy/history-types";
 
-import {
-  DNS_PROVIDERS,
-  getDnsProviderLabel,
-  getDnsProviderMeta,
-} from "@/lib/services/dns-provider-meta";
+import { getDnsProviderLabel } from "@/lib/services/dns-provider-meta";
 import type {
-  DnsProviderId,
-  ImportedDdnsGoProfile,
   NginxHostCapability,
   ProxyServiceConfig,
   ServiceNodeDeployResult,
   SslCertificatePublic,
   StreamForwardConfig,
-  StreamProtocol,
 } from "@/lib/services/types";
 import type { SshHostPublic } from "@/lib/ssh/types";
 
 import { ConfigDiffDialog } from "../components/config-diff-dialog";
-import { confirmAction } from "../components/console-feedback";
 import { ConfigPreviewDialog } from "../components/config-preview-dialog";
+import { confirmAction } from "../components/console-feedback";
 import { DeployHistoryDialog } from "../components/deploy-history-dialog";
-import { DraggableGlassDialog } from "../components/draggable-glass-dialog";
 import { useTerminalDesktop } from "../terminal-desktop-context";
+import { ReverseProxyModal } from "./reverse-proxy-modal";
+import { SslCertModal } from "./ssl-cert-modal";
+import { StreamForwardModal } from "./stream-forward-modal";
 import { TrafficPanel } from "./traffic-panel";
 
 type ServicesPublicState = {
@@ -81,54 +74,14 @@ export function ServicesView() {
   const [previewOpen, setPreviewOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
 
-  // 反向代理弹窗状态
+  // 弹窗开关与当前编辑项
   const [proxyDialogOpen, setProxyDialogOpen] = useState(false);
-  const [deployDiffOpen, setDeployDiffOpen] = useState(false);
-  const [editingProxyId, setEditingProxyId] = useState<string | undefined>(undefined);
-  const [pName, setPName] = useState("");
-  const [pDomains, setPDomains] = useState("");
-  const [pListenPort, setPListenPort] = useState("80");
-  const [pScheme, setPScheme] = useState<"http" | "https">("http");
-  const [pUpstreamHost, setPUpstreamHost] = useState("");
-  const [pUpstreamPort, setPUpstreamPort] = useState("8080");
-  const [pWebsocket, setPWebsocket] = useState(true);
-  const [pSslEnabled, setPSslEnabled] = useState(false);
-  const [pSslCertId, setPSslCertId] = useState("");
-  const [pForceHttps, setPForceHttps] = useState(true);
-  const [pHttp2, setPHttp2] = useState(true);
-  const [pHsts, setPHsts] = useState(false);
-  const [pMaxBody, setPMaxBody] = useState("100m");
-  const [pCustomNginx, setPCustomNginx] = useState("");
-  const [savingProxy, setSavingProxy] = useState(false);
-
-  // 端口转发弹窗状态
+  const [editingProxy, setEditingProxy] = useState<ProxyServiceConfig | null>(null);
   const [streamDialogOpen, setStreamDialogOpen] = useState(false);
-  const [editingStreamId, setEditingStreamId] = useState<string | undefined>(undefined);
-  const [sName, setSName] = useState("");
-  const [sListenPort, setSListenPort] = useState("");
-  const [sProtocol, setSProtocol] = useState<StreamProtocol>("tcp");
-  const [sUpstreamHost, setSUpstreamHost] = useState("");
-  const [sUpstreamPort, setSUpstreamPort] = useState("");
-  const [sTimeout, setSTimeout] = useState("300s");
-  const [savingStream, setSavingStream] = useState(false);
-
-  // SSL 证书弹窗状态
+  const [editingStream, setEditingStream] = useState<StreamForwardConfig | null>(null);
   const [certDialogOpen, setCertDialogOpen] = useState(false);
-  const [editingCertId, setEditingCertId] = useState<string | undefined>(undefined);
-  const [cName, setCName] = useState("");
-  const [cDomains, setCDomains] = useState("");
-  const [cSource, setCSource] = useState<"acme" | "manual">("acme");
-  const [cEmail, setCEmail] = useState("");
-  const [cProvider, setCProvider] = useState<DnsProviderId>("alidns");
-  const [cKeyId, setCKeyId] = useState("");
-  const [cKeySecret, setCKeySecret] = useState("");
-  const [cApiToken, setCApiToken] = useState("");
-  const [cCertPem, setCCertPem] = useState("");
-  const [cKeyPem, setCKeyPem] = useState("");
-  const [cAutoRenew, setCAutoRenew] = useState(true);
-  const [ddnsHostId, setDdnsHostId] = useState("");
-  const [importingDdns, setImportingDdns] = useState(false);
-  const [savingCert, setSavingCert] = useState(false);
+  const [editingCert, setEditingCert] = useState<SslCertificatePublic | null>(null);
+  const [deployDiffOpen, setDeployDiffOpen] = useState(false);
   const [issuingCertId, setIssuingCertId] = useState<string | null>(null);
   const [togglingAutoRenewId, setTogglingAutoRenewId] = useState<string | null>(null);
 
@@ -192,9 +145,6 @@ export function ServicesView() {
 
       if (hostsJson?.ok && Array.isArray(hostsJson.hosts)) {
         setHosts(hostsJson.hosts);
-        if (hostsJson.hosts.length > 0) {
-          setDdnsHostId((prev) => prev || hostsJson.hosts![0].id);
-        }
       }
       if (svcJson?.ok && svcJson.state) {
         applyPayload(svcJson, { silentFinishNotice: true });
@@ -330,66 +280,8 @@ export function ServicesView() {
 
   // ------------- 反向代理弹窗操作 -------------
   const openProxyModal = (proxy?: ProxyServiceConfig) => {
-    setEditingProxyId(proxy?.id);
-    setPName(proxy?.name ?? "");
-    setPDomains(proxy?.domains.join(", ") ?? "");
-    setPListenPort(String(proxy?.listenPort ?? 80));
-    setPScheme(proxy?.upstreamScheme ?? "http");
-    setPUpstreamHost(proxy?.upstreamHost ?? "");
-    setPUpstreamPort(String(proxy?.upstreamPort ?? 8080));
-    setPWebsocket(proxy?.websocketSupport ?? true);
-    setPSslEnabled(proxy?.sslEnabled ?? false);
-    setPSslCertId(proxy?.sslCertId ?? state?.certificates[0]?.id ?? "");
-    setPForceHttps(proxy?.forceHttps ?? true);
-    setPHttp2(proxy?.http2 ?? true);
-    setPHsts(proxy?.hsts ?? false);
-    setPMaxBody(proxy?.clientMaxBodySize ?? "100m");
-    setPCustomNginx(proxy?.customNginxConfig ?? "");
+    setEditingProxy(proxy ?? null);
     setProxyDialogOpen(true);
-  };
-
-  const handleSaveProxy = async () => {
-    setSavingProxy(true);
-    setError(null);
-    try {
-      const res = await fetch("/api/services/proxies", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          id: editingProxyId,
-          name: pName,
-          domains: pDomains,
-          listenPort: Number(pListenPort) || (pSslEnabled ? 443 : 80),
-          upstreamScheme: pScheme,
-          upstreamHost: pUpstreamHost,
-          upstreamPort: Number(pUpstreamPort),
-          websocketSupport: pWebsocket,
-          sslEnabled: pSslEnabled,
-          sslCertId: pSslEnabled ? pSslCertId : undefined,
-          forceHttps: pForceHttps,
-          http2: pHttp2,
-          hsts: pHsts,
-          clientMaxBodySize: pMaxBody,
-          customNginxConfig: pCustomNginx,
-        }),
-      });
-      const data = (await res.json().catch(() => null)) as {
-        ok?: boolean;
-        state?: ServicesPublicState;
-        httpConfig?: string;
-        streamConfig?: string;
-        error?: string;
-      } | null;
-      if (!res.ok || !data?.ok) {
-        setError(data?.error ?? "保存反向代理服务失败。");
-        return;
-      }
-      applyPayload(data);
-      setProxyDialogOpen(false);
-      setNotice("反向代理配置已保存，点击「一键下发」同步到各 Nginx 节点。");
-    } finally {
-      setSavingProxy(false);
-    }
   };
 
   const handleToggleProxy = async (proxy: ProxyServiceConfig) => {
@@ -429,50 +321,8 @@ export function ServicesView() {
 
   // ------------- 端口转发弹窗操作 -------------
   const openStreamModal = (stream?: StreamForwardConfig) => {
-    setEditingStreamId(stream?.id);
-    setSName(stream?.name ?? "");
-    setSListenPort(stream ? String(stream.listenPort) : "");
-    setSProtocol(stream?.protocol ?? "tcp");
-    setSUpstreamHost(stream?.upstreamHost ?? "");
-    setSUpstreamPort(stream ? String(stream.upstreamPort) : "");
-    setSTimeout(stream?.proxyTimeout ?? "300s");
+    setEditingStream(stream ?? null);
     setStreamDialogOpen(true);
-  };
-
-  const handleSaveStream = async () => {
-    setSavingStream(true);
-    setError(null);
-    try {
-      const res = await fetch("/api/services/streams", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          id: editingStreamId,
-          name: sName,
-          listenPort: Number(sListenPort),
-          protocol: sProtocol,
-          upstreamHost: sUpstreamHost,
-          upstreamPort: Number(sUpstreamPort),
-          proxyTimeout: sTimeout,
-        }),
-      });
-      const data = (await res.json().catch(() => null)) as {
-        ok?: boolean;
-        state?: ServicesPublicState;
-        httpConfig?: string;
-        streamConfig?: string;
-        error?: string;
-      } | null;
-      if (!res.ok || !data?.ok) {
-        setError(data?.error ?? "保存端口转发规则失败。");
-        return;
-      }
-      applyPayload(data);
-      setStreamDialogOpen(false);
-      setNotice("端口转发规则已保存，点击「一键下发」同步到各 Nginx 节点。");
-    } finally {
-      setSavingStream(false);
-    }
   };
 
   const handleDeleteStream = async (stream: StreamForwardConfig) => {
@@ -497,97 +347,8 @@ export function ServicesView() {
 
   // ------------- SSL 证书弹窗与 DDNS-Go 导入 -------------
   const openCertModal = (cert?: SslCertificatePublic) => {
-    setEditingCertId(cert?.id);
-    setCName(cert?.name ?? "");
-    setCDomains(cert?.domains.join(", ") ?? "");
-    setCSource(cert?.source ?? "acme");
-    setCEmail(cert?.email ?? "");
-    setCProvider(cert?.dnsProvider ?? "alidns");
-    setCKeyId(cert?.dnsCredentials?.accessKeyId ?? "");
-    setCKeySecret(cert?.dnsCredentials?.accessKeySecret ?? "");
-    setCApiToken(cert?.dnsCredentials?.apiToken ?? "");
-    setCCertPem("");
-    setCKeyPem("");
-    setCAutoRenew(cert?.autoRenew !== false);
+    setEditingCert(cert ?? null);
     setCertDialogOpen(true);
-  };
-
-  const handleImportDdnsGo = async () => {
-    if (!ddnsHostId) return;
-    setImportingDdns(true);
-    setError(null);
-    try {
-      const res = await fetch("/api/services/certificates", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: "import-ddns-go", hostId: ddnsHostId }),
-      });
-      const data = (await res.json().catch(() => null)) as {
-        ok?: boolean;
-        profiles?: ImportedDdnsGoProfile[];
-        error?: string;
-      } | null;
-      if (!res.ok || !data?.ok || !data.profiles?.length) {
-        setError(data?.error ?? "未从该主机的 ddns-go 配置中找到可用的 DNS 凭证。");
-        return;
-      }
-      const first = data.profiles[0];
-      setCProvider(first.provider);
-      setCKeyId(first.accessKeyId ?? "");
-      setCKeySecret(first.accessKeySecret ?? "");
-      setCApiToken(first.apiToken ?? "");
-      if (!cDomains.trim() && first.domains.length > 0) {
-        const root = first.domains[0].split(".").slice(-2).join(".");
-        setCDomains(`*.${root}, ${root}`);
-      }
-      if (!cName.trim()) {
-        setCName(`${first.providerLabel} 泛域名证书`);
-      }
-      setNotice(`已从 ${first.sourcePath} 导入 ${first.providerLabel} DNS 凭证。`);
-    } finally {
-      setImportingDdns(false);
-    }
-  };
-
-  const handleSaveCert = async () => {
-    setSavingCert(true);
-    setError(null);
-    try {
-      const res = await fetch("/api/services/certificates", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          id: editingCertId,
-          name: cName,
-          domains: cDomains,
-          source: cSource,
-          email: cEmail,
-          dnsProvider: cSource === "acme" ? cProvider : undefined,
-          accessKeyId: cSource === "acme" ? cKeyId : undefined,
-          accessKeySecret: cSource === "acme" ? cKeySecret : undefined,
-          apiToken: cSource === "acme" ? cApiToken : undefined,
-          autoRenew: cSource === "acme" ? cAutoRenew : undefined,
-          certPem: cSource === "manual" ? cCertPem : undefined,
-          keyPem: cSource === "manual" ? cKeyPem : undefined,
-        }),
-      });
-      const data = (await res.json().catch(() => null)) as {
-        ok?: boolean;
-        state?: ServicesPublicState;
-        httpConfig?: string;
-        streamConfig?: string;
-        error?: string;
-      } | null;
-      if (!res.ok || !data?.ok) {
-        setError(data?.error ?? "保存 SSL 证书失败。");
-        return;
-      }
-      applyPayload(data);
-      setCertDialogOpen(false);
-      setNotice("证书配置已保存；如为 ACME 证书，请点击列表中的「立即签发」。");
-    } finally {
-      setSavingCert(false);
-    }
   };
 
   const handleIssueCert = async (cert: SslCertificatePublic) => {
@@ -1235,465 +996,48 @@ export function ServicesView() {
       )}
 
       {/* 反向代理新增/编辑弹窗 */}
-      <DraggableGlassDialog
+      <ReverseProxyModal
         open={proxyDialogOpen}
         onOpenChange={setProxyDialogOpen}
-        title={editingProxyId ? "编辑反向代理服务" : "添加反向代理服务"}
-        widthClassName="w-[min(92vw,44rem)]"
-        bodyClassName="space-y-3.5 px-5 py-4"
-        footer={
-          <div className="flex justify-end gap-2">
-            <GlassButton size="sm" onClick={() => setProxyDialogOpen(false)}>
-              取消
-            </GlassButton>
-            <GlassButton
-              size="sm"
-              material="tinted"
-              className="bg-sky-600 text-white"
-              disabled={savingProxy}
-              onClick={() => void handleSaveProxy()}
-            >
-              {savingProxy ? "保存中…" : "保存"}
-            </GlassButton>
-          </div>
-        }
-      >
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-          <div className="flex min-w-0 flex-col gap-1">
-            <span className="text-xs opacity-65">服务名称 *</span>
-            <GlassInput
-              size="sm"
-              clearable={false}
-              className="w-full!"
-              value={pName}
-              onValueChange={setPName}
-              placeholder="例如 NAS 管理面板"
-            />
-          </div>
-          <div className="flex min-w-0 flex-col gap-1">
-            <span className="text-xs opacity-65">网关监听端口</span>
-            <GlassInput
-              size="sm"
-              clearable={false}
-              className="w-full!"
-              value={pListenPort}
-              onValueChange={setPListenPort}
-              placeholder="80 或 443"
-            />
-          </div>
-          <div className="flex min-w-0 flex-col gap-1 sm:col-span-2">
-            <span className="text-xs opacity-65">访问域名（多个用逗号分隔）*</span>
-            <GlassInput
-              size="sm"
-              clearable={false}
-              className="w-full!"
-              value={pDomains}
-              onValueChange={setPDomains}
-              placeholder="nas.example.com"
-            />
-          </div>
-          <div className="flex min-w-0 flex-col gap-1">
-            <span className="text-xs opacity-65">内网目标地址 *</span>
-            <GlassInput
-              size="sm"
-              clearable={false}
-              className="w-full!"
-              value={pUpstreamHost}
-              onValueChange={setPUpstreamHost}
-              placeholder="192.168.10.20"
-            />
-          </div>
-          <div className="grid min-w-0 grid-cols-2 gap-2.5">
-            <div className="flex min-w-0 flex-col gap-1">
-              <span className="text-xs opacity-65">目标端口 *</span>
-              <GlassInput
-                size="sm"
-                clearable={false}
-                className="w-full!"
-                value={pUpstreamPort}
-                onValueChange={setPUpstreamPort}
-                placeholder="5000"
-              />
-            </div>
-            <div className="flex min-w-0 flex-col gap-1">
-              <span className="text-xs opacity-65">最大请求体</span>
-              <GlassInput
-                size="sm"
-                clearable={false}
-                className="w-full!"
-                value={pMaxBody}
-                onValueChange={setPMaxBody}
-                placeholder="100m / 0"
-              />
-            </div>
-          </div>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-4 pt-0.5">
-          <div className="flex items-center gap-2">
-            <span className="text-xs opacity-65">内网协议</span>
-            <GlassTabs
-              aria-label="内网协议"
-              size="sm"
-              value={pScheme}
-              onValueChange={(v) => setPScheme(v as "http" | "https")}
-              options={[
-                { value: "http", label: "HTTP" },
-                { value: "https", label: "HTTPS" },
-              ]}
-            />
-          </div>
-          <GlassCheckbox
-            size="sm"
-            checked={pWebsocket}
-            onChange={setPWebsocket}
-            label="支持 WebSocket"
-          />
-          <GlassCheckbox
-            size="sm"
-            checked={pSslEnabled}
-            onChange={(checked) => {
-              setPSslEnabled(checked);
-              if (checked && pListenPort === "80") setPListenPort("443");
-              if (!checked && pListenPort === "443") setPListenPort("80");
-            }}
-            label="启用 SSL / HTTPS"
-          />
-        </div>
-
-        {pSslEnabled ? (
-          <div className="space-y-3 rounded-2xl border border-slate-900/10 bg-white/50 p-3.5 dark:border-white/10 dark:bg-white/[0.04]">
-            <GlassSelect
-              label="绑定全局 SSL 证书"
-              value={pSslCertId || "__none__"}
-              onValueChange={(v) => setPSslCertId(!v || v === "__none__" ? "" : v)}
-              options={certSelectOptions}
-              className="w-full! gap-1.5! [&>*:first-child]:text-xs! [&>*:first-child]:font-normal! [&>*:first-child]:opacity-65! [&_[data-glass-host]]:h-9! [&_[data-glass-host]]:text-xs!"
-            />
-            <div className="flex flex-wrap items-center gap-4">
-              <GlassCheckbox
-                size="sm"
-                checked={pForceHttps}
-                onChange={setPForceHttps}
-                label="强制 HTTP 跳转 HTTPS"
-              />
-              <GlassCheckbox size="sm" checked={pHttp2} onChange={setPHttp2} label="启用 HTTP/2" />
-              <GlassCheckbox size="sm" checked={pHsts} onChange={setPHsts} label="启用 HSTS" />
-            </div>
-          </div>
-        ) : null}
-
-        <div className="flex min-w-0 flex-col gap-1">
-          <span className="text-xs opacity-65">自定义 Nginx location 指令（可选）</span>
-          <textarea
-            rows={2}
-            value={pCustomNginx}
-            onChange={(e) => setPCustomNginx(e.target.value)}
-            placeholder="例如 proxy_read_timeout 300s;"
-            className="w-full rounded-2xl border border-slate-900/12 bg-white/60 p-2.5 font-mono text-xs outline-none focus:border-sky-500 dark:border-white/15 dark:bg-white/8"
-          />
-        </div>
-      </DraggableGlassDialog>
+        editingProxy={editingProxy}
+        defaultCertId={state?.certificates[0]?.id ?? ""}
+        certSelectOptions={certSelectOptions}
+        onSaved={(payload, msg) => {
+          applyPayload(payload);
+          setError(null);
+          setNotice(msg);
+        }}
+        onError={(msg) => setError(msg)}
+      />
 
       {/* 端口转发新增/编辑弹窗 */}
-      <DraggableGlassDialog
+      <StreamForwardModal
         open={streamDialogOpen}
         onOpenChange={setStreamDialogOpen}
-        title={editingStreamId ? "编辑端口转发" : "添加 TCP/UDP 端口转发"}
-        widthClassName="w-[min(92vw,36rem)]"
-        bodyClassName="space-y-3.5 px-5 py-4"
-        footer={
-          <div className="flex justify-end gap-2">
-            <GlassButton size="sm" onClick={() => setStreamDialogOpen(false)}>
-              取消
-            </GlassButton>
-            <GlassButton
-              size="sm"
-              material="tinted"
-              className="bg-sky-600 text-white"
-              disabled={savingStream}
-              onClick={() => void handleSaveStream()}
-            >
-              {savingStream ? "保存中…" : "保存"}
-            </GlassButton>
-          </div>
-        }
-      >
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-          <div className="flex min-w-0 flex-col gap-1 sm:col-span-2">
-            <span className="text-xs opacity-65">规则名称 *</span>
-            <GlassInput
-              size="sm"
-              clearable={false}
-              className="w-full!"
-              value={sName}
-              onValueChange={setSName}
-              placeholder="例如 远程桌面 / Minecraft"
-            />
-          </div>
-          <div className="flex min-w-0 flex-col gap-1">
-            <span className="text-xs opacity-65">网关监听端口 *</span>
-            <GlassInput
-              size="sm"
-              clearable={false}
-              className="w-full!"
-              value={sListenPort}
-              onValueChange={setSListenPort}
-              placeholder="13389"
-            />
-          </div>
-          <div className="flex min-w-0 flex-col gap-1">
-            <span className="text-xs opacity-65">超时时间</span>
-            <GlassInput
-              size="sm"
-              clearable={false}
-              className="w-full!"
-              value={sTimeout}
-              onValueChange={setSTimeout}
-              placeholder="300s"
-            />
-          </div>
-          <div className="flex min-w-0 flex-col gap-1">
-            <span className="text-xs opacity-65">目标内网 IP *</span>
-            <GlassInput
-              size="sm"
-              clearable={false}
-              className="w-full!"
-              value={sUpstreamHost}
-              onValueChange={setSUpstreamHost}
-              placeholder="192.168.10.50"
-            />
-          </div>
-          <div className="flex min-w-0 flex-col gap-1">
-            <span className="text-xs opacity-65">目标内网端口 *</span>
-            <GlassInput
-              size="sm"
-              clearable={false}
-              className="w-full!"
-              value={sUpstreamPort}
-              onValueChange={setSUpstreamPort}
-              placeholder="3389"
-            />
-          </div>
-        </div>
-        <div className="flex flex-wrap items-center gap-3">
-          <span className="text-xs opacity-65">转发协议</span>
-          <GlassTabs
-            aria-label="转发协议"
-            size="sm"
-            value={sProtocol}
-            onValueChange={(v) => setSProtocol(v as StreamProtocol)}
-            options={[
-              { value: "tcp", label: "TCP" },
-              { value: "udp", label: "UDP" },
-              { value: "both", label: "TCP + UDP" },
-            ]}
-          />
-        </div>
-      </DraggableGlassDialog>
+        editingStream={editingStream}
+        onSaved={(payload, msg) => {
+          applyPayload(payload);
+          setError(null);
+          setNotice(msg);
+        }}
+        onError={(msg) => setError(msg)}
+      />
 
       {/* SSL 证书新增 / ACME 签发 / DDNS-Go 导入弹窗 */}
-      <DraggableGlassDialog
+      <SslCertModal
         open={certDialogOpen}
         onOpenChange={setCertDialogOpen}
-        title={editingCertId ? "编辑 SSL 证书" : "添加 / 签发全局 SSL 证书"}
-        subtitle="由当前 Node 后端统一签发与保管，下发时自动推送到所有勾选的 Nginx 节点"
-        widthClassName="w-[min(92vw,44rem)]"
-        bodyClassName="space-y-3.5 px-5 py-4"
-        footer={
-          <div className="flex justify-end gap-2">
-            <GlassButton size="sm" onClick={() => setCertDialogOpen(false)}>
-              取消
-            </GlassButton>
-            <GlassButton
-              size="sm"
-              material="tinted"
-              className="bg-sky-600 text-white"
-              disabled={savingCert}
-              onClick={() => void handleSaveCert()}
-            >
-              {savingCert ? "保存中…" : "保存证书"}
-            </GlassButton>
-          </div>
-        }
-      >
-        <div className="flex flex-wrap items-center gap-3">
-          <span className="text-xs opacity-65">证书来源</span>
-          <GlassTabs
-            aria-label="证书来源"
-            size="sm"
-            value={cSource}
-            onValueChange={(v) => setCSource(v as "acme" | "manual")}
-            options={[
-              { value: "acme", label: "ACME DNS-01 自动签发" },
-              { value: "manual", label: "手动上传 PEM" },
-            ]}
-          />
-        </div>
-
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-          <div className="flex min-w-0 flex-col gap-1">
-            <span className="text-xs opacity-65">证书名称 *</span>
-            <GlassInput
-              size="sm"
-              clearable={false}
-              className="w-full!"
-              value={cName}
-              onValueChange={setCName}
-              placeholder="例如 家庭泛域名证书"
-            />
-          </div>
-          <div className="flex min-w-0 flex-col gap-1">
-            <span className="text-xs opacity-65">联系邮箱（可选）</span>
-            <GlassInput
-              size="sm"
-              clearable={false}
-              className="w-full!"
-              value={cEmail}
-              onValueChange={setCEmail}
-              placeholder="admin@example.com"
-            />
-          </div>
-          <div className="flex min-w-0 flex-col gap-1 sm:col-span-2">
-            <span className="text-xs opacity-65">证书域名（支持泛域名，逗号分隔）*</span>
-            <GlassInput
-              size="sm"
-              clearable={false}
-              className="w-full!"
-              value={cDomains}
-              onValueChange={setCDomains}
-              placeholder="*.example.com, example.com"
-            />
-          </div>
-        </div>
-
-        {cSource === "acme" ? (
-          <div className="space-y-3 rounded-2xl border border-slate-900/10 bg-white/50 p-3.5 dark:border-white/10 dark:bg-white/[0.04]">
-            {hosts.length > 0 ? (
-              <div className="flex flex-wrap items-end justify-between gap-2.5 border-b border-slate-900/8 pb-3 dark:border-white/10">
-                <div className="min-w-0 flex-1">
-                  <GlassSelect
-                    label="复用节点 DDNS-Go 配置"
-                    value={ddnsHostId}
-                    onValueChange={(v) => {
-                      if (v) setDdnsHostId(v);
-                    }}
-                    options={hostSelectOptions}
-                    className="w-full! gap-1.5! [&>*:first-child]:text-xs! [&>*:first-child]:font-normal! [&>*:first-child]:opacity-65! [&_[data-glass-host]]:h-9! [&_[data-glass-host]]:text-xs!"
-                  />
-                </div>
-                <GlassButton
-                  size="sm"
-                  className="h-9! shrink-0 px-3.5!"
-                  disabled={importingDdns || !ddnsHostId}
-                  onClick={() => void handleImportDdnsGo()}
-                >
-                  {importingDdns ? "读取中…" : "从 DDNS-Go 导入凭证"}
-                </GlassButton>
-              </div>
-            ) : null}
-
-            {(() => {
-              const providerMeta = getDnsProviderMeta(cProvider);
-              return (
-                <>
-                  <div className="min-w-0">
-                    <GlassSelect
-                      label="DNS 服务商"
-                      className="w-full!"
-                      value={cProvider}
-                      onValueChange={(v) => {
-                        if (v) setCProvider(v as DnsProviderId);
-                      }}
-                      options={DNS_PROVIDERS.map((p) => ({
-                        value: p.id,
-                        label: p.label,
-                      }))}
-                    />
-                  </div>
-
-                  {providerMeta?.authMode === "token" ? (
-                    <div className="flex min-w-0 flex-col gap-1">
-                      <span className="text-xs opacity-65">
-                        {providerMeta.tokenLabel ?? "API Token"}
-                      </span>
-                      <GlassInput
-                        size="sm"
-                        clearable={false}
-                        className="w-full! font-mono"
-                        value={cApiToken}
-                        onValueChange={setCApiToken}
-                        placeholder={providerMeta.tokenPlaceholder ?? "输入 API Token"}
-                      />
-                    </div>
-                  ) : (
-                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                      <div className="flex min-w-0 flex-col gap-1">
-                        <span className="text-xs opacity-65">
-                          {providerMeta?.idLabel ?? "AccessKey ID"}
-                        </span>
-                        <GlassInput
-                          size="sm"
-                          clearable={false}
-                          className="w-full! font-mono"
-                          value={cKeyId}
-                          onValueChange={setCKeyId}
-                          placeholder={providerMeta?.idPlaceholder ?? "输入 ID / Key"}
-                        />
-                      </div>
-                      <div className="flex min-w-0 flex-col gap-1">
-                        <span className="text-xs opacity-65">
-                          {providerMeta?.secretLabel ?? "AccessKey Secret"}
-                        </span>
-                        <GlassInput
-                          size="sm"
-                          clearable={false}
-                          className="w-full! font-mono"
-                          value={cKeySecret}
-                          onValueChange={setCKeySecret}
-                          placeholder={providerMeta?.secretPlaceholder ?? "输入 Secret / Token"}
-                        />
-                      </div>
-                    </div>
-                  )}
-                  <div className="flex items-center justify-between border-t border-slate-900/8 pt-3 dark:border-white/10">
-                    <div>
-                      <div className="text-xs font-medium">过期前 7 日自动续签</div>
-                      <div className="text-[11px] opacity-60">
-                        后台每 6 小时自动检测证书到期时间，不足 7 天时触发 ACME DNS-01 续签
-                      </div>
-                    </div>
-                    <GlassSwitch size="sm" label="" checked={cAutoRenew} onChange={setCAutoRenew} />
-                  </div>
-                </>
-              );
-            })()}
-          </div>
-        ) : (
-          <div className="space-y-3">
-            <div className="flex min-w-0 flex-col gap-1">
-              <span className="text-xs opacity-65">证书链 Fullchain PEM *</span>
-              <textarea
-                rows={3}
-                value={cCertPem}
-                onChange={(e) => setCCertPem(e.target.value)}
-                placeholder="-----BEGIN CERTIFICATE-----"
-                className="w-full rounded-2xl border border-slate-900/12 bg-white/60 p-2.5 font-mono text-[11px] outline-none focus:border-sky-500 dark:border-white/15 dark:bg-white/8"
-              />
-            </div>
-            <div className="flex min-w-0 flex-col gap-1">
-              <span className="text-xs opacity-65">私钥 Private Key PEM *</span>
-              <textarea
-                rows={3}
-                value={cKeyPem}
-                onChange={(e) => setCKeyPem(e.target.value)}
-                placeholder="-----BEGIN PRIVATE KEY-----"
-                className="w-full rounded-2xl border border-slate-900/12 bg-white/60 p-2.5 font-mono text-[11px] outline-none focus:border-sky-500 dark:border-white/15 dark:bg-white/8"
-              />
-            </div>
-          </div>
-        )}
-      </DraggableGlassDialog>
+        editingCert={editingCert}
+        hosts={hosts}
+        hostSelectOptions={hostSelectOptions}
+        onSaved={(payload, msg) => {
+          applyPayload(payload);
+          setError(null);
+          setNotice(msg);
+        }}
+        onNotice={(msg) => setNotice(msg)}
+        onError={(msg) => setError(msg)}
+      />
 
       {/* 统一预览配置弹窗 */}
       <ConfigPreviewDialog

@@ -1,7 +1,6 @@
 "use client";
 
 import { GlassBadge, GlassButton, GlassCard, GlassTabs } from "@home-network/liquid-glass";
-import { Checkbox } from "@home-network/liquid-glass/controls/Checkbox";
 import {
   GlassDropdownMenu,
   GlassDropdownMenuContent,
@@ -16,13 +15,12 @@ import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react
 
 import { BackupRestorePanel } from "@/app/components/backup-restore-dialog";
 import { confirmAction } from "../components/console-feedback";
-import { DraggableGlassDialog } from "../components/draggable-glass-dialog";
 import { AboutPanel } from "./about-panel";
+import { AiProviderModal } from "./ai-provider-modal";
 
 import {
   AI_PROVIDER_PRESETS,
   type AiAssistantProfile,
-  type AiProviderKind,
   type AiSettingsConfig,
 } from "@/lib/ai/types";
 import type {
@@ -133,26 +131,6 @@ export function SettingsView() {
 
   const [dialogOpen, setDialogOpen] = useState(false);
   const [editingProfile, setEditingProfile] = useState<AiAssistantProfile | null>(null);
-
-  // AI 弹窗表单状态
-  const [name, setName] = useState("");
-  const [provider, setProvider] = useState<AiProviderKind>("openai");
-  const [baseUrl, setBaseUrl] = useState("");
-  const [apiKey, setApiKey] = useState("");
-  const [model, setModel] = useState("");
-  const [temperature, setTemperature] = useState("0.3");
-  const [systemPrompt, setSystemPrompt] = useState("");
-  const [setAsDefault, setSetAsDefault] = useState(false);
-
-  const [testing, setTesting] = useState(false);
-  const [testResult, setTestResult] = useState<{
-    ok: boolean;
-    latencyMs: number;
-    reply?: string;
-    error?: string;
-  } | null>(null);
-  const [savingProfile, setSavingProfile] = useState(false);
-  const [formError, setFormError] = useState<string | null>(null);
 
   const [cardTestMap, setCardTestMap] = useState<
     Record<string, { loading: boolean; ok?: boolean; latencyMs?: number; message?: string }>
@@ -345,18 +323,6 @@ export function SettingsView() {
     }
   }
 
-  const currentPreset =
-    AI_PROVIDER_PRESETS.find((p) => p.kind === provider) ?? AI_PROVIDER_PRESETS[0];
-
-  const providerOptions = useMemo(
-    () =>
-      AI_PROVIDER_PRESETS.map((preset) => ({
-        value: preset.kind,
-        label: preset.label,
-      })),
-    [],
-  );
-
   async function handleUpdatePassword(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (updatingPassword) return;
@@ -414,45 +380,13 @@ export function SettingsView() {
   }
 
   function openCreateDialog() {
-    const first = AI_PROVIDER_PRESETS[0];
     setEditingProfile(null);
-    setName("");
-    setProvider(first.kind);
-    setBaseUrl(first.defaultBaseUrl ?? "");
-    setApiKey("");
-    setModel(first.suggestedModels[0] ?? "");
-    setTemperature("0.3");
-    setSystemPrompt("");
-    setSetAsDefault((settings?.profiles.length ?? 0) === 0);
-    setTestResult(null);
-    setFormError(null);
     setDialogOpen(true);
   }
 
   function openEditDialog(profile: AiAssistantProfile) {
-    const preset = AI_PROVIDER_PRESETS.find((p) => p.kind === profile.provider);
     setEditingProfile(profile);
-    setName(profile.name);
-    setProvider(profile.provider);
-    setBaseUrl(profile.baseUrl ?? preset?.defaultBaseUrl ?? "");
-    setApiKey(profile.apiKey ?? "");
-    setModel(profile.model);
-    setTemperature(String(profile.temperature ?? 0.3));
-    setSystemPrompt(profile.systemPrompt ?? "");
-    setSetAsDefault(settings?.defaultProfileId === profile.id);
-    setTestResult(null);
-    setFormError(null);
     setDialogOpen(true);
-  }
-
-  function handleProviderChange(nextKind: AiProviderKind) {
-    const preset = AI_PROVIDER_PRESETS.find((p) => p.kind === nextKind);
-    setProvider(nextKind);
-    setBaseUrl(preset?.defaultBaseUrl ?? "");
-    if (!editingProfile && preset?.suggestedModels[0]) {
-      setModel(preset.suggestedModels[0]);
-    }
-    setTestResult(null);
   }
 
   async function handleExportBackup() {
@@ -521,43 +455,6 @@ export function SettingsView() {
     }
   }
 
-  async function handleInlineTest() {
-    if (testing) return;
-    if (!model.trim()) {
-      setFormError("请先填写或选择模型名称。");
-      return;
-    }
-    setTesting(true);
-    setFormError(null);
-    setTestResult(null);
-    try {
-      const res = await fetch("/api/settings/ai/test", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          name,
-          provider,
-          baseUrl: baseUrl.trim(),
-          apiKey: apiKey.trim(),
-          model: model.trim(),
-          temperature: Number(temperature) || 0,
-        }),
-      });
-      const data = (await res.json().catch(() => null)) as {
-        ok?: boolean;
-        result?: { ok: boolean; latencyMs: number; reply?: string; error?: string };
-        error?: string;
-      } | null;
-      if (!res.ok || !data?.ok || !data.result) {
-        setFormError(data?.error ?? "测试请求失败。");
-        return;
-      }
-      setTestResult(data.result);
-    } finally {
-      setTesting(false);
-    }
-  }
-
   async function handleTestSavedCard(profileId: string) {
     setCardTestMap((prev) => ({ ...prev, [profileId]: { loading: true } }));
     try {
@@ -591,44 +488,6 @@ export function SettingsView() {
         ...prev,
         [profileId]: { loading: false, ok: false, message: "网络异常" },
       }));
-    }
-  }
-
-  async function handleSubmitProfile(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (savingProfile) return;
-    setSavingProfile(true);
-    setFormError(null);
-    try {
-      const res = await fetch("/api/settings/ai", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          id: editingProfile?.id,
-          name: name.trim(),
-          provider,
-          baseUrl: baseUrl.trim(),
-          apiKey: apiKey.trim(),
-          model: model.trim(),
-          temperature: Number(temperature) || 0.3,
-          systemPrompt: systemPrompt.trim(),
-          enabled: editingProfile?.enabled ?? true,
-          setAsDefault,
-        }),
-      });
-      const data = (await res.json().catch(() => null)) as {
-        ok?: boolean;
-        settings?: AiSettingsConfig;
-        error?: string;
-      } | null;
-      if (!res.ok || !data?.ok || !data.settings) {
-        setFormError(data?.error ?? "保存失败。");
-        return;
-      }
-      setSettings(data.settings);
-      setDialogOpen(false);
-    } finally {
-      setSavingProfile(false);
     }
   }
 
@@ -1271,195 +1130,15 @@ export function SettingsView() {
         </div>
       </div>
 
-      {/* 新增/编辑 AI 服务商弹窗（使用全站共通可拖动弹窗） */}
-      <DraggableGlassDialog
+      {/* 新增/编辑 AI 服务商弹窗 */}
+      <AiProviderModal
         open={dialogOpen}
-        onOpenChange={(next) => {
-          if (!next) setDialogOpen(false);
-        }}
-        title={editingProfile ? `编辑 AI 助手 · ${editingProfile.name}` : "添加 AI 助手服务"}
-        widthClassName="w-[min(38rem,calc(100vw-2rem))]"
-        maxHeightClassName="max-h-[88dvh]"
-        bodyClassName="px-5 py-3.5 overflow-x-hidden"
-        footer={
-          <div className="flex items-center justify-end gap-2.5">
-            <GlassButton type="button" onClick={() => setDialogOpen(false)}>
-              取消
-            </GlassButton>
-            <GlassButton
-              type="submit"
-              form="ai-profile-form"
-              material="tinted"
-              className="bg-sky-600 text-white"
-              disabled={savingProfile}
-            >
-              {savingProfile ? "保存中…" : "保存配置"}
-            </GlassButton>
-          </div>
-        }
-      >
-        <form
-          id="ai-profile-form"
-          onSubmit={(e) => void handleSubmitProfile(e)}
-          className="flex min-w-0 flex-col gap-3.5"
-        >
-          <div className="grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-2">
-            <label className="flex min-w-0 flex-col gap-1.5">
-              <span className="text-xs font-medium opacity-75">配置名称 *</span>
-              <GlassInput
-                className="w-full! min-w-0"
-                placeholder="例如：主力 DeepSeek / 本地 Ollama"
-                value={name}
-                onValueChange={setName}
-                clearable={false}
-                required
-              />
-            </label>
-
-            <GlassSelect
-              label="服务运营商 *"
-              placeholder="选择服务商"
-              className="w-full! gap-1.5! [&>*:first-child]:text-xs! [&>*:first-child]:font-medium! [&>*:first-child]:opacity-75! [&_[data-glass-host]]:h-10! [&_[data-glass-host]]:text-sm!"
-              value={provider}
-              options={providerOptions}
-              onValueChange={(val) => {
-                if (val) handleProviderChange(val as AiProviderKind);
-              }}
-            />
-          </div>
-
-          <p className="-mt-1 text-[11px] opacity-60">{currentPreset.description}</p>
-
-          <div className="grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-12">
-            <label className="flex min-w-0 flex-col gap-1.5 sm:col-span-8">
-              <span className="text-xs font-medium opacity-75">
-                API Base URL {currentPreset.requiresBaseUrl ? "*" : "（可自定义反代网关）"}
-              </span>
-              <GlassInput
-                className="w-full! min-w-0 font-mono"
-                placeholder={currentPreset.defaultBaseUrl || "https://your-gateway.example.com/v1"}
-                value={baseUrl}
-                onValueChange={setBaseUrl}
-                clearable={false}
-                required={currentPreset.requiresBaseUrl}
-              />
-            </label>
-
-            <label className="flex min-w-0 flex-col gap-1.5 sm:col-span-4">
-              <span className="text-xs font-medium opacity-75">采样温度 (0~2)</span>
-              <GlassInput
-                type="number"
-                step="0.1"
-                min={0}
-                max={2}
-                className="w-full! min-w-0"
-                value={temperature}
-                onValueChange={setTemperature}
-                clearable={false}
-              />
-            </label>
-          </div>
-
-          <label className="flex min-w-0 flex-col gap-1.5">
-            <span className="text-xs font-medium opacity-75">
-              API Key {currentPreset.requiresApiKey ? "*" : "（本地免鉴权可留空）"}
-            </span>
-            <GlassInput
-              className="w-full! min-w-0 font-mono"
-              placeholder="sk-..."
-              value={apiKey}
-              onValueChange={setApiKey}
-              clearable={false}
-              required={currentPreset.requiresApiKey}
-            />
-          </label>
-
-          <div className="flex min-w-0 flex-col gap-2 rounded-2xl border border-slate-900/10 bg-white/55 p-3 dark:border-white/10 dark:bg-white/[0.04]">
-            <div className="flex min-w-0 flex-col gap-2 sm:flex-row sm:items-end">
-              <label className="flex min-w-0 flex-1 flex-col gap-1.5">
-                <span className="text-xs font-medium opacity-75">模型 ID (Model) *</span>
-                <GlassInput
-                  className="w-full! min-w-0 font-mono"
-                  placeholder="输入或点击下方常用模型名称"
-                  value={model}
-                  onValueChange={setModel}
-                  clearable={false}
-                  required
-                />
-              </label>
-              <GlassButton
-                type="button"
-                size="sm"
-                className="h-10! shrink-0 px-4!"
-                disabled={testing}
-                onClick={() => void handleInlineTest()}
-              >
-                {testing ? "调用测试中…" : "测试模型响应"}
-              </GlassButton>
-            </div>
-
-            {currentPreset.suggestedModels.length > 0 ? (
-              <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-                <span className="text-[11px] opacity-55">常用推荐：</span>
-                {currentPreset.suggestedModels.map((m) => (
-                  <button
-                    key={m}
-                    type="button"
-                    onClick={() => setModel(m)}
-                    className={`rounded-full px-2.5 py-0.5 font-mono text-[11px] transition ${
-                      model === m
-                        ? "bg-sky-500/20 font-medium text-sky-700 dark:text-sky-300"
-                        : "bg-black/[0.05] opacity-75 hover:opacity-100 dark:bg-white/[0.08]"
-                    }`}
-                  >
-                    {m}
-                  </button>
-                ))}
-              </div>
-            ) : null}
-
-            {testResult ? (
-              <div
-                className={`mt-1 rounded-xl border px-3 py-2 text-xs ${
-                  testResult.ok
-                    ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-900 dark:text-emerald-100"
-                    : "border-rose-500/30 bg-rose-500/10 text-rose-800 dark:text-rose-200"
-                }`}
-              >
-                {testResult.ok
-                  ? `测试通过 (${testResult.latencyMs}ms) · 模型回复：${testResult.reply}`
-                  : `调用失败 (${testResult.latencyMs}ms)：${testResult.error}`}
-              </div>
-            ) : null}
-          </div>
-
-          <label className="flex min-w-0 flex-col gap-1.5">
-            <span className="text-xs font-medium opacity-75">附加角色提示词（可选）</span>
-            <GlassInput
-              className="w-full! min-w-0"
-              placeholder="仅对该模型生效的额外指令补充"
-              value={systemPrompt}
-              onValueChange={setSystemPrompt}
-              clearable={false}
-            />
-          </label>
-
-          <Checkbox
-            checked={setAsDefault}
-            onChange={(checked) => setSetAsDefault(checked === true)}
-            label="设为全站默认 AI 助手"
-          />
-
-          {formError ? (
-            <div
-              role="alert"
-              className="rounded-2xl border border-rose-500/30 bg-rose-500/12 px-3.5 py-2 text-xs text-rose-700 dark:text-rose-200"
-            >
-              {formError}
-            </div>
-          ) : null}
-        </form>
-      </DraggableGlassDialog>
+        onOpenChange={setDialogOpen}
+        editingProfile={editingProfile}
+        defaultProfileId={settings?.defaultProfileId ?? null}
+        existingCount={settings?.profiles.length ?? 0}
+        onSaved={(nextSettings) => setSettings(nextSettings)}
+      />
     </div>
   );
 }

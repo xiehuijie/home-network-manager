@@ -23,8 +23,8 @@ import { ConfigDiffDialog } from "../components/config-diff-dialog";
 import { confirmAction } from "../components/console-feedback";
 import { ConfigPreviewDialog } from "../components/config-preview-dialog";
 import { DeployHistoryDialog } from "../components/deploy-history-dialog";
-import { DraggableGlassDialog } from "../components/draggable-glass-dialog";
 import { useTerminalDesktop } from "../terminal-desktop-context";
+import { SubscriptionModal } from "./subscription-modal";
 
 type ActiveTab = "subscriptions" | "core" | "rules";
 
@@ -62,12 +62,7 @@ export function ProxyView() {
 
   // 订阅弹窗
   const [subDialogOpen, setSubDialogOpen] = useState(false);
-  const [editingSubId, setEditingSubId] = useState<string | undefined>(undefined);
-  const [subName, setSubName] = useState("");
-  const [subUrl, setSubUrl] = useState("");
-  const [subInterval, setSubInterval] = useState("3600");
-  const [subHealthUrl, setSubHealthUrl] = useState("https://www.gstatic.com/generate_204");
-  const [savingSub, setSavingSub] = useState(false);
+  const [editingSub, setEditingSub] = useState<ProxySubscriptionProvider | null>(null);
 
   // YAML 预览弹窗
   const [previewYamlOpen, setPreviewYamlOpen] = useState(false);
@@ -402,46 +397,8 @@ export function ProxyView() {
 
   // 订阅弹窗操作
   const openSubModal = (sub?: ProxySubscriptionProvider) => {
-    setEditingSubId(sub?.id);
-    setSubName(sub?.name ?? "");
-    setSubUrl(sub?.url ?? "");
-    setSubInterval(String(sub?.intervalSeconds ?? 3600));
-    setSubHealthUrl(sub?.healthCheckUrl ?? "https://www.gstatic.com/generate_204");
+    setEditingSub(sub ?? null);
     setSubDialogOpen(true);
-  };
-
-  const handleSaveSub = async () => {
-    setSavingSub(true);
-    setError(null);
-    try {
-      const res = await fetch("/api/proxy/subscriptions", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          id: editingSubId,
-          name: subName,
-          url: subUrl,
-          enabled: true,
-          intervalSeconds: Number(subInterval) || 3600,
-          healthCheckUrl: subHealthUrl,
-        }),
-      });
-      const data = (await res.json().catch(() => null)) as {
-        ok?: boolean;
-        state?: TransparentProxyWorkspaceState;
-        configYaml?: string;
-        error?: string;
-      } | null;
-      if (!res.ok || !data?.ok) {
-        setError(data?.error ?? "保存订阅源失败。");
-        return;
-      }
-      applyPayload(data, configDirty);
-      setSubDialogOpen(false);
-      setNotice("订阅源已保存，点击「一键下发」同步到代理节点。");
-    } finally {
-      setSavingSub(false);
-    }
   };
 
   const handleToggleSub = async (sub: ProxySubscriptionProvider) => {
@@ -1122,76 +1079,17 @@ export function ProxyView() {
       )}
 
       {/* 添加/编辑订阅源弹窗 */}
-      <DraggableGlassDialog
+      <SubscriptionModal
         open={subDialogOpen}
         onOpenChange={setSubDialogOpen}
-        title={editingSubId ? "编辑订阅源" : "添加代理订阅源"}
-        widthClassName="w-[min(92vw,38rem)]"
-        bodyClassName="space-y-3.5 px-5 py-4"
-        footer={
-          <div className="flex justify-end gap-2">
-            <GlassButton size="sm" onClick={() => setSubDialogOpen(false)}>
-              取消
-            </GlassButton>
-            <GlassButton
-              size="sm"
-              material="tinted"
-              className="bg-sky-600 text-white"
-              disabled={savingSub}
-              onClick={() => void handleSaveSub()}
-            >
-              {savingSub ? "保存中…" : "保存"}
-            </GlassButton>
-          </div>
-        }
-      >
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-          <div className="flex min-w-0 flex-col gap-1">
-            <span className="text-xs opacity-65">订阅名称 *</span>
-            <GlassInput
-              size="sm"
-              clearable={false}
-              className="w-full!"
-              value={subName}
-              onValueChange={setSubName}
-              placeholder="例如 主力机场"
-            />
-          </div>
-          <div className="flex min-w-0 flex-col gap-1">
-            <span className="text-xs opacity-65">自动更新周期（秒）</span>
-            <GlassInput
-              size="sm"
-              clearable={false}
-              className="w-full!"
-              value={subInterval}
-              onValueChange={setSubInterval}
-              placeholder="3600"
-            />
-          </div>
-          <div className="flex min-w-0 flex-col gap-1 sm:col-span-2">
-            <span className="text-xs opacity-65">订阅链接 (Clash/Mihomo YAML URL) *</span>
-            <GlassInput
-              size="sm"
-              clearable={false}
-              className="w-full!"
-              value={subUrl}
-              onValueChange={setSubUrl}
-              placeholder="https://example.com/api/v1/client/subscribe?token=..."
-            />
-          </div>
-          <div className="flex min-w-0 flex-col gap-1 sm:col-span-2">
-            <span className="text-xs opacity-65">延迟测速 URL</span>
-            <GlassInput
-              size="sm"
-              clearable={false}
-              className="w-full!"
-              value={subHealthUrl}
-              onValueChange={setSubHealthUrl}
-              placeholder="https://www.gstatic.com/generate_204"
-            />
-          </div>
-        </div>
-      </DraggableGlassDialog>
+        editingSub={editingSub}
+        onSaved={(payload, msg) => {
+          applyPayload(payload, configDirty);
+          setError(null);
+          setNotice(msg);
+        }}
+        onError={(msg) => setError(msg)}
+      />
 
       {/* 统一预览配置弹窗 */}
       <ConfigPreviewDialog

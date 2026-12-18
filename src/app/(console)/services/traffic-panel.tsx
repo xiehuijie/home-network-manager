@@ -6,6 +6,7 @@ import { GlassSelect } from "@home-network/liquid-glass/glass-select";
 import type { EChartsCoreOption } from "echarts/core";
 import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
 
+import { formatBytes } from "@/lib/format";
 import type {
   ProxyServiceConfig,
   ServiceLogCollectSummary,
@@ -17,19 +18,13 @@ import type {
 } from "@/lib/services/types";
 
 import { EChartsBox, useIsDarkMode } from "../components/echarts-box";
-
-function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
-  if (bytes < 1024) return `${bytes} B`;
-  const units = ["KB", "MB", "GB", "TB"];
-  let val = bytes / 1024;
-  let idx = 0;
-  while (val >= 1024 && idx < units.length - 1) {
-    val /= 1024;
-    idx += 1;
-  }
-  return `${val >= 100 ? val.toFixed(0) : val.toFixed(1)} ${units[idx]}`;
-}
+import {
+  buildRequestTrendOption,
+  buildStatusDonutOption,
+  buildThroughputLatencyOption,
+  buildTopServicesBarOption,
+  getTrafficChartPalette,
+} from "./traffic-charts";
 
 type TrafficPanelProps = {
   proxies: ProxyServiceConfig[];
@@ -166,271 +161,27 @@ export function TrafficPanel({ proxies, streams, hasTargetHosts }: TrafficPanelP
   );
 
   // ==================== ECharts 图表配置 ====================
-  const axisLabelColor = isDark ? "#94a3b8" : "#64748b";
-  const splitLineColor = isDark ? "rgba(255,255,255,0.08)" : "rgba(15,23,42,0.08)";
-  const tooltipBg = isDark ? "rgba(15,23,42,0.92)" : "rgba(255,255,255,0.96)";
-  const tooltipBorder = isDark ? "rgba(255,255,255,0.12)" : "rgba(15,23,42,0.1)";
-  const tooltipText = isDark ? "#f1f5f9" : "#0f172a";
+  const chartPalette = useMemo(() => getTrafficChartPalette(isDark), [isDark]);
 
-  // 1. 请求量 & 错误趋势图
-  const requestTrendOption = useMemo<EChartsCoreOption>(() => {
-    const timeline = stats?.timeline ?? [];
-    return {
-      tooltip: {
-        trigger: "axis",
-        backgroundColor: tooltipBg,
-        borderColor: tooltipBorder,
-        textStyle: { color: tooltipText, fontSize: 12 },
-      },
-      legend: {
-        top: 0,
-        right: 0,
-        textStyle: { color: axisLabelColor, fontSize: 11 },
-        itemWidth: 10,
-        itemHeight: 10,
-      },
-      grid: { left: 42, right: 16, top: 32, bottom: timeline.length > 18 ? 44 : 26 },
-      xAxis: {
-        type: "category",
-        data: timeline.map((t) => t.bucket),
-        axisLine: { lineStyle: { color: splitLineColor } },
-        axisLabel: { color: axisLabelColor, fontSize: 10 },
-      },
-      yAxis: {
-        type: "value",
-        minInterval: 1,
-        splitLine: { lineStyle: { color: splitLineColor } },
-        axisLabel: { color: axisLabelColor, fontSize: 10 },
-      },
-      dataZoom:
-        timeline.length > 18
-          ? [{ type: "inside" }, { type: "slider", height: 14, bottom: 4 }]
-          : undefined,
-      series: [
-        {
-          name: "总请求数",
-          type: "line",
-          smooth: true,
-          symbolSize: 5,
-          itemStyle: { color: "#0284c7" },
-          lineStyle: { width: 2 },
-          areaStyle: {
-            color: {
-              type: "linear",
-              x: 0,
-              y: 0,
-              x2: 0,
-              y2: 1,
-              colorStops: [
-                { offset: 0, color: "rgba(2,132,199,0.32)" },
-                { offset: 1, color: "rgba(2,132,199,0.02)" },
-              ],
-            },
-          },
-          data: timeline.map((t) => t.requests),
-        },
-        {
-          name: "4xx/5xx 错误",
-          type: "bar",
-          barMaxWidth: 14,
-          itemStyle: { color: "#f43f5e", borderRadius: [4, 4, 0, 0] },
-          data: timeline.map((t) => t.errors),
-        },
-      ],
-    };
-  }, [stats?.timeline, axisLabelColor, splitLineColor, tooltipBg, tooltipBorder, tooltipText]);
+  const requestTrendOption = useMemo<EChartsCoreOption>(
+    () => buildRequestTrendOption(stats?.timeline ?? [], chartPalette),
+    [stats?.timeline, chartPalette],
+  );
 
-  // 2. 流量吞吐与平均耗时趋势图
-  const throughputLatencyOption = useMemo<EChartsCoreOption>(() => {
-    const timeline = stats?.timeline ?? [];
-    return {
-      tooltip: {
-        trigger: "axis",
-        backgroundColor: tooltipBg,
-        borderColor: tooltipBorder,
-        textStyle: { color: tooltipText, fontSize: 12 },
-        formatter: (params: unknown) => {
-          const items = Array.isArray(params) ? params : [];
-          if (items.length === 0) return "";
-          const first = items[0] as { axisValueLabel?: string };
-          const lines = [
-            `<div style="font-weight:600;margin-bottom:4px">${first.axisValueLabel ?? ""}</div>`,
-          ];
-          for (const raw of items) {
-            const p = raw as { marker?: string; seriesName?: string; value?: number };
-            const formatted =
-              p.seriesName === "流量吞吐"
-                ? formatBytes(Number(p.value ?? 0))
-                : `${Number(p.value ?? 0).toFixed(1)} ms`;
-            lines.push(`<div>${p.marker ?? ""}${p.seriesName}: <b>${formatted}</b></div>`);
-          }
-          return lines.join("");
-        },
-      },
-      legend: {
-        top: 0,
-        right: 0,
-        textStyle: { color: axisLabelColor, fontSize: 11 },
-        itemWidth: 10,
-        itemHeight: 10,
-      },
-      grid: { left: 54, right: 48, top: 32, bottom: 26 },
-      xAxis: {
-        type: "category",
-        data: timeline.map((t) => t.bucket),
-        axisLine: { lineStyle: { color: splitLineColor } },
-        axisLabel: { color: axisLabelColor, fontSize: 10 },
-      },
-      yAxis: [
-        {
-          type: "value",
-          splitLine: { lineStyle: { color: splitLineColor } },
-          axisLabel: {
-            color: axisLabelColor,
-            fontSize: 10,
-            formatter: (v: number) => formatBytes(v),
-          },
-        },
-        {
-          type: "value",
-          splitLine: { show: false },
-          axisLabel: {
-            color: axisLabelColor,
-            fontSize: 10,
-            formatter: (v: number) => `${v}ms`,
-          },
-        },
-      ],
-      series: [
-        {
-          name: "流量吞吐",
-          type: "line",
-          smooth: true,
-          yAxisIndex: 0,
-          symbolSize: 4,
-          itemStyle: { color: "#10b981" },
-          areaStyle: {
-            color: {
-              type: "linear",
-              x: 0,
-              y: 0,
-              x2: 0,
-              y2: 1,
-              colorStops: [
-                { offset: 0, color: "rgba(16,185,129,0.28)" },
-                { offset: 1, color: "rgba(16,185,129,0.02)" },
-              ],
-            },
-          },
-          data: timeline.map((t) => t.bytes),
-        },
-        {
-          name: "平均耗时",
-          type: "line",
-          smooth: true,
-          yAxisIndex: 1,
-          symbolSize: 4,
-          itemStyle: { color: "#f59e0b" },
-          lineStyle: { width: 2, type: "dashed" },
-          data: timeline.map((t) => Number(t.avgLatencyMs.toFixed(1))),
-        },
-      ],
-    };
-  }, [stats?.timeline, axisLabelColor, splitLineColor, tooltipBg, tooltipBorder, tooltipText]);
+  const throughputLatencyOption = useMemo<EChartsCoreOption>(
+    () => buildThroughputLatencyOption(stats?.timeline ?? [], chartPalette),
+    [stats?.timeline, chartPalette],
+  );
 
-  // 3. 状态码分布环形图
-  const statusDonutOption = useMemo<EChartsCoreOption>(() => {
-    const colorMap: Record<string, string> = {
-      "2xx": "#10b981",
-      "3xx": "#0ea5e9",
-      "4xx": "#f59e0b",
-      "5xx": "#f43f5e",
-      Other: "#94a3b8",
-    };
-    const items = (stats?.statusBreakdown ?? []).map((s) => ({
-      name: s.group,
-      value: s.count,
-      itemStyle: { color: colorMap[s.group] ?? "#94a3b8" },
-    }));
-    return {
-      tooltip: {
-        trigger: "item",
-        backgroundColor: tooltipBg,
-        borderColor: tooltipBorder,
-        textStyle: { color: tooltipText, fontSize: 12 },
-        formatter: "{b}: {c} 次 ({d}%)",
-      },
-      legend: {
-        orient: "vertical",
-        right: 8,
-        top: "middle",
-        textStyle: { color: axisLabelColor, fontSize: 11 },
-      },
-      series: [
-        {
-          name: "响应状态码",
-          type: "pie",
-          radius: ["48%", "74%"],
-          center: ["36%", "50%"],
-          avoidLabelOverlap: true,
-          itemStyle: {
-            borderRadius: 6,
-            borderColor: isDark ? "#0f172a" : "#ffffff",
-            borderWidth: 2,
-          },
-          label: { show: false },
-          data: items,
-        },
-      ],
-    };
-  }, [stats?.statusBreakdown, isDark, axisLabelColor, tooltipBg, tooltipBorder, tooltipText]);
+  const statusDonutOption = useMemo<EChartsCoreOption>(
+    () => buildStatusDonutOption(stats?.statusBreakdown ?? [], chartPalette),
+    [stats?.statusBreakdown, chartPalette],
+  );
 
-  // 4. Top 服务请求对比横向柱状图
-  const topServicesBarOption = useMemo<EChartsCoreOption>(() => {
-    const top = [...(stats?.topServices ?? [])].slice(0, 8).reverse();
-    return {
-      tooltip: {
-        trigger: "axis",
-        axisPointer: { type: "shadow" },
-        backgroundColor: tooltipBg,
-        borderColor: tooltipBorder,
-        textStyle: { color: tooltipText, fontSize: 12 },
-        formatter: (params: unknown) => {
-          const items = Array.isArray(params) ? params : [];
-          const p = items[0] as { dataIndex?: number } | undefined;
-          const item = p?.dataIndex !== undefined ? top[p.dataIndex] : undefined;
-          if (!item) return "";
-          return `<div style="font-weight:600">${item.serviceName}</div>
-            <div>请求数: <b>${item.requests.toLocaleString()}</b></div>
-            <div>流量: <b>${formatBytes(item.bytes)}</b></div>
-            <div>平均耗时: <b>${item.avgLatencyMs.toFixed(1)} ms</b></div>`;
-        },
-      },
-      grid: { left: 96, right: 24, top: 10, bottom: 22 },
-      xAxis: {
-        type: "value",
-        minInterval: 1,
-        splitLine: { lineStyle: { color: splitLineColor } },
-        axisLabel: { color: axisLabelColor, fontSize: 10 },
-      },
-      yAxis: {
-        type: "category",
-        data: top.map((s) =>
-          s.serviceName.length > 14 ? `${s.serviceName.slice(0, 13)}…` : s.serviceName,
-        ),
-        axisLine: { lineStyle: { color: splitLineColor } },
-        axisLabel: { color: axisLabelColor, fontSize: 11 },
-      },
-      series: [
-        {
-          type: "bar",
-          barMaxWidth: 16,
-          itemStyle: { color: "#6366f1", borderRadius: [0, 6, 6, 0] },
-          data: top.map((s) => s.requests),
-        },
-      ],
-    };
-  }, [stats?.topServices, axisLabelColor, splitLineColor, tooltipBg, tooltipBorder, tooltipText]);
+  const topServicesBarOption = useMemo<EChartsCoreOption>(
+    () => buildTopServicesBarOption(stats?.topServices ?? [], chartPalette),
+    [stats?.topServices, chartPalette],
+  );
 
   const totalCurrentRows =
     logKind === "http"
