@@ -725,57 +725,78 @@ export function TerminalDesktopProvider({ children }: { children: ReactNode }) {
 
   const toggleMinimize = useCallback(
     (windowId: string) => {
-      setWindows((prev) =>
-        prev.map((w) => {
-          if (w.session.id !== windowId) return w;
-          const nextMinimized = !w.minimized;
-          if (!nextMinimized) {
-            zCounterRef.current += 1;
-            setFocusedId(windowId);
-            clearUnread(windowId);
-            return { ...w, minimized: false, zIndex: zCounterRef.current };
-          }
-          return { ...w, minimized: true };
-        }),
-      );
-      setTaskWindows((prev) =>
-        prev.map((t) => {
-          if (t.id !== windowId) return t;
-          const nextMinimized = !t.minimized;
-          if (!nextMinimized) {
-            zCounterRef.current += 1;
-            setFocusedId(windowId);
-            return { ...t, minimized: false, zIndex: zCounterRef.current };
-          }
-          return { ...t, minimized: true };
-        }),
-      );
-      setPreviewWindows((prev) =>
-        prev.map((p) => {
-          if (p.id !== windowId) return p;
-          const nextMinimized = !p.minimized;
-          if (!nextMinimized) {
-            zCounterRef.current += 1;
-            setFocusedId(windowId);
-            return { ...p, minimized: false, zIndex: zCounterRef.current };
-          }
-          return { ...p, minimized: true };
-        }),
-      );
-      setFileWindows((prev) =>
-        prev.map((f) => {
-          if (f.id !== windowId) return f;
-          const nextMinimized = !f.minimized;
-          if (!nextMinimized) {
-            zCounterRef.current += 1;
-            setFocusedId(windowId);
-            return { ...f, minimized: false, zIndex: zCounterRef.current };
-          }
-          return { ...f, minimized: true };
-        }),
-      );
+      let restoring = false;
+      let nextZ = zCounterRef.current;
+
+      const targetTerm = windows.find((w) => w.session.id === windowId);
+      const targetTask = taskWindows.find((t) => t.id === windowId);
+      const targetPreview = previewWindows.find((p) => p.id === windowId);
+      const targetFile = fileWindows.find((f) => f.id === windowId);
+
+      if (
+        targetTerm?.minimized ||
+        targetTask?.minimized ||
+        targetPreview?.minimized ||
+        targetFile?.minimized
+      ) {
+        restoring = true;
+        zCounterRef.current += 1;
+        nextZ = zCounterRef.current;
+      }
+
+      if (targetTerm) {
+        setWindows((prev) =>
+          prev.map((w) =>
+            w.session.id === windowId
+              ? restoring
+                ? { ...w, minimized: false, zIndex: nextZ }
+                : { ...w, minimized: true }
+              : w,
+          ),
+        );
+      }
+      if (targetTask) {
+        setTaskWindows((prev) =>
+          prev.map((t) =>
+            t.id === windowId
+              ? restoring
+                ? { ...t, minimized: false, zIndex: nextZ }
+                : { ...t, minimized: true }
+              : t,
+          ),
+        );
+      }
+      if (targetPreview) {
+        setPreviewWindows((prev) =>
+          prev.map((p) =>
+            p.id === windowId
+              ? restoring
+                ? { ...p, minimized: false, zIndex: nextZ }
+                : { ...p, minimized: true }
+              : p,
+          ),
+        );
+      }
+      if (targetFile) {
+        setFileWindows((prev) =>
+          prev.map((f) =>
+            f.id === windowId
+              ? restoring
+                ? { ...f, minimized: false, zIndex: nextZ }
+                : { ...f, minimized: true }
+              : f,
+          ),
+        );
+      }
+
+      if (restoring) {
+        setFocusedId(windowId);
+        if (targetTerm) {
+          clearUnread(windowId);
+        }
+      }
     },
-    [clearUnread],
+    [windows, taskWindows, previewWindows, fileWindows, clearUnread],
   );
 
   const toggleMaximize = useCallback((windowId: string) => {
@@ -921,36 +942,65 @@ export function TerminalDesktopProvider({ children }: { children: ReactNode }) {
 
   const portalTarget = typeof document !== "undefined" ? document.body : null;
 
+  const contextValue = useMemo(
+    () => ({
+      windows,
+      fileWindows,
+      taskWindows,
+      previewWindows,
+      dockWindows,
+      focusedId,
+      openingHostId,
+      lastError,
+      clearError,
+      openHostTerminal,
+      openHostAiTerminal,
+      openHostFileManager,
+      openServicePreview,
+      launchPackageTask,
+      focusWindow,
+      toggleMinimize,
+      toggleMaximize,
+      closeSession,
+      closeFileWindow,
+      closeTaskWindow,
+      cancelTaskWindow,
+      closePreviewWindow,
+      removeHostSessionsLocally,
+      refreshSessions,
+      registerHosts,
+    }),
+    [
+      windows,
+      fileWindows,
+      taskWindows,
+      previewWindows,
+      dockWindows,
+      focusedId,
+      openingHostId,
+      lastError,
+      clearError,
+      openHostTerminal,
+      openHostAiTerminal,
+      openHostFileManager,
+      openServicePreview,
+      launchPackageTask,
+      focusWindow,
+      toggleMinimize,
+      toggleMaximize,
+      closeSession,
+      closeFileWindow,
+      closeTaskWindow,
+      cancelTaskWindow,
+      closePreviewWindow,
+      removeHostSessionsLocally,
+      refreshSessions,
+      registerHosts,
+    ],
+  );
+
   return (
-    <TerminalDesktopContext.Provider
-      value={{
-        windows,
-        fileWindows,
-        taskWindows,
-        previewWindows,
-        dockWindows,
-        focusedId,
-        openingHostId,
-        lastError,
-        clearError,
-        openHostTerminal,
-        openHostAiTerminal,
-        openHostFileManager,
-        openServicePreview,
-        launchPackageTask,
-        focusWindow,
-        toggleMinimize,
-        toggleMaximize,
-        closeSession,
-        closeFileWindow,
-        closeTaskWindow,
-        cancelTaskWindow,
-        closePreviewWindow,
-        removeHostSessionsLocally,
-        refreshSessions,
-        registerHosts,
-      }}
-    >
+    <TerminalDesktopContext.Provider value={contextValue}>
       {children}
 
       {portalTarget &&

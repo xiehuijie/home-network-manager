@@ -18,6 +18,7 @@ import type {
 } from "@/lib/ssh/file-types";
 import type { SshHostPublic } from "@/lib/ssh/types";
 
+import { confirmAction } from "../components/console-feedback";
 import {
   FloatingWindowFrame,
   type FloatingWindowRect,
@@ -293,7 +294,12 @@ export function FileManagerWindow({
   const openFile = useCallback(
     async (targetPath: string, opts?: { allowTruncated?: boolean; asRoot?: boolean }) => {
       if (isDirty && selectedFile && selectedFile.path !== targetPath) {
-        if (!window.confirm(`当前文件「${selectedFile.name}」有未保存的更改，确定切换吗？`)) {
+        if (
+          !(await confirmAction(`当前文件「${selectedFile.name}」有未保存的更改，确定切换吗？`, {
+            title: "放弃未保存更改",
+            confirmLabel: "放弃并切换",
+          }))
+        ) {
           return;
         }
       }
@@ -559,10 +565,11 @@ export function FileManagerWindow({
 
   async function handleDeleteEntry(entry: RemoteFileEntry) {
     const isDir = entry.type === "directory";
-    const confirmed = window.confirm(
+    const confirmed = await confirmAction(
       isDir
         ? `确定要删除目录「${entry.name}」及其内部所有内容吗？此操作不可恢复。`
         : `确定要删除文件「${entry.name}」吗？此操作不可恢复。`,
+      { title: isDir ? "删除目录" : "删除文件", confirmLabel: "确认删除" },
     );
     if (!confirmed) return;
 
@@ -650,7 +657,13 @@ export function FileManagerWindow({
       onToggleMinimize={onToggleMinimize}
       onToggleMaximize={onToggleMaximize}
       onClose={(id) => {
-        if (isDirty && !window.confirm("当前有未保存的文件修改，确定关闭文件管理窗口吗？")) {
+        if (isDirty) {
+          void confirmAction("当前有未保存的文件修改，确定关闭文件管理窗口吗？", {
+            title: "放弃未保存更改",
+            confirmLabel: "确认关闭",
+          }).then((ok) => {
+            if (ok) onClose(id);
+          });
           return;
         }
         onClose(id);
@@ -1197,10 +1210,13 @@ export function FileManagerWindow({
                       </button>
                       <button
                         type="button"
-                        onClick={() => {
+                        onClick={async () => {
                           if (
                             isDirty &&
-                            !window.confirm("当前文件尚未保存，确定关闭预览面板吗？")
+                            !(await confirmAction("当前文件尚未保存，确定关闭预览面板吗？", {
+                              title: "放弃未保存更改",
+                              confirmLabel: "关闭预览",
+                            }))
                           ) {
                             return;
                           }

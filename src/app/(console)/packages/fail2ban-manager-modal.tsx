@@ -8,6 +8,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import type { Fail2banManagedJailConfig, Fail2banSnapshot } from "@/lib/fail2ban/types";
 import type { SshHostPublic } from "@/lib/ssh/types";
 
+import { confirmAction } from "../components/console-feedback";
 import { DraggableGlassDialog } from "../components/draggable-glass-dialog";
 
 type Fail2banManagerModalProps = {
@@ -380,8 +381,14 @@ export function Fail2banManagerModal({ host, onClose }: Fail2banManagerModalProp
                     size="sm"
                     disabled={busy}
                     className="text-amber-700 dark:text-amber-300"
-                    onClick={() => {
-                      if (!window.confirm("确定要一键解封所有 Jail 下的全部 IP 吗？")) return;
+                    onClick={async () => {
+                      if (
+                        !(await confirmAction("确定要一键解封所有 Jail 下的全部 IP 吗？", {
+                          title: "全部解封",
+                          confirmLabel: "确认解封",
+                        }))
+                      )
+                        return;
                       void runAction({ action: "unban", ip: "__ALL__" }, "已解封全部被封禁 IP。");
                     }}
                   >

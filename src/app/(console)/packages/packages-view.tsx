@@ -25,6 +25,7 @@ import type {
 } from "@/lib/software/types";
 import type { SshHostPublic } from "@/lib/ssh/types";
 
+import { confirmAction } from "../components/console-feedback";
 import { DraggableGlassDialog } from "../components/draggable-glass-dialog";
 import { useTerminalDesktop } from "../terminal-desktop-context";
 import { Fail2banManagerModal } from "./fail2ban-manager-modal";
@@ -490,7 +491,10 @@ export function PackagesView() {
   };
 
   /** 执行软件注册的专属额外操作（同域 Web 面板预览或后端任务命令） */
-  const handleRunExtraAction = (item: SoftwareStatusSnapshot, action: SoftwareExtraAction) => {
+  const handleRunExtraAction = async (
+    item: SoftwareStatusSnapshot,
+    action: SoftwareExtraAction,
+  ) => {
     if (!selectedHostId) return;
     if (action.kind === "native-panel") {
       if (action.panelId === "fail2ban") {
@@ -512,7 +516,13 @@ export function PackagesView() {
       return;
     }
 
-    if (action.confirmMessage && !window.confirm(action.confirmMessage)) {
+    if (
+      action.confirmMessage &&
+      !(await confirmAction(action.confirmMessage, {
+        title: action.label,
+        confirmLabel: "继续执行",
+      }))
+    ) {
       return;
     }
 

@@ -9,6 +9,7 @@ import {
 import { usePathname, useRouter } from "next/navigation";
 import { Fragment, useEffect, useState, type ReactNode } from "react";
 
+import { ConsoleFeedbackHost } from "./components/console-feedback";
 import { RouteProgressBar } from "./route-progress-bar";
 import {
   TerminalDesktopProvider,
@@ -596,6 +597,7 @@ export function ConsoleNavigation({ children }: { children: ReactNode }) {
   return (
     <TerminalDesktopProvider>
       <ConsoleNavigationInner>{children}</ConsoleNavigationInner>
+      <ConsoleFeedbackHost />
     </TerminalDesktopProvider>
   );
 }

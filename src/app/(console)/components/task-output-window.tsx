@@ -8,6 +8,7 @@ import { useEffect, useRef, useState } from "react";
 
 import type { SoftwareTaskKind } from "@/lib/software/task-manager";
 
+import { confirmAction } from "./console-feedback";
 import { FloatingWindowFrame, type FloatingWindowRect } from "./floating-window-frame";
 
 export type TaskWindowState = FloatingWindowRect & {
@@ -189,8 +190,13 @@ export function TaskOutputWindow({
               <button
                 type="button"
                 disabled={cancelling}
-                onClick={() => {
-                  if (!window.confirm(`确定要强制终止正在执行的任务「${win.title}」吗？`)) {
+                onClick={async () => {
+                  if (
+                    !(await confirmAction(`确定要强制终止正在执行的任务「${win.title}」吗？`, {
+                      title: "强制终止任务",
+                      confirmLabel: "强制终止",
+                    }))
+                  ) {
                     return;
                   }
                   setCancelling(true);

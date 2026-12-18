@@ -35,6 +35,7 @@ import type {
 import type { SshHostPublic } from "@/lib/ssh/types";
 
 import { ConfigDiffDialog } from "../components/config-diff-dialog";
+import { confirmAction } from "../components/console-feedback";
 import { ConfigPreviewDialog } from "../components/config-preview-dialog";
 import { DeployHistoryDialog } from "../components/deploy-history-dialog";
 import { DraggableGlassDialog } from "../components/draggable-glass-dialog";
@@ -407,7 +408,13 @@ export function ServicesView() {
   };
 
   const handleDeleteProxy = async (proxy: ProxyServiceConfig) => {
-    if (!window.confirm(`确定删除反向代理服务「${proxy.name}」吗？`)) return;
+    if (
+      !(await confirmAction(`确定删除反向代理服务「${proxy.name}」吗？`, {
+        title: "删除反向代理",
+        confirmLabel: "删除",
+      }))
+    )
+      return;
     const res = await fetch(`/api/services/proxies?id=${encodeURIComponent(proxy.id)}`, {
       method: "DELETE",
     });
@@ -469,7 +476,13 @@ export function ServicesView() {
   };
 
   const handleDeleteStream = async (stream: StreamForwardConfig) => {
-    if (!window.confirm(`确定删除端口转发「${stream.name}」吗？`)) return;
+    if (
+      !(await confirmAction(`确定删除端口转发「${stream.name}」吗？`, {
+        title: "删除端口转发",
+        confirmLabel: "删除",
+      }))
+    )
+      return;
     const res = await fetch(`/api/services/streams?id=${encodeURIComponent(stream.id)}`, {
       method: "DELETE",
     });
@@ -651,7 +664,14 @@ export function ServicesView() {
   };
 
   const handleDeleteCert = async (cert: SslCertificatePublic) => {
-    if (!window.confirm(`确定删除证书「${cert.name}」吗？关联的反代服务将自动关闭 SSL。`)) return;
+    if (
+      !(await confirmAction(`确定删除证书「${cert.name}」吗？关联的反代服务将自动关闭 SSL。`, {
+        title: "删除 SSL 证书",
+        confirmLabel: "删除",
+      }))
+    ) {
+      return;
+    }
     const res = await fetch(`/api/services/certificates?id=${encodeURIComponent(cert.id)}`, {
       method: "DELETE",
     });

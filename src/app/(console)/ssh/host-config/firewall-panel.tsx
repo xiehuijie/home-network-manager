@@ -8,6 +8,8 @@ import { useCallback, useEffect, useState } from "react";
 import type { FirewallRuleEntry, HostFirewallSnapshot } from "@/lib/host-config/types";
 import type { SshHostPublic } from "@/lib/ssh/types";
 
+import { confirmAction } from "../../components/console-feedback";
+
 type FirewallPanelProps = {
   host: SshHostPublic;
 };
@@ -58,7 +60,14 @@ export function FirewallPanel({ host }: FirewallPanelProps) {
     const msg = enable
       ? `确定要启用主机防火墙吗？\n系统会在启用前自动添加放行当前 SSH 端口 (${host.port}/tcp) 的保护规则，避免失联。`
       : "确定要停用主机防火墙吗？停用后所有入站端口将不再受防火墙拦截。";
-    if (!window.confirm(msg)) return;
+    if (
+      !(await confirmAction(msg, {
+        title: enable ? "启用防火墙" : "停用防火墙",
+        confirmLabel: enable ? "确认启用" : "确认停用",
+        destructive: !enable,
+      }))
+    )
+      return;
 
     setBusy(true);
     setError(null);
@@ -133,7 +142,8 @@ export function FirewallPanel({ host }: FirewallPanelProps) {
     const confirmText = isSshPort
       ? `⚠️ 高危提示：该规则疑似涉及当前 SSH 端口 (${host.port})！删除后可能导致无法继续连接主机。\n规则：${rule.rawLine}\n\n确定仍要删除吗？`
       : `确定要删除防火墙规则「${rule.to} (${rule.action} from ${rule.from})」吗？`;
-    if (!window.confirm(confirmText)) return;
+    if (!(await confirmAction(confirmText, { title: "删除防火墙规则", confirmLabel: "删除" })))
+      return;
 
     setBusy(true);
     setError(null);

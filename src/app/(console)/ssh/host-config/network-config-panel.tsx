@@ -12,6 +12,8 @@ import type {
 } from "@/lib/host-config/types";
 import type { SshHostPublic } from "@/lib/ssh/types";
 
+import { confirmAction } from "../../components/console-feedback";
+
 type NetworkConfigPanelProps = {
   host: SshHostPublic;
   onHostUpdated?: (host: SshHostPublic) => void;
@@ -107,9 +109,10 @@ export function NetworkConfigPanel({ host, onHostUpdated }: NetworkConfigPanelPr
     }
     const timeoutSec = Math.min(180, Math.max(30, Number.parseInt(rollbackTimeoutSec, 10) || 60));
     if (
-      !window.confirm(
+      !(await confirmAction(
         `即将以「安全回退模式」下发网络配置：\n- 探测目标：${probeHost.trim()}:${probePort || host.port}\n- 自动回退倒计时：${timeoutSec} 秒\n\n若在倒计时内无法通过探测地址建立 SSH 连接，目标主机将自动恢复原网络配置。确定继续？`,
-      )
+        { title: "下发网络配置（安全回退）", confirmLabel: "确认下发", destructive: false },
+      ))
     ) {
       return;
     }

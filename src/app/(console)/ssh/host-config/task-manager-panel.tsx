@@ -7,6 +7,8 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import type { HostProcessEntry, HostTaskManagerSnapshot } from "@/lib/host-config/types";
 import type { SshHostPublic } from "@/lib/ssh/types";
 
+import { confirmAction } from "../../components/console-feedback";
+
 type TaskManagerPanelProps = {
   host: SshHostPublic;
 };
@@ -115,9 +117,10 @@ export function TaskManagerPanel({ host }: TaskManagerPanelProps) {
     if (killingPid !== null) return;
     const actionText = signal === "KILL" ? "强制杀死 (SIGKILL)" : "优雅终止 (SIGTERM)";
     if (
-      !window.confirm(
+      !(await confirmAction(
         `确定要向进程 PID ${proc.pid}（${proc.comm}）发送 ${actionText} 吗？\n命令：${proc.command.slice(0, 120)}`,
-      )
+        { title: "终止进程", confirmLabel: signal === "KILL" ? "强制杀死" : "发送终止" },
+      ))
     ) {
       return;
     }

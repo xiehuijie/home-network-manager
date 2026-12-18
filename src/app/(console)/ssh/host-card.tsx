@@ -12,6 +12,8 @@ import { useState } from "react";
 
 import type { SshHostPublic, SshHostRuntimeStatus } from "@/lib/ssh/types";
 
+import { confirmAction } from "../components/console-feedback";
+
 import type { HostConfigSection } from "./host-config-modal";
 
 type HostCardProps = {
@@ -123,7 +125,12 @@ export function HostCard({
 
   async function handleDelete() {
     if (deleting) return;
-    if (!window.confirm(`确定要删除主机「${host.name}」吗？该主机关联的活跃终端也会被关闭。`)) {
+    if (
+      !(await confirmAction(`确定要删除主机「${host.name}」吗？该主机关联的活跃终端也会被关闭。`, {
+        title: "删除主机",
+        confirmLabel: "确认删除",
+      }))
+    ) {
       return;
     }
     setDeleting(true);

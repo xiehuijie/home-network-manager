@@ -8,6 +8,8 @@ import { useCallback, useEffect, useState } from "react";
 import type { SshConfigSnapshot, SshRootLoginPolicy } from "@/lib/host-config/types";
 import type { SshHostPublic } from "@/lib/ssh/types";
 
+import { confirmAction } from "../../components/console-feedback";
+
 import { HostSessionLogsModal } from "../host-session-logs-modal";
 import { SshLogAuditPanel } from "../ssh-log-audit-panel";
 
@@ -100,9 +102,10 @@ export function SshConfigPanel({ host, initialSubTab = "config" }: SshConfigPane
     const parsedPort = Number.parseInt(port, 10);
     if (parsedPort !== host.port) {
       if (
-        !window.confirm(
+        !(await confirmAction(
           `你即将修改 SSH 监听端口为 ${parsedPort}（当前连接端口为 ${host.port}）。应用后请确保防火墙已放行新端口，并在「编辑连接凭证」中同步修改端口。是否继续？`,
-        )
+          { title: "修改 SSH 端口", confirmLabel: "继续应用" },
+        ))
       ) {
         return;
       }
@@ -182,7 +185,13 @@ export function SshConfigPanel({ host, initialSubTab = "config" }: SshConfigPane
 
   async function handleRemoveKey(user: string, keyBody: string, label: string) {
     if (keyBusy) return;
-    if (!window.confirm(`确定要移除用户「${user}」的公钥「${label}」吗？`)) return;
+    if (
+      !(await confirmAction(`确定要移除用户「${user}」的公钥「${label}」吗？`, {
+        title: "移除 SSH 公钥",
+        confirmLabel: "移除",
+      }))
+    )
+      return;
     setKeyBusy(true);
     setError(null);
     setSuccess(null);

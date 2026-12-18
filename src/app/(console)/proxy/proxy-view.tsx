@@ -20,6 +20,7 @@ import type {
 import type { SshHostPublic } from "@/lib/ssh/types";
 
 import { ConfigDiffDialog } from "../components/config-diff-dialog";
+import { confirmAction } from "../components/console-feedback";
 import { ConfigPreviewDialog } from "../components/config-preview-dialog";
 import { DeployHistoryDialog } from "../components/deploy-history-dialog";
 import { DraggableGlassDialog } from "../components/draggable-glass-dialog";
@@ -458,7 +459,13 @@ export function ProxyView() {
   };
 
   const handleDeleteSub = async (sub: ProxySubscriptionProvider) => {
-    if (!window.confirm(`确定删除订阅源「${sub.name}」吗？`)) return;
+    if (
+      !(await confirmAction(`确定删除订阅源「${sub.name}」吗？`, {
+        title: "删除订阅源",
+        confirmLabel: "删除",
+      }))
+    )
+      return;
     const res = await fetch(`/api/proxy/subscriptions?id=${encodeURIComponent(sub.id)}`, {
       method: "DELETE",
     });

@@ -4,6 +4,7 @@ import { GlassBadge, GlassButton } from "@home-network/liquid-glass";
 import { GlassInput } from "@home-network/liquid-glass/glass-input";
 import { useCallback, useEffect, useRef, useState } from "react";
 
+import { confirmAction } from "../components/console-feedback";
 import { DraggableGlassDialog } from "../components/draggable-glass-dialog";
 
 import type {
@@ -301,7 +302,10 @@ export function HostSessionLogsModal({
   async function handleClearHistory() {
     if (!host || clearing) return;
     if (
-      !window.confirm(`确定清空「${host.name}」的已结束历史 SSH 会话记录吗？（活跃会话会保留）`)
+      !(await confirmAction(
+        `确定清空「${host.name}」的已结束历史 SSH 会话记录吗？（活跃会话会保留）`,
+        { title: "清空会话历史", confirmLabel: "确认清空" },
+      ))
     ) {
       return;
     }
@@ -328,7 +332,12 @@ export function HostSessionLogsModal({
   async function handleCancelActivity(target: SshActivitySummary) {
     if (!host || cancellingId) return;
     const label = target.kind === "task" ? "任务" : "会话";
-    if (!window.confirm(`确定要提前强制终止该${label}「${target.reason}」吗？`)) {
+    if (
+      !(await confirmAction(`确定要提前强制终止该${label}「${target.reason}」吗？`, {
+        title: `终止${label}`,
+        confirmLabel: "强制终止",
+      }))
+    ) {
       return;
     }
     setCancellingId(target.id);

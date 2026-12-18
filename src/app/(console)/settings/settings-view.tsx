@@ -15,6 +15,7 @@ import { BorderBeam } from "@home-network/magic-ui/border-beam";
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
 
 import { BackupRestorePanel } from "@/app/components/backup-restore-dialog";
+import { confirmAction } from "../components/console-feedback";
 import { DraggableGlassDialog } from "../components/draggable-glass-dialog";
 import { AboutPanel } from "./about-panel";
 
@@ -632,7 +633,13 @@ export function SettingsView() {
   }
 
   async function handleDeleteProfile(profile: AiAssistantProfile) {
-    if (!window.confirm(`确定删除 AI 助手配置「${profile.name}」吗？`)) return;
+    if (
+      !(await confirmAction(`确定删除 AI 助手配置「${profile.name}」吗？`, {
+        title: "删除 AI 配置",
+        confirmLabel: "删除",
+      }))
+    )
+      return;
     const res = await fetch(`/api/settings/ai?id=${encodeURIComponent(profile.id)}`, {
       method: "DELETE",
     });

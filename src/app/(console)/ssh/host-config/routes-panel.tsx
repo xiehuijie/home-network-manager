@@ -7,6 +7,8 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import type { HostRouteEntry } from "@/lib/host-config/types";
 import type { SshHostPublic } from "@/lib/ssh/types";
 
+import { confirmAction } from "../../components/console-feedback";
+
 type RoutesPanelProps = {
   host: SshHostPublic;
 };
@@ -100,7 +102,7 @@ export function RoutesPanel({ host }: RoutesPanelProps) {
     const warn = route.isDefault
       ? "⚠️ 警告：你即将删除默认路由！这很可能导致主机立刻失联无法 SSH 访问。\n\n确定仍要删除该默认路由吗？"
       : `确定要删除路由「${route.destination}${route.gateway ? ` via ${route.gateway}` : ""}${route.dev ? ` dev ${route.dev}` : ""}」吗？`;
-    if (!window.confirm(warn)) return;
+    if (!(await confirmAction(warn, { title: "删除路由规则", confirmLabel: "确认删除" }))) return;
 
     setBusy(true);
     setError(null);

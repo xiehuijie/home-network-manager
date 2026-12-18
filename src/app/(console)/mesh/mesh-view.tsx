@@ -21,6 +21,7 @@ import type {
 import type { SshHostPublic } from "@/lib/ssh/types";
 
 import { ConfigDiffDialog } from "../components/config-diff-dialog";
+import { confirmAction } from "../components/console-feedback";
 import { ConfigPreviewDialog } from "../components/config-preview-dialog";
 import { DeployHistoryDialog } from "../components/deploy-history-dialog";
 import { useTerminalDesktop } from "../terminal-desktop-context";
@@ -517,7 +518,13 @@ export function MeshView() {
   };
 
   const handleDeleteClient = async (client: MeshClientConfig) => {
-    if (!window.confirm(`确定删除漫游客户端「${client.name}」吗？`)) return;
+    if (
+      !(await confirmAction(`确定删除漫游客户端「${client.name}」吗？`, {
+        title: "删除漫游客户端",
+        confirmLabel: "删除",
+      }))
+    )
+      return;
     const res = await fetch(`/api/mesh/clients/${client.id}`, { method: "DELETE" });
     const data = (await res.json().catch(() => null)) as {
       ok?: boolean;
