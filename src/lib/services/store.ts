@@ -1,12 +1,15 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { existsSync, readFileSync, rmSync } from "node:fs";
+import { join } from "node:path";
 
 import {
   appendDeployHistory,
   createDeployHistoryEntry,
   type ConfigFileSnapshot,
 } from "../deploy/history-types";
+import { resolveDataPath } from "../storage/data-dir";
+import { atomicWriteFileSync, JsonFileStore } from "../storage/json-store";
+import { DATA_FILES } from "../storage/registry";
 import type {
   DnsProviderCredentials,
   DnsProviderId,
@@ -21,17 +24,8 @@ import type {
   StreamProtocol,
 } from "./types";
 
-function getDataDir(): string {
-  const custom = process.env.DATA_DIR?.trim();
-  return custom ? resolve(custom) : resolve(process.cwd(), "data");
-}
-
-function getWorkspaceFilePath(): string {
-  return join(getDataDir(), "services-gateway.json");
-}
-
 export function getCertDir(certId: string): string {
-  return join(getDataDir(), "certs", certId);
+  return resolveDataPath(DATA_FILES.certsDir, certId);
 }
 
 export function hasCertFiles(certId: string): boolean {
@@ -50,9 +44,8 @@ export function readCertFiles(certId: string): { certPem: string; keyPem: string
 
 export function writeCertFiles(certId: string, certPem: string, keyPem: string): void {
   const dir = getCertDir(certId);
-  mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, "fullchain.pem"), certPem, "utf8");
-  writeFileSync(join(dir, "privkey.pem"), keyPem, "utf8");
+  atomicWriteFileSync(join(dir, "fullchain.pem"), certPem, { mode: 0o644 });
+  atomicWriteFileSync(join(dir, "privkey.pem"), keyPem, { mode: 0o600 });
 }
 
 export function deleteCertFiles(certId: string): void {
@@ -74,14 +67,11 @@ function createDefaultWorkspace(): ServicesWorkspaceState {
   };
 }
 
-export function readServicesWorkspace(): ServicesWorkspaceState {
-  const filePath = getWorkspaceFilePath();
-  if (!existsSync(filePath)) {
-    return createDefaultWorkspace();
-  }
-  try {
-    const raw = readFileSync(filePath, "utf8");
-    const parsed = JSON.parse(raw) as Partial<ServicesWorkspaceState>;
+const servicesStore = new JsonFileStore<ServicesWorkspaceState>({
+  filename: DATA_FILES.servicesGateway,
+  createDefault: createDefaultWorkspace,
+  normalize: (raw) => {
+    const parsed = (raw && typeof raw === "object" ? raw : {}) as Partial<ServicesWorkspaceState>;
     return {
       version: typeof parsed.version === "number" ? parsed.version : 1,
       targetHostIds: Array.isArray(parsed.targetHostIds) ? parsed.targetHostIds : [],
@@ -95,9 +85,11 @@ export function readServicesWorkspace(): ServicesWorkspaceState {
       lastCollect: parsed.lastCollect,
       updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : new Date().toISOString(),
     };
-  } catch {
-    return createDefaultWorkspace();
-  }
+  },
+});
+
+export function readServicesWorkspace(): ServicesWorkspaceState {
+  return servicesStore.read();
 }
 
 /**
@@ -127,12 +119,7 @@ export function pruneOrphanedServiceHosts(validHostIds: Set<string>): ServicesWo
 }
 
 function writeServicesWorkspace(state: ServicesWorkspaceState): ServicesWorkspaceState {
-  const dir = getDataDir();
-  mkdirSync(dir, { recursive: true });
-  const filePath = getWorkspaceFilePath();
-  const tempPath = `${filePath}.tmp`;
-  writeFileSync(tempPath, JSON.stringify(state, null, 2), "utf8");
-  renameSync(tempPath, filePath);
+  servicesStore.write(state);
   return state;
 }
 

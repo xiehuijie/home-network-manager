@@ -4,7 +4,7 @@ import net, { type Socket } from "node:net";
 import type { Duplex } from "node:stream";
 import tls from "node:tls";
 
-import { sshHostMonitor } from "../ssh/monitor";
+import { sshExecutor } from "../ssh/executor";
 
 import {
   buildPreviewAuthSetCookieHeader,
@@ -95,14 +95,25 @@ export function normalizeUpstreamLocation(location: string, session: PreviewProx
   return trimmed;
 }
 
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
 function renderStatusHtml(title: string, detail: string): string {
+  const safeTitle = escapeHtml(title);
+  const safeDetail = escapeHtml(detail);
   return `<!doctype html>
 <html lang="zh-CN">
-<head><meta charset="utf-8"><title>${title}</title></head>
+<head><meta charset="utf-8"><title>${safeTitle}</title></head>
 <body style="font-family:system-ui,-apple-system,sans-serif;background:#0b1120;color:#e2e8f0;margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;">
   <div style="max-width:460px;width:100%;background:rgba(15,23,42,0.92);border:1px solid rgba(148,163,184,0.2);border-radius:20px;padding:24px 28px;box-shadow:0 20px 50px rgba(0,0,0,0.35);">
-    <h3 style="margin:0 0 8px;font-size:16px;color:#f8fafc;">${title}</h3>
-    <p style="margin:0;font-size:13px;line-height:1.6;color:#94a3b8;">${detail}</p>
+    <h3 style="margin:0 0 8px;font-size:16px;color:#f8fafc;">${safeTitle}</h3>
+    <p style="margin:0;font-size:13px;line-height:1.6;color:#94a3b8;">${safeDetail}</p>
   </div>
 </body>
 </html>`;
@@ -113,17 +124,19 @@ async function openUpstreamStream(session: PreviewProxySession): Promise<Duplex>
     if (!session.hostId) {
       throw new Error("SSH 隧道会话缺少主机 ID。");
     }
-    const channel = await sshHostMonitor.openTcpStreamOnHost(
+    const channel = await sshExecutor.openTcpStream(
       session.hostId,
       session.targetHost,
       session.targetPort,
       {
-        category: "tunnel",
-        kind: "session",
-        reason: `内网面板预览 TCP 转发 (${session.title} → ${session.targetHost}:${session.targetPort})`,
-        metadata: {
-          action: "Web 面板转发",
-          target: `${session.targetHost}:${session.targetPort}`,
+        meta: {
+          category: "tunnel",
+          kind: "session",
+          reason: `内网面板预览 TCP 转发 (${session.title} → ${session.targetHost}:${session.targetPort})`,
+          metadata: {
+            action: "Web 面板转发",
+            target: `${session.targetHost}:${session.targetPort}`,
+          },
         },
       },
     );

@@ -1,6 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
 
 import {
   appendDeployHistory,
@@ -8,6 +6,8 @@ import {
   type ConfigFileSnapshot,
 } from "../deploy/history-types";
 import { getSshHostRecord } from "../ssh/store";
+import { JsonFileStore } from "../storage/json-store";
+import { DATA_FILES } from "../storage/registry";
 
 import { stripCidrMask, usesDedicatedRoamingInterface } from "./config-builder";
 import { generateWireGuardKeyPair, generateWireGuardPresharedKey } from "./crypto";
@@ -23,15 +23,6 @@ import type {
   MeshRoamingConfig,
   MeshWorkspaceState,
 } from "./types";
-
-function getDataDir(): string {
-  const custom = process.env.DATA_DIR?.trim();
-  return custom ? resolve(custom) : resolve(process.cwd(), "data");
-}
-
-function getMeshFilePath(): string {
-  return join(getDataDir(), "wireguard-mesh.json");
-}
 
 const DEFAULT_GLOBAL_CONFIG: MeshGlobalConfig = {
   interfaceName: "wg0",
@@ -67,14 +58,11 @@ function createDefaultWorkspace(): MeshWorkspaceState {
   };
 }
 
-export function readMeshWorkspace(): MeshWorkspaceState {
-  const filePath = getMeshFilePath();
-  if (!existsSync(filePath)) {
-    return createDefaultWorkspace();
-  }
-  try {
-    const raw = readFileSync(filePath, "utf8");
-    const parsed = JSON.parse(raw) as Partial<MeshWorkspaceState>;
+const meshStore = new JsonFileStore<MeshWorkspaceState>({
+  filename: DATA_FILES.wireguardMesh,
+  createDefault: createDefaultWorkspace,
+  normalize: (raw) => {
+    const parsed = (raw && typeof raw === "object" ? raw : {}) as Partial<MeshWorkspaceState>;
     return {
       version: typeof parsed.version === "number" ? parsed.version : 1,
       global: { ...DEFAULT_GLOBAL_CONFIG, ...parsed.global },
@@ -88,9 +76,11 @@ export function readMeshWorkspace(): MeshWorkspaceState {
       lastTest: parsed.lastTest,
       updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : new Date().toISOString(),
     };
-  } catch {
-    return createDefaultWorkspace();
-  }
+  },
+});
+
+export function readMeshWorkspace(): MeshWorkspaceState {
+  return meshStore.read();
 }
 
 /**
@@ -120,12 +110,7 @@ export function pruneOrphanedMeshHosts(validHostIds: Set<string>): MeshWorkspace
 }
 
 function writeMeshWorkspace(state: MeshWorkspaceState): MeshWorkspaceState {
-  const dir = getDataDir();
-  mkdirSync(dir, { recursive: true });
-  const filePath = getMeshFilePath();
-  const tempPath = `${filePath}.tmp`;
-  writeFileSync(tempPath, JSON.stringify(state, null, 2), "utf8");
-  renameSync(tempPath, filePath);
+  meshStore.write(state);
   return state;
 }
 

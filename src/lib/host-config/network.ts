@@ -1,8 +1,11 @@
 import { randomBytes } from "node:crypto";
+import { stringify as stringifyYaml } from "yaml";
 
+import { isValidIp, isValidIpv4, isValidIpv4Cidr } from "../net/ip";
 import { connectSshHost, execSshCommand } from "../ssh/client";
 import { sshConnectionPool } from "../ssh/connection-pool";
 import { sshExecutor } from "../ssh/executor";
+import { shellQuote } from "../ssh/shell";
 import { getSshHostRecord, updateSshHost } from "../ssh/store";
 import type { SshHostRecord } from "../ssh/types";
 
@@ -17,14 +20,6 @@ import type {
 } from "./types";
 
 const IFACE_NAME_REGEX = /^[a-zA-Z0-9._:@-]+$/;
-const IPV4_CIDR_REGEX =
-  /^(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\/(?:[1-9]|[12]\d|3[0-2])$/;
-const IPV4_REGEX = /^(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)$/;
-const IP_ANY_REGEX = /^[0-9a-fA-F:.]+$/;
-
-function shellQuote(val: string): string {
-  return `'${val.replaceAll("'", "'\\''")}'`;
-}
 
 type IpAddrJson = {
   ifname?: string;
@@ -45,7 +40,7 @@ export function parseResolvConfNameservers(raw: string): string[] {
   const dns: string[] = [];
   for (const line of raw.split(/\r?\n/)) {
     const m = /^\s*nameserver\s+(\S+)/.exec(line);
-    if (m && IP_ANY_REGEX.test(m[1])) {
+    if (m && isValidIp(m[1])) {
       if (!dns.includes(m[1])) dns.push(m[1]);
     }
   }
@@ -204,15 +199,15 @@ function validateNetworkChange(change: NetworkInterfaceChangeInput): void {
     throw new Error(`无效的网卡名: ${change.interfaceName}`);
   }
   if (change.method === "static") {
-    if (!change.ipv4Cidr || !IPV4_CIDR_REGEX.test(change.ipv4Cidr.trim())) {
+    if (!change.ipv4Cidr || !isValidIpv4Cidr(change.ipv4Cidr.trim())) {
       throw new Error("静态 IPv4 地址格式必须为 CIDR，例如 192.168.10.10/24。");
     }
-    if (change.ipv4Gateway?.trim() && !IPV4_REGEX.test(change.ipv4Gateway.trim())) {
+    if (change.ipv4Gateway?.trim() && !isValidIpv4(change.ipv4Gateway.trim())) {
       throw new Error(`无效的 IPv4 网关地址: ${change.ipv4Gateway}`);
     }
   }
   for (const dns of change.dnsServers ?? []) {
-    if (dns.trim() && !IP_ANY_REGEX.test(dns.trim())) {
+    if (dns.trim() && !isValidIp(dns.trim())) {
       throw new Error(`无效的 DNS 地址: ${dns}`);
     }
   }
@@ -227,7 +222,7 @@ function buildApplyAndRollbackScripts(
   const dir = `/tmp/hnc-net-tx-${txId}`;
   const cleanGlobalDns = (globalDns ?? []).map((d) => d.trim()).filter(Boolean);
   for (const d of cleanGlobalDns) {
-    if (!IP_ANY_REGEX.test(d)) {
+    if (!isValidIp(d)) {
       throw new Error(`无效的全局 DNS 地址: ${d}`);
     }
   }
@@ -368,30 +363,26 @@ function buildApplyAndRollbackScripts(
   }
 
   if (backend === "netplan") {
-    const yamlLines: string[] = [
-      "# Managed by Home Network Console",
-      "network:",
-      "  version: 2",
-      "  ethernets:",
-      `    ${iface}:`,
-    ];
-    if (change.method === "dhcp") {
-      yamlLines.push("      dhcp4: true");
-    } else if (change.ipv4Cidr) {
-      yamlLines.push("      dhcp4: false");
-      yamlLines.push("      addresses:");
-      yamlLines.push(`        - ${change.ipv4Cidr.trim()}`);
-      if (change.ipv4Gateway?.trim()) {
-        yamlLines.push("      routes:");
-        yamlLines.push("        - to: default");
-        yamlLines.push(`          via: ${change.ipv4Gateway.trim()}`);
-      }
-      if (effectiveDns.length > 0) {
-        yamlLines.push("      nameservers:");
-        yamlLines.push(`        addresses: [${effectiveDns.join(", ")}]`);
-      }
-    }
-    const b64Yaml = Buffer.from(`${yamlLines.join("\n")}\n`, "utf8").toString("base64");
+    const ifaceCfg: Record<string, unknown> =
+      change.method === "dhcp"
+        ? { dhcp4: true }
+        : {
+            dhcp4: false,
+            ...(change.ipv4Cidr ? { addresses: [change.ipv4Cidr.trim()] } : {}),
+            ...(change.ipv4Gateway?.trim()
+              ? { routes: [{ to: "default", via: change.ipv4Gateway.trim() }] }
+              : {}),
+            ...(effectiveDns.length > 0 ? { nameservers: { addresses: effectiveDns } } : {}),
+          };
+    const netplanYaml = `# Managed by Home Network Console\n${stringifyYaml({
+      network: {
+        version: 2,
+        ethernets: {
+          [iface]: ifaceCfg,
+        },
+      },
+    })}`;
+    const b64Yaml = Buffer.from(netplanYaml, "utf8").toString("base64");
 
     return {
       backupScript: [

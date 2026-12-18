@@ -1,48 +1,18 @@
 "use client";
 
+import type { EChartsCoreOption } from "echarts/core";
 import { GlassButton, GlassCard } from "@home-network/liquid-glass";
 import { BorderBeam } from "@home-network/magic-ui/border-beam";
 import { NumberTicker } from "@home-network/magic-ui/number-ticker";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useMemo, useState } from "react";
-import {
-  Area,
-  AreaChart,
-  Cell,
-  Pie,
-  PieChart,
-  ResponsiveContainer,
-  Tooltip,
-  XAxis,
-  YAxis,
-} from "recharts";
 
 import type { DashboardOverview } from "@/lib/dashboard/overview";
+import { formatBytes, formatUptime } from "@/lib/format";
 
+import { EChartsBox, useIsDarkMode } from "../components/echarts-box";
 import { useTerminalDesktop } from "../terminal-desktop-context";
 import { MeshRadar } from "./mesh-radar";
-
-function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
-  const units = ["B", "KB", "MB", "GB", "TB"];
-  let val = bytes;
-  let idx = 0;
-  while (val >= 1024 && idx < units.length - 1) {
-    val /= 1024;
-    idx += 1;
-  }
-  return `${val >= 100 || idx === 0 ? val.toFixed(0) : val.toFixed(1)} ${units[idx]}`;
-}
-
-function formatUptime(sec?: number): string {
-  if (!sec || sec <= 0) return "—";
-  const days = Math.floor(sec / 86400);
-  const hours = Math.floor((sec % 86400) / 3600);
-  const mins = Math.floor((sec % 3600) / 60);
-  if (days > 0) return `${days}d ${hours}h`;
-  if (hours > 0) return `${hours}h ${mins}m`;
-  return `${mins}m`;
-}
 
 function getUsageBarColor(pct?: number): string {
   if (pct === undefined) return "bg-slate-400/50";
@@ -192,9 +162,112 @@ export function DashboardView() {
     }));
   }, [overview?.services.traffic24h.timeline]);
 
+  const isDark = useIsDarkMode();
   const statusPieData = useMemo(
     () => (overview?.services.traffic24h.statusBreakdown ?? []).filter((s) => s.count > 0),
     [overview?.services.traffic24h.statusBreakdown],
+  );
+
+  const trendChartOption = useMemo<EChartsCoreOption>(() => {
+    const axisColor = isDark ? "rgba(226,232,240,0.55)" : "rgba(30,41,59,0.55)";
+    const splitColor = isDark ? "rgba(148,163,184,0.12)" : "rgba(15,23,42,0.08)";
+    return {
+      grid: { top: 12, right: 12, bottom: 22, left: 34 },
+      tooltip: {
+        trigger: "axis",
+        backgroundColor: "rgba(15,23,42,0.9)",
+        borderColor: "rgba(148,163,184,0.25)",
+        textStyle: { color: "#f8fafc", fontSize: 11 },
+      },
+      xAxis: {
+        type: "category",
+        boundaryGap: false,
+        data: chartTimeline.map((item) => item.label),
+        axisLine: { show: false },
+        axisTick: { show: false },
+        axisLabel: { color: axisColor, fontSize: 10 },
+      },
+      yAxis: {
+        type: "value",
+        minInterval: 1,
+        axisLine: { show: false },
+        axisTick: { show: false },
+        splitLine: { lineStyle: { color: splitColor } },
+        axisLabel: { color: axisColor, fontSize: 10 },
+      },
+      series: [
+        {
+          name: "请求数",
+          type: "line",
+          smooth: true,
+          showSymbol: false,
+          data: chartTimeline.map((item) => item.requests),
+          lineStyle: { color: "#0ea5e9", width: 2.2 },
+          itemStyle: { color: "#0ea5e9" },
+          areaStyle: {
+            color: {
+              type: "linear",
+              x: 0,
+              y: 0,
+              x2: 0,
+              y2: 1,
+              colorStops: [
+                { offset: 0, color: "rgba(14,165,233,0.42)" },
+                { offset: 1, color: "rgba(99,102,241,0.02)" },
+              ],
+            },
+          },
+        },
+        {
+          name: "4xx/5xx",
+          type: "line",
+          smooth: true,
+          showSymbol: false,
+          data: chartTimeline.map((item) => item.errors),
+          lineStyle: { color: "#f43f5e", width: 1.6 },
+          itemStyle: { color: "#f43f5e" },
+          areaStyle: {
+            color: {
+              type: "linear",
+              x: 0,
+              y: 0,
+              x2: 0,
+              y2: 1,
+              colorStops: [
+                { offset: 0, color: "rgba(244,63,94,0.35)" },
+                { offset: 1, color: "rgba(244,63,94,0.02)" },
+              ],
+            },
+          },
+        },
+      ],
+    };
+  }, [chartTimeline, isDark]);
+
+  const statusPieOption = useMemo<EChartsCoreOption>(
+    () => ({
+      tooltip: {
+        trigger: "item",
+        backgroundColor: "rgba(15,23,42,0.9)",
+        borderColor: "rgba(148,163,184,0.25)",
+        textStyle: { color: "#f8fafc", fontSize: 11 },
+      },
+      series: [
+        {
+          type: "pie",
+          radius: ["56%", "88%"],
+          padAngle: 3,
+          label: { show: false },
+          emphasis: { scale: true, scaleSize: 3 },
+          data: statusPieData.map((entry) => ({
+            name: entry.group,
+            value: entry.count,
+            itemStyle: { color: STATUS_COLORS[entry.group] ?? "#94a3b8" },
+          })),
+        },
+      ],
+    }),
+    [statusPieData],
   );
 
   if (loading && !overview) {
@@ -481,60 +554,7 @@ export function DashboardView() {
                   </span>
                 </div>
               ) : (
-                <ResponsiveContainer width="100%" height="100%">
-                  <AreaChart
-                    data={chartTimeline}
-                    margin={{ top: 8, right: 8, left: -18, bottom: 0 }}
-                  >
-                    <defs>
-                      <linearGradient id="dashReqFill" x1="0" y1="0" x2="0" y2="1">
-                        <stop offset="5%" stopColor="#0ea5e9" stopOpacity={0.42} />
-                        <stop offset="95%" stopColor="#6366f1" stopOpacity={0.02} />
-                      </linearGradient>
-                      <linearGradient id="dashErrFill" x1="0" y1="0" x2="0" y2="1">
-                        <stop offset="5%" stopColor="#f43f5e" stopOpacity={0.35} />
-                        <stop offset="95%" stopColor="#f43f5e" stopOpacity={0.02} />
-                      </linearGradient>
-                    </defs>
-                    <XAxis
-                      dataKey="label"
-                      tick={{ fontSize: 10, fill: "currentColor", opacity: 0.55 }}
-                      axisLine={false}
-                      tickLine={false}
-                    />
-                    <YAxis
-                      tick={{ fontSize: 10, fill: "currentColor", opacity: 0.55 }}
-                      axisLine={false}
-                      tickLine={false}
-                      allowDecimals={false}
-                    />
-                    <Tooltip
-                      contentStyle={{
-                        borderRadius: "14px",
-                        border: "1px solid rgba(148,163,184,0.25)",
-                        backgroundColor: "rgba(15,23,42,0.88)",
-                        color: "#f8fafc",
-                        fontSize: "11px",
-                      }}
-                    />
-                    <Area
-                      type="monotone"
-                      dataKey="requests"
-                      name="请求数"
-                      stroke="#0ea5e9"
-                      strokeWidth={2.2}
-                      fill="url(#dashReqFill)"
-                    />
-                    <Area
-                      type="monotone"
-                      dataKey="errors"
-                      name="4xx/5xx"
-                      stroke="#f43f5e"
-                      strokeWidth={1.6}
-                      fill="url(#dashErrFill)"
-                    />
-                  </AreaChart>
-                </ResponsiveContainer>
+                <EChartsBox option={trendChartOption} heightClassName="h-56" />
               )}
             </div>
 
@@ -546,26 +566,7 @@ export function DashboardView() {
                 ) : (
                   <div className="flex w-full items-center gap-2">
                     <div className="h-24 w-24 shrink-0">
-                      <ResponsiveContainer width="100%" height="100%">
-                        <PieChart>
-                          <Pie
-                            data={statusPieData}
-                            dataKey="count"
-                            nameKey="group"
-                            innerRadius={24}
-                            outerRadius={38}
-                            paddingAngle={3}
-                            strokeWidth={0}
-                          >
-                            {statusPieData.map((entry) => (
-                              <Cell
-                                key={entry.group}
-                                fill={STATUS_COLORS[entry.group] ?? "#94a3b8"}
-                              />
-                            ))}
-                          </Pie>
-                        </PieChart>
-                      </ResponsiveContainer>
+                      <EChartsBox option={statusPieOption} heightClassName="h-24" />
                     </div>
                     <div className="flex min-w-0 flex-1 flex-col gap-1 text-[11px]">
                       {statusPieData.map((s) => (

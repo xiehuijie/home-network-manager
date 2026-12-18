@@ -1,7 +1,6 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
-
 import { runWithTaskActivity } from "../ssh/executor";
+import { JsonFileStore } from "../storage/json-store";
+import { DATA_FILES } from "../storage/registry";
 
 import {
   createSshExecutionContext,
@@ -24,39 +23,21 @@ import type {
 
 type PersistedHostSoftwareState = Omit<HostSoftwareState, "refreshing">;
 
-function getDataDir(): string {
-  const custom = process.env.DATA_DIR?.trim();
-  return custom ? resolve(custom) : resolve(process.cwd(), "data");
-}
-
-function getStateFilePath(): string {
-  return join(getDataDir(), "host-software-state.json");
-}
+const softwareStateStore = new JsonFileStore<Record<string, PersistedHostSoftwareState>>({
+  filename: DATA_FILES.hostSoftwareState,
+  createDefault: () => ({}),
+  normalize: (raw) =>
+    raw && typeof raw === "object" && !Array.isArray(raw)
+      ? (raw as Record<string, PersistedHostSoftwareState>)
+      : {},
+});
 
 function readAllPersistedStates(): Record<string, PersistedHostSoftwareState> {
-  const filePath = getStateFilePath();
-  if (!existsSync(filePath)) {
-    return {};
-  }
-  try {
-    const raw = readFileSync(filePath, "utf8");
-    const parsed = JSON.parse(raw) as unknown;
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      return parsed as Record<string, PersistedHostSoftwareState>;
-    }
-    return {};
-  } catch {
-    return {};
-  }
+  return softwareStateStore.read();
 }
 
 function writeAllPersistedStates(map: Record<string, PersistedHostSoftwareState>): void {
-  const dir = getDataDir();
-  mkdirSync(dir, { recursive: true });
-  const filePath = getStateFilePath();
-  const tempPath = `${filePath}.tmp`;
-  writeFileSync(tempPath, JSON.stringify(map, null, 2), "utf8");
-  renameSync(tempPath, filePath);
+  softwareStateStore.write(map);
 }
 
 /**

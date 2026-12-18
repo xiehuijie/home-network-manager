@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 
 import { runSqliteMigrations, type SqliteMigrationStep } from "../sqlite-migrator";
+import { ensureDataDir } from "../storage/data-dir";
+import { DATA_FILES } from "../storage/registry";
 
 import type {
   SshActivityCategory,
@@ -63,15 +64,8 @@ type ActivityRow = {
   duration_ms: number | null;
 };
 
-function getDataDir(): string {
-  const custom = process.env.DATA_DIR?.trim();
-  return custom ? resolve(custom) : resolve(process.cwd(), "data");
-}
-
 function getDbFilePath(): string {
-  const dir = getDataDir();
-  mkdirSync(dir, { recursive: true });
-  return join(dir, "ssh-activity.db");
+  return join(ensureDataDir(), DATA_FILES.sshActivityDb);
 }
 
 export type SshActivityBackupRow = {

@@ -1,20 +1,12 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+
+import { JsonFileStore } from "../storage/json-store";
+import { DATA_FILES } from "../storage/registry";
 
 import type { AiAssistantProfile, AiProviderKind, AiSettingsConfig } from "./types";
 
 const DEFAULT_GLOBAL_SYSTEM_PROMPT =
   "你是一名精通家庭网络架构、Linux/Debian/OpenWrt 运维、SSH 安全审计与容器化服务的资深网络工程师助手。请给出准确、简洁、可直接落地执行的中文建议。";
-
-function getDataDir(): string {
-  const custom = process.env.DATA_DIR?.trim();
-  return custom ? resolve(custom) : resolve(process.cwd(), "data");
-}
-
-function getAiSettingsPath(): string {
-  return join(getDataDir(), "ai-settings.json");
-}
 
 export function getDefaultAiSettings(): AiSettingsConfig {
   return {
@@ -25,14 +17,12 @@ export function getDefaultAiSettings(): AiSettingsConfig {
   };
 }
 
-export function readAiSettings(): AiSettingsConfig {
-  const filePath = getAiSettingsPath();
-  if (!existsSync(filePath)) {
-    return getDefaultAiSettings();
-  }
-  try {
-    const raw = readFileSync(filePath, "utf8");
-    const parsed = JSON.parse(raw) as Partial<AiSettingsConfig>;
+const aiSettingsStore = new JsonFileStore<AiSettingsConfig>({
+  filename: DATA_FILES.aiSettings,
+  createDefault: getDefaultAiSettings,
+  mode: 0o600,
+  normalize: (raw) => {
+    const parsed = (raw && typeof raw === "object" ? raw : {}) as Partial<AiSettingsConfig>;
     const profiles = Array.isArray(parsed.profiles) ? parsed.profiles : [];
     const defaultProfileId =
       typeof parsed.defaultProfileId === "string" &&
@@ -49,17 +39,14 @@ export function readAiSettings(): AiSettingsConfig {
           : DEFAULT_GLOBAL_SYSTEM_PROMPT,
       profiles,
     };
-  } catch {
-    return getDefaultAiSettings();
-  }
+  },
+});
+
+export function readAiSettings(): AiSettingsConfig {
+  return aiSettingsStore.read();
 }
 
 export function writeAiSettings(config: AiSettingsConfig): AiSettingsConfig {
-  const dir = getDataDir();
-  mkdirSync(dir, { recursive: true });
-  const filePath = getAiSettingsPath();
-  const tempPath = `${filePath}.tmp`;
-
   const validDefault =
     config.defaultProfileId && config.profiles.some((p) => p.id === config.defaultProfileId)
       ? config.defaultProfileId
@@ -70,8 +57,7 @@ export function writeAiSettings(config: AiSettingsConfig): AiSettingsConfig {
     defaultProfileId: validDefault,
   };
 
-  writeFileSync(tempPath, JSON.stringify(normalized, null, 2), "utf8");
-  renameSync(tempPath, filePath);
+  aiSettingsStore.write(normalized);
   return normalized;
 }
 

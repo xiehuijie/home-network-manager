@@ -1,8 +1,8 @@
+import { isValidHostsIp } from "../net/ip";
 import { sshExecutor } from "../ssh/executor";
 
 import type { HostsFileEntry, HostsFileSnapshot, UpdateHostsFileInput } from "./types";
 
-const IP_TOKEN_REGEX = /^[0-9a-fA-F:.%]+$/;
 const HOSTNAME_TOKEN_REGEX = /^[a-zA-Z0-9._-]+$/;
 
 /**
@@ -24,10 +24,7 @@ export function parseHostsFile(raw: string): HostsFileEntry[] {
       const uncommented = trimmed.replace(/^#+\s*/, "");
       const firstToken = uncommented.split(/\s+/)[0] ?? "";
       // 仅当注释行首字段像 IPv4/IPv6 地址时视作禁用的 hosts 条目，普通说明注释跳过
-      if (
-        (firstToken.includes(".") || firstToken.includes(":")) &&
-        IP_TOKEN_REGEX.test(firstToken)
-      ) {
+      if (isValidHostsIp(firstToken)) {
         enabled = false;
         body = uncommented;
       } else {
@@ -46,7 +43,7 @@ export function parseHostsFile(raw: string): HostsFileEntry[] {
     if (tokens.length < 2) return;
 
     const [ip, ...hostnames] = tokens;
-    if (!ip || !IP_TOKEN_REGEX.test(ip)) return;
+    if (!ip || !isValidHostsIp(ip)) return;
 
     entries.push({
       id: `h-${index}-${ip}`,
@@ -62,7 +59,7 @@ export function parseHostsFile(raw: string): HostsFileEntry[] {
 
 export function validateHostsEntry(entry: Omit<HostsFileEntry, "id">): void {
   const ip = entry.ip.trim();
-  if (!ip || (!ip.includes(".") && !ip.includes(":")) || !IP_TOKEN_REGEX.test(ip)) {
+  if (!ip || !isValidHostsIp(ip)) {
     throw new Error(`无效的 IP 地址: ${entry.ip}`);
   }
   const hosts = entry.hostnames.map((h) => h.trim()).filter(Boolean);

@@ -1,10 +1,13 @@
+import { isValidIp, isValidIpOrCidr } from "../net/ip";
 import { sshExecutor } from "../ssh/executor";
 
 import type { AddHostRouteInput, DeleteHostRouteInput, HostRouteEntry } from "./types";
 
-const CIDR_OR_DEFAULT_REGEX = /^(default|[0-9a-fA-F:.]+(?:\/\d{1,3})?)$/;
-const IP_REGEX = /^[0-9a-fA-F:.]+$/;
 const DEV_REGEX = /^[a-zA-Z0-9._:@-]+$/;
+
+function isValidRouteDestination(dst: string): boolean {
+  return dst === "default" || isValidIpOrCidr(dst);
+}
 
 type IpRouteJsonItem = {
   dst?: string;
@@ -142,7 +145,7 @@ function buildRouteArgs(input: {
   metric?: number;
 }): string[] {
   const dst = input.destination.trim();
-  if (!dst || !CIDR_OR_DEFAULT_REGEX.test(dst)) {
+  if (!dst || !isValidRouteDestination(dst)) {
     throw new Error(`无效的目标网段: ${input.destination}`);
   }
 
@@ -150,7 +153,7 @@ function buildRouteArgs(input: {
 
   if (input.gateway?.trim()) {
     const gw = input.gateway.trim();
-    if (!IP_REGEX.test(gw)) {
+    if (!isValidIp(gw)) {
       throw new Error(`无效的网关地址: ${gw}`);
     }
     args.push("via", gw);

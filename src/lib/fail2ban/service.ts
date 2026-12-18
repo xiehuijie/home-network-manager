@@ -1,4 +1,6 @@
+import { isValidIpOrCidr } from "../net/ip";
 import { sshExecutor } from "../ssh/executor";
+import { shellQuote } from "../ssh/shell";
 import type {
   Fail2banBannedIp,
   Fail2banJailInfo,
@@ -9,13 +11,8 @@ import type {
 } from "./types";
 
 const JAIL_NAME_REGEX = /^[a-zA-Z0-9._-]+$/;
-const IP_OR_CIDR_REGEX = /^[0-9a-fA-F:./]+$/;
 const DURATION_REGEX = /^(-1|\d+[smhdw]?)$/i;
 const PORT_SPEC_REGEX = /^[a-zA-Z0-9,:_-]+$/;
-
-function shellQuote(val: string): string {
-  return `'${val.replaceAll("'", "'\\''")}'`;
-}
 
 export const PRESET_FAIL2BAN_JAILS: Fail2banManagedJailConfig[] = [
   {
@@ -90,7 +87,7 @@ export function parseBanIpWithTime(
         expiresAt: expiresRaw === "infinity" || expiresRaw === "-1" ? "永久" : expiresRaw,
         remainingSeconds,
       });
-    } else if (IP_OR_CIDR_REGEX.test(trimmed)) {
+    } else if (isValidIpOrCidr(trimmed)) {
       results.push({ ip: trimmed, jail });
     }
   }
@@ -177,7 +174,7 @@ export function buildManagedJailIni(input: SaveFail2banConfigInput): string {
   const lines: string[] = ["# Managed by Home Network Console", ""];
   const cleanIgnore = Array.from(new Set(input.ignoreIps.map((s) => s.trim()).filter(Boolean)));
   for (const ip of cleanIgnore) {
-    if (!IP_OR_CIDR_REGEX.test(ip)) {
+    if (!isValidIpOrCidr(ip)) {
       throw new Error(`无效的白名单 IP/网段: ${ip}`);
     }
   }
@@ -309,7 +306,7 @@ export function parseFail2banSnapshot(stdout: string): Fail2banSnapshot {
   const liveIgnoreIps = extract("LIVE_IGNORE")
     .split(/\s+/)
     .map((s) => s.replace(/^[-|`\s]+/, "").trim())
-    .filter((s) => s && IP_OR_CIDR_REGEX.test(s));
+    .filter((s) => s && isValidIpOrCidr(s));
 
   const ignoreIps = Array.from(
     new Set(
@@ -429,7 +426,7 @@ export async function banFail2banIp(
   if (!JAIL_NAME_REGEX.test(jail.trim())) {
     throw new Error(`无效的 Jail 名称: ${jail}`);
   }
-  if (!IP_OR_CIDR_REGEX.test(ip.trim())) {
+  if (!isValidIpOrCidr(ip.trim())) {
     throw new Error(`无效的 IP 地址: ${ip}`);
   }
 
@@ -465,7 +462,7 @@ export async function unbanFail2banIp(
     cmd = "fail2ban-client unban --all";
     reason = "Fail2ban 解封全部 IP";
   } else {
-    if (!IP_OR_CIDR_REGEX.test(cleanIp)) {
+    if (!isValidIpOrCidr(cleanIp)) {
       throw new Error(`无效的 IP 地址: ${ip}`);
     }
     if (jail?.trim()) {

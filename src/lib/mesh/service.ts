@@ -20,6 +20,7 @@ import {
   saveMeshConnectivityReport,
   saveMeshDeployResults,
 } from "./store";
+import { computeIpv4NetworkCidr as computeIpv4NetworkCidrStrict } from "../net/ip";
 import type {
   MeshClientConfig,
   MeshConnectivityReport,
@@ -37,18 +38,12 @@ import type {
 
 /** 根据 IPv4 CIDR（如 `192.168.10.10/24`）计算网络段地址（如 `192.168.10.0/24`） */
 export function computeIpv4NetworkCidr(ipWithPrefix: string): string | undefined {
-  const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\/(\d{1,2})$/.exec(ipWithPrefix.trim());
-  if (!match) return undefined;
-  const octets = [Number(match[1]), Number(match[2]), Number(match[3]), Number(match[4])];
-  const prefix = Number(match[5]);
-  if (octets.some((o) => o > 255) || prefix < 8 || prefix > 32) return undefined;
-
-  const ipNum =
-    (((octets[0] << 24) >>> 0) | (octets[1] << 16) | (octets[2] << 8) | octets[3]) >>> 0;
-  const mask = prefix === 0 ? 0 : (0xffffffff << (32 - prefix)) >>> 0;
-  const net = (ipNum & mask) >>> 0;
-
-  return `${(net >>> 24) & 255}.${(net >>> 16) & 255}.${(net >>> 8) & 255}.${net & 255}/${prefix}`;
+  const trimmed = ipWithPrefix.trim();
+  const slashIdx = trimmed.indexOf("/");
+  if (slashIdx <= 0) return undefined;
+  const prefix = Number(trimmed.slice(slashIdx + 1));
+  if (!Number.isInteger(prefix) || prefix < 8 || prefix > 32) return undefined;
+  return computeIpv4NetworkCidrStrict(trimmed) ?? undefined;
 }
 
 async function probeSingleNodeCapability(

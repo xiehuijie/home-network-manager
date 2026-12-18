@@ -1,48 +1,5 @@
+import { isValidIpv4, isValidIpv6 } from "../net/ip";
 import type { MeshEndpointType, MeshParsedEndpoint } from "./types";
-
-function isValidIpv4(host: string): boolean {
-  const parts = host.split(".");
-  if (parts.length !== 4) return false;
-  return parts.every((part) => {
-    if (!/^\d{1,3}$/.test(part)) return false;
-    if (part.length > 1 && part.startsWith("0")) return false;
-    const n = Number(part);
-    return n >= 0 && n <= 255;
-  });
-}
-
-function isValidIpv6(host: string): boolean {
-  if (!host || !host.includes(":")) return false;
-  // 禁止出现多于一个 "::"
-  const doubleColonParts = host.split("::");
-  if (doubleColonParts.length > 2) return false;
-
-  const left = doubleColonParts[0] ? doubleColonParts[0].split(":") : [];
-  const right =
-    doubleColonParts.length === 2 && doubleColonParts[1] ? doubleColonParts[1].split(":") : [];
-
-  // 支持尾部 IPv4 映射形式（如 ::ffff:192.0.2.1）
-  let ipv4Tail = false;
-  if (right.length > 0 && right[right.length - 1]?.includes(".")) {
-    if (!isValidIpv4(right[right.length - 1]!)) return false;
-    right.pop();
-    ipv4Tail = true;
-  } else if (doubleColonParts.length === 1 && left[left.length - 1]?.includes(".")) {
-    if (!isValidIpv4(left[left.length - 1]!)) return false;
-    left.pop();
-    ipv4Tail = true;
-  }
-
-  const hexGroupRe = /^[0-9a-fA-F]{1,4}$/;
-  if (!left.every((g) => hexGroupRe.test(g))) return false;
-  if (!right.every((g) => hexGroupRe.test(g))) return false;
-
-  const groupCount = left.length + right.length + (ipv4Tail ? 2 : 0);
-  if (doubleColonParts.length === 2) {
-    return groupCount < 8;
-  }
-  return groupCount === 8;
-}
 
 function isValidDomain(host: string): boolean {
   if (!host || host.length > 253) return false;

@@ -1,4 +1,6 @@
+import { isValidIpOrCidr } from "../net/ip";
 import { sshExecutor } from "../ssh/executor";
+import { shellQuote } from "../ssh/shell";
 import { getSshHostRecord } from "../ssh/store";
 import type {
   AddFirewallRuleInput,
@@ -9,11 +11,10 @@ import type {
 } from "./types";
 
 const PORT_OR_RANGE_REGEX = /^\d{1,5}(?:[:-]\d{1,5})?$/;
-const CIDR_OR_ANY_REGEX = /^(any|[0-9a-fA-F:./]+)$/i;
 const COMMENT_REGEX = /^[\w\u4e00-\u9fa5 .:/_-]{0,60}$/;
 
-function shellQuote(val: string): string {
-  return `'${val.replaceAll("'", "'\\''")}'`;
+function isValidCidrOrAny(value: string): boolean {
+  return value.toLowerCase() === "any" || isValidIpOrCidr(value);
 }
 
 /**
@@ -412,7 +413,7 @@ export async function addHostFirewallRule(
     throw new Error("端口格式必须为单个端口（如 80）或范围（如 8000:8100 或 8000-8100）。");
   }
   const from = (input.from?.trim() || "any").toLowerCase();
-  if (!CIDR_OR_ANY_REGEX.test(from)) {
+  if (!isValidCidrOrAny(from)) {
     throw new Error(`无效的来源地址: ${input.from}`);
   }
   const comment = input.comment?.trim() ?? "";

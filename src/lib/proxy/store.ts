@@ -1,12 +1,12 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
 
 import {
   appendDeployHistory,
   createDeployHistoryEntry,
   type ConfigFileSnapshot,
 } from "../deploy/history-types";
+import { JsonFileStore } from "../storage/json-store";
+import { DATA_FILES } from "../storage/registry";
 import type {
   ProxyGlobalConfig,
   ProxyNodeCapability,
@@ -14,15 +14,6 @@ import type {
   ProxySubscriptionProvider,
   TransparentProxyWorkspaceState,
 } from "./types";
-
-function getDataDir(): string {
-  const custom = process.env.DATA_DIR?.trim();
-  return custom ? resolve(custom) : resolve(process.cwd(), "data");
-}
-
-function getWorkspaceFilePath(): string {
-  return join(getDataDir(), "transparent-proxy.json");
-}
 
 export function createDefaultProxyConfig(): ProxyGlobalConfig {
   return {
@@ -65,14 +56,13 @@ function createDefaultWorkspace(): TransparentProxyWorkspaceState {
   };
 }
 
-export function readTransparentProxyWorkspace(): TransparentProxyWorkspaceState {
-  const filePath = getWorkspaceFilePath();
-  if (!existsSync(filePath)) {
-    return createDefaultWorkspace();
-  }
-  try {
-    const raw = readFileSync(filePath, "utf8");
-    const parsed = JSON.parse(raw) as Partial<TransparentProxyWorkspaceState>;
+const proxyStore = new JsonFileStore<TransparentProxyWorkspaceState>({
+  filename: DATA_FILES.transparentProxy,
+  createDefault: createDefaultWorkspace,
+  normalize: (raw) => {
+    const parsed = (
+      raw && typeof raw === "object" ? raw : {}
+    ) as Partial<TransparentProxyWorkspaceState>;
     const defaults = createDefaultProxyConfig();
     return {
       version: typeof parsed.version === "number" ? parsed.version : 1,
@@ -88,9 +78,11 @@ export function readTransparentProxyWorkspace(): TransparentProxyWorkspaceState 
       deployHistory: Array.isArray(parsed.deployHistory) ? parsed.deployHistory : [],
       updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : new Date().toISOString(),
     };
-  } catch {
-    return createDefaultWorkspace();
-  }
+  },
+});
+
+export function readTransparentProxyWorkspace(): TransparentProxyWorkspaceState {
+  return proxyStore.read();
 }
 
 /**
@@ -122,12 +114,7 @@ export function pruneOrphanedProxyHosts(validHostIds: Set<string>): TransparentP
 function writeTransparentProxyWorkspace(
   state: TransparentProxyWorkspaceState,
 ): TransparentProxyWorkspaceState {
-  const dir = getDataDir();
-  mkdirSync(dir, { recursive: true });
-  const filePath = getWorkspaceFilePath();
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  writeFileSync(tmpPath, `${JSON.stringify(state, null, 2)}\n`, "utf8");
-  renameSync(tmpPath, filePath);
+  proxyStore.write(state);
   return state;
 }
 

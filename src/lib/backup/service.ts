@@ -8,7 +8,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 
 import packageJson from "../../../package.json";
 import { readAiSettings } from "../ai/store";
@@ -16,6 +16,7 @@ import { clearPendingAiTerminalApprovals } from "../ai/terminal-agent";
 import {
   createRestoredAuthRecord,
   exportAuthRecordForBackup,
+  invalidateAuthCache,
   verifyPasswordAgainstHash,
 } from "../auth";
 import { hasRunningDeployJobs, resetAllDeployJobs } from "../deploy/deploy-job-manager";
@@ -35,6 +36,8 @@ import { sshActivityStore, writeSshActivityDatabaseForRestore } from "../ssh/act
 import { sshHostMonitor } from "../ssh/monitor";
 import { sshSessionManager } from "../ssh/session-manager";
 import { listSshHostRecords } from "../ssh/store";
+import { getDataDir } from "../storage/data-dir";
+import { DATA_FILES } from "../storage/registry";
 import type { ThemePreference } from "../theme";
 
 import { decodeBackupBinary, encodeBackupBinary } from "./binary-codec";
@@ -55,13 +58,8 @@ const globalForBackup = globalThis as unknown as {
   __hncBackupRestoreInProgress?: boolean;
 };
 
-function getDataDir(): string {
-  const custom = process.env.DATA_DIR?.trim();
-  return custom ? resolve(custom) : resolve(process.cwd(), "data");
-}
-
 function readAllHostSoftwareStateForBackup(): Record<string, PersistedHostSoftwareStateForBackup> {
-  const filePath = join(getDataDir(), "host-software-state.json");
+  const filePath = join(getDataDir(), DATA_FILES.hostSoftwareState);
   if (!existsSync(filePath)) {
     return {};
   }
@@ -231,20 +229,20 @@ function buildStagedDataDir(
 
   // 1. 认证记录（保留原密码哈希并轮换新的 sessionVersion 使旧设备会话立即失效）
   const restoredAuth = createRestoredAuthRecord(doc.core.auth);
-  writeJsonFile(join(stagingDir, "auth.json"), restoredAuth);
+  writeJsonFile(join(stagingDir, DATA_FILES.auth), restoredAuth);
 
   // 2. 各核心业务模块 JSON 配置
-  writeJsonFile(join(stagingDir, "ssh-hosts.json"), doc.core.sshHosts);
-  writeJsonFile(join(stagingDir, "wireguard-mesh.json"), doc.core.mesh);
-  writeJsonFile(join(stagingDir, "transparent-proxy.json"), doc.core.proxy);
-  writeJsonFile(join(stagingDir, "services-gateway.json"), doc.core.services.workspace);
-  writeJsonFile(join(stagingDir, "github-access.json"), doc.core.githubAccess);
-  writeJsonFile(join(stagingDir, "ai-settings.json"), doc.core.aiSettings);
+  writeJsonFile(join(stagingDir, DATA_FILES.sshHosts), doc.core.sshHosts);
+  writeJsonFile(join(stagingDir, DATA_FILES.wireguardMesh), doc.core.mesh);
+  writeJsonFile(join(stagingDir, DATA_FILES.transparentProxy), doc.core.proxy);
+  writeJsonFile(join(stagingDir, DATA_FILES.servicesGateway), doc.core.services.workspace);
+  writeJsonFile(join(stagingDir, DATA_FILES.githubAccess), doc.core.githubAccess);
+  writeJsonFile(join(stagingDir, DATA_FILES.aiSettings), doc.core.aiSettings);
 
   // 3. SSL 证书链与私钥 PEM 文件
   const certEntries = Object.entries(doc.core.services.certFiles);
   if (certEntries.length > 0) {
-    const certsRoot = join(stagingDir, "certs");
+    const certsRoot = join(stagingDir, DATA_FILES.certsDir);
     mkdirSync(certsRoot, { recursive: true });
     for (const [certId, files] of certEntries) {
       if (!isSafeCertId(certId)) {
@@ -259,17 +257,21 @@ function buildStagedDataDir(
 
   // 4. 附属历史与缓存（软件探测快照、ssh-activity.db 全表、traffic.db 全表）
   if (includeAuxiliary) {
-    writeJsonFile(join(stagingDir, "host-software-state.json"), doc.auxiliary.hostSoftwareState);
+    writeJsonFile(join(stagingDir, DATA_FILES.hostSoftwareState), doc.auxiliary.hostSoftwareState);
     writeSshActivityDatabaseForRestore(
-      join(stagingDir, "ssh-activity.db"),
+      join(stagingDir, DATA_FILES.sshActivityDb),
       doc.auxiliary.sshActivities,
       doc.exportedAt,
     );
-    writeTrafficDatabaseForRestore(join(stagingDir, "traffic.db"), doc.auxiliary.traffic);
+    writeTrafficDatabaseForRestore(join(stagingDir, DATA_FILES.trafficDb), doc.auxiliary.traffic);
   } else {
-    writeJsonFile(join(stagingDir, "host-software-state.json"), {});
-    writeSshActivityDatabaseForRestore(join(stagingDir, "ssh-activity.db"), [], doc.exportedAt);
-    writeTrafficDatabaseForRestore(join(stagingDir, "traffic.db"), {
+    writeJsonFile(join(stagingDir, DATA_FILES.hostSoftwareState), {});
+    writeSshActivityDatabaseForRestore(
+      join(stagingDir, DATA_FILES.sshActivityDb),
+      [],
+      doc.exportedAt,
+    );
+    writeTrafficDatabaseForRestore(join(stagingDir, DATA_FILES.trafficDb), {
       httpAccessLogs: [],
       streamAccessLogs: [],
       logOffsets: [],
@@ -367,6 +369,7 @@ export function importFullBackupBinary(
     // 5. 清理临时目录与旧内存缓存
     rmSync(stagingDir, { recursive: true, force: true });
     rmSync(rollbackDir, { recursive: true, force: true });
+    invalidateAuthCache();
     clearGitHubReleaseCache();
     softwareTaskManager.clearFinishedTasks();
     resetAllDeployJobs();

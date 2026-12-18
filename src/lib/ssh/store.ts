@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+
+import { JsonFileStore } from "../storage/json-store";
+import { DATA_FILES } from "../storage/registry";
 
 import type {
   SshHostCreateInput,
@@ -11,14 +12,12 @@ import type {
   SshHostUpdateInput,
 } from "./types";
 
-function getDataDir(): string {
-  const custom = process.env.DATA_DIR?.trim();
-  return custom ? resolve(custom) : resolve(process.cwd(), "data");
-}
-
-function getHostsFilePath(): string {
-  return join(getDataDir(), "ssh-hosts.json");
-}
+const sshHostsStore = new JsonFileStore<SshHostRecord[]>({
+  filename: DATA_FILES.sshHosts,
+  createDefault: () => [],
+  mode: 0o600,
+  normalize: (raw) => (Array.isArray(raw) ? (raw as SshHostRecord[]) : []),
+});
 
 export function toPublicHost(record: SshHostRecord): SshHostPublic {
   return {
@@ -30,23 +29,11 @@ export function toPublicHost(record: SshHostRecord): SshHostPublic {
 }
 
 function readAllHostRecords(): SshHostRecord[] {
-  const filePath = getHostsFilePath();
-  if (!existsSync(filePath)) {
-    return [];
-  }
-
-  const raw = readFileSync(filePath, "utf8");
-  const parsed = JSON.parse(raw) as unknown;
-  return Array.isArray(parsed) ? (parsed as SshHostRecord[]) : [];
+  return sshHostsStore.read();
 }
 
 function writeAllHostRecords(records: SshHostRecord[]): void {
-  const dir = getDataDir();
-  mkdirSync(dir, { recursive: true });
-  const filePath = getHostsFilePath();
-  const tempPath = `${filePath}.tmp`;
-  writeFileSync(tempPath, JSON.stringify(records, null, 2), "utf8");
-  renameSync(tempPath, filePath);
+  sshHostsStore.write(records);
 }
 
 export function listSshHostRecords(): SshHostRecord[] {

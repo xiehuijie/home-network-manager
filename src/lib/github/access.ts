@@ -1,7 +1,6 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
-
 import type { HostExecutionContext } from "../software/types";
+import { JsonFileStore } from "../storage/json-store";
+import { DATA_FILES } from "../storage/registry";
 
 export type GitHubAccessMode = "direct" | "mirror";
 
@@ -83,14 +82,28 @@ const GITHUB_HOSTS = new Set([
 const RELEASE_CACHE_TTL_MS = 10 * 60 * 1000;
 const releaseCache = new Map<string, { version: string; fetchedAt: number }>();
 
-function getDataDir(): string {
-  const custom = process.env.DATA_DIR?.trim();
-  return custom ? resolve(custom) : resolve(process.cwd(), "data");
-}
-
-function getSettingsFilePath(): string {
-  return join(getDataDir(), "github-access.json");
-}
+const githubAccessStore = new JsonFileStore<GitHubAccessSettings>({
+  filename: DATA_FILES.githubAccess,
+  createDefault: createDefaultGitHubAccessSettings,
+  normalize: (raw) => {
+    const parsed = (raw && typeof raw === "object" ? raw : {}) as Partial<GitHubAccessSettings>;
+    const defaults = createDefaultGitHubAccessSettings();
+    return {
+      mode: parsed.mode === "mirror" ? "mirror" : "direct",
+      mirrorPreset: isValidPresetId(parsed.mirrorPreset)
+        ? parsed.mirrorPreset
+        : defaults.mirrorPreset,
+      customMirrorUrl:
+        typeof parsed.customMirrorUrl === "string"
+          ? normalizeBaseUrl(parsed.customMirrorUrl)
+          : defaults.customMirrorUrl,
+      customMirrorStyle: isValidMirrorStyle(parsed.customMirrorStyle)
+        ? parsed.customMirrorStyle
+        : defaults.customMirrorStyle,
+      updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : defaults.updatedAt,
+    };
+  },
+});
 
 export function createDefaultGitHubAccessSettings(): GitHubAccessSettings {
   return {
@@ -138,31 +151,7 @@ function validateCustomMirrorUrl(raw: string): string {
 }
 
 export function getGitHubAccessSettings(): GitHubAccessSettings {
-  const filePath = getSettingsFilePath();
-  if (!existsSync(filePath)) {
-    return createDefaultGitHubAccessSettings();
-  }
-  try {
-    const raw = readFileSync(filePath, "utf8");
-    const parsed = JSON.parse(raw) as Partial<GitHubAccessSettings>;
-    const defaults = createDefaultGitHubAccessSettings();
-    return {
-      mode: parsed.mode === "mirror" ? "mirror" : "direct",
-      mirrorPreset: isValidPresetId(parsed.mirrorPreset)
-        ? parsed.mirrorPreset
-        : defaults.mirrorPreset,
-      customMirrorUrl:
-        typeof parsed.customMirrorUrl === "string"
-          ? normalizeBaseUrl(parsed.customMirrorUrl)
-          : defaults.customMirrorUrl,
-      customMirrorStyle: isValidMirrorStyle(parsed.customMirrorStyle)
-        ? parsed.customMirrorStyle
-        : defaults.customMirrorStyle,
-      updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : defaults.updatedAt,
-    };
-  } catch {
-    return createDefaultGitHubAccessSettings();
-  }
+  return githubAccessStore.read();
 }
 
 export function normalizeGitHubAccessInput(
@@ -197,12 +186,7 @@ export function normalizeGitHubAccessInput(
 
 export function saveGitHubAccessSettings(input: GitHubAccessSettingsInput): GitHubAccessSettings {
   const next = normalizeGitHubAccessInput(input);
-  const dir = getDataDir();
-  mkdirSync(dir, { recursive: true });
-  const filePath = getSettingsFilePath();
-  const tempPath = `${filePath}.tmp`;
-  writeFileSync(tempPath, JSON.stringify(next, null, 2), "utf8");
-  renameSync(tempPath, filePath);
+  githubAccessStore.write(next);
   clearGitHubReleaseCache();
   return next;
 }

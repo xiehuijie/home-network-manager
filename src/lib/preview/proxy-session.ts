@@ -1,5 +1,7 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 
+import { getActiveSessionVersion } from "../auth";
+
 import { getSshHostRecord } from "../ssh/store";
 
 export type PreviewProxyMode = "ssh" | "direct";
@@ -82,7 +84,10 @@ function getHmacSecret(): string {
       ? createHmac("sha256", "hnc-preview-v2").update(seed).digest("hex")
       : randomBytes(32).toString("hex");
   }
-  return globalForPreview.__hncPreviewHmacSecret;
+  // 混入管理员 sessionVersion，确保修改密码或恢复备份后立即吊销 30 天预览 Cookie
+  return createHmac("sha256", globalForPreview.__hncPreviewHmacSecret)
+    .update(getActiveSessionVersion())
+    .digest("hex");
 }
 
 function pruneExpired(): void {

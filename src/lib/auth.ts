@@ -1,6 +1,7 @@
 import { createHash, createHmac, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+
+import { JsonFileStore } from "./storage/json-store";
+import { DATA_FILES } from "./storage/registry";
 
 export const AUTH_COOKIE_NAME = "hnc_session";
 /** 默认会话有效期：7 天（秒） */
@@ -26,25 +27,15 @@ export type StoredAuthRecord = {
   updatedAt: string;
 };
 
-function getDataDir(): string {
-  const custom = process.env.DATA_DIR?.trim();
-  return custom ? resolve(custom) : resolve(process.cwd(), "data");
-}
-
-function getAuthFilePath(): string {
-  return join(getDataDir(), "auth.json");
-}
-
-function readStoredAuthRecord(): StoredAuthRecord | null {
-  const filePath = getAuthFilePath();
-  if (!existsSync(filePath)) {
-    return null;
-  }
-
-  try {
-    const raw = readFileSync(filePath, "utf8");
-    const parsed = JSON.parse(raw) as Partial<StoredAuthRecord>;
+const authStore = new JsonFileStore<StoredAuthRecord | null>({
+  filename: DATA_FILES.auth,
+  createDefault: () => null,
+  mode: 0o600,
+  cache: true,
+  normalize: (raw) => {
+    const parsed = raw as Partial<StoredAuthRecord> | null;
     if (
+      !parsed ||
       parsed.version !== 1 ||
       typeof parsed.passwordHash !== "string" ||
       !parsed.passwordHash.startsWith("scrypt$") ||
@@ -53,7 +44,6 @@ function readStoredAuthRecord(): StoredAuthRecord | null {
     ) {
       return null;
     }
-
     return {
       version: 1,
       passwordHash: parsed.passwordHash,
@@ -61,18 +51,28 @@ function readStoredAuthRecord(): StoredAuthRecord | null {
       updatedAt:
         typeof parsed.updatedAt === "string" ? parsed.updatedAt : new Date(0).toISOString(),
     };
-  } catch {
-    return null;
-  }
+  },
+});
+
+function readStoredAuthRecord(): StoredAuthRecord | null {
+  return authStore.readRawOrNull();
 }
 
 function writeStoredAuthRecord(record: StoredAuthRecord): void {
-  const dir = getDataDir();
-  mkdirSync(dir, { recursive: true });
-  const filePath = getAuthFilePath();
-  const tempPath = `${filePath}.tmp`;
-  writeFileSync(tempPath, JSON.stringify(record, null, 2), "utf8");
-  renameSync(tempPath, filePath);
+  authStore.write(record);
+}
+
+/**
+ * 返回当前生效的会话版本标识（基于 mtime 缓存，无额外磁盘读开销）。
+ * 供内网预览子域 Cookie 签名混入，确保修改密码或恢复备份后自动吊销旧预览凭证。
+ */
+export function getActiveSessionVersion(): string {
+  return readStoredAuthRecord()?.sessionVersion ?? "uninitialized";
+}
+
+/** 备份恢复后主动清理内存缓存 */
+export function invalidateAuthCache(): void {
+  authStore.invalidateCache();
 }
 
 function hashPasswordScrypt(password: string): string {
