@@ -15,7 +15,12 @@ function getLocalLanIpv4Origins(): string[] {
 
 const nextConfig: NextConfig = {
   output: "standalone",
-  allowedDevOrigins: ["127.0.0.1", ...getLocalLanIpv4Origins(), "192.168.100.*"],
+  allowedDevOrigins: [
+    "127.0.0.1",
+    ...getLocalLanIpv4Origins(),
+    "192.168.100.*",
+    "home-net.geek213.cn",
+  ],
   /* config options here */
   serverExternalPackages: ["ssh2", "cpu-features", "acme-client"],
   transpilePackages: [
