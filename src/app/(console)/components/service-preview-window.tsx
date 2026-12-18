@@ -127,13 +127,8 @@ export function ServicePreviewWindow({
 
   const handleClose = useCallback(
     (id: string) => {
-      const token = activeTokenRef.current;
-      if (token) {
-        activeTokenRef.current = null;
-        void fetch(`/api/preview/sessions?token=${encodeURIComponent(token)}`, {
-          method: "DELETE",
-        }).catch(() => {});
-      }
+      // 不在关闭浮窗时销毁后端代理会话，确保用户在独立标签页打开该内网服务后可持续访问
+      activeTokenRef.current = null;
       onClose(id);
     },
     [onClose],
@@ -192,8 +187,11 @@ export function ServicePreviewWindow({
               type="button"
               title="在新标签页打开"
               onClick={() => {
-                // 泛域名模式下新标签页打开时使用带票据 URL 以确保鉴权有效
-                window.open(previewUrl ?? openTargetUrl, "_blank", "noopener,noreferrer");
+                // 浮窗 iframe 加载完成后子域鉴权 Cookie 已种下，直接打开无参数的干净 URL；
+                // 若尚未完成加载，则通过一次性票据 URL 跳转并在服务端 302 剥离参数
+                const targetUrl =
+                  iframeLoaded && displayUrl ? displayUrl : (previewUrl ?? openTargetUrl);
+                window.open(targetUrl, "_blank", "noopener,noreferrer");
               }}
               className="inline-flex size-7 cursor-pointer items-center justify-center rounded-lg text-slate-300 transition hover:bg-white/10 hover:text-white"
             >

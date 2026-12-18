@@ -7,12 +7,13 @@ import tls from "node:tls";
 import { sshHostMonitor } from "../ssh/monitor";
 
 import {
+  buildPreviewAuthSetCookieHeader,
   consumePreviewTicket,
   extractTokenFromHost,
   getPreviewSession,
   PREVIEW_AUTH_COOKIE_NAME,
   PREVIEW_TICKET_QUERY_KEY,
-  signPreviewAuthCookie,
+  shouldRefreshPreviewAuthCookie,
   verifyPreviewAuthCookie,
   type PreviewProxySession,
 } from "./proxy-session";
@@ -189,9 +190,14 @@ async function handleProxyHttpRequest(
 
   // 解析路径与一次性鉴权票据
   const reqUrl = new URL(req.url ?? "/", `https://${rawHost || "localhost"}`);
+  const cookies = parseCookies(req.headers.cookie);
+  const existingAuthCookie = cookies[PREVIEW_AUTH_COOKIE_NAME];
+  const hasValidCookie = verifyPreviewAuthCookie(existingAuthCookie, token);
+
   const ticket = reqUrl.searchParams.get(PREVIEW_TICKET_QUERY_KEY);
   if (ticket) {
-    if (!consumePreviewTicket(ticket, token)) {
+    const ticketConsumed = consumePreviewTicket(ticket, token);
+    if (!ticketConsumed && !hasValidCookie) {
       res.writeHead(401, { "content-type": "text/html; charset=utf-8" });
       res.end(
         renderStatusHtml(
@@ -202,13 +208,12 @@ async function handleProxyHttpRequest(
       return;
     }
 
-    const cookieVal = signPreviewAuthCookie(token);
     reqUrl.searchParams.delete(PREVIEW_TICKET_QUERY_KEY);
     const cleanLocation = `${reqUrl.pathname}${reqUrl.search}` || "/";
 
     res.writeHead(302, {
       location: cleanLocation,
-      "set-cookie": `${PREVIEW_AUTH_COOKIE_NAME}=${cookieVal}; Path=/; HttpOnly; Secure; SameSite=None; Max-Age=28800`,
+      "set-cookie": buildPreviewAuthSetCookieHeader(token),
       "cache-control": "no-store",
     });
     res.end();
@@ -216,8 +221,7 @@ async function handleProxyHttpRequest(
   }
 
   // 校验子域鉴权 Cookie
-  const cookies = parseCookies(req.headers.cookie);
-  if (!verifyPreviewAuthCookie(cookies[PREVIEW_AUTH_COOKIE_NAME], token)) {
+  if (!hasValidCookie) {
     res.writeHead(401, { "content-type": "text/html; charset=utf-8" });
     res.end(
       renderStatusHtml(
@@ -227,6 +231,8 @@ async function handleProxyHttpRequest(
     );
     return;
   }
+
+  const refreshAuthCookie = shouldRefreshPreviewAuthCookie(existingAuthCookie);
 
   // 打开到目标内网服务的传输通道（SSH 隧道或直连）
   let upstreamStream: Duplex;
@@ -296,10 +302,22 @@ async function handleProxyHttpRequest(
         }
         if (lower === "set-cookie") {
           const list = Array.isArray(v) ? v : [v];
-          outHeaders[k] = list.map((item) => normalizeUpstreamSetCookie(item));
+          outHeaders["set-cookie"] = list.map((item) => normalizeUpstreamSetCookie(item));
           continue;
         }
         outHeaders[k] = v;
+      }
+
+      if (refreshAuthCookie) {
+        const refreshed = buildPreviewAuthSetCookieHeader(token);
+        const existingSetCookie = outHeaders["set-cookie"];
+        if (Array.isArray(existingSetCookie)) {
+          outHeaders["set-cookie"] = [...existingSetCookie, refreshed];
+        } else if (typeof existingSetCookie === "string") {
+          outHeaders["set-cookie"] = [existingSetCookie, refreshed];
+        } else {
+          outHeaders["set-cookie"] = [refreshed];
+        }
       }
 
       res.writeHead(upstreamRes.statusCode ?? 502, outHeaders);

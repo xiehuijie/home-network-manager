@@ -7,8 +7,10 @@ import {
   detectPreviewAccessContext,
   extractTokenFromHost,
   getPreviewSession,
+  PREVIEW_AUTH_COOKIE_TTL_MS,
   PREVIEW_TICKET_QUERY_KEY,
   resolveDirectLanPreviewUrl,
+  shouldRefreshPreviewAuthCookie,
   signPreviewAuthCookie,
   verifyPreviewAuthCookie,
 } from "./proxy-session";
@@ -84,13 +86,21 @@ describe("preview / subdomain session, ticket & cookie auth", () => {
     expect(consumePreviewTicket(reused.ticket, reused.session.token)).toBe(true);
     expect(consumePreviewTicket(reused.ticket, reused.session.token)).toBe(false);
 
-    // 子域 Cookie HMAC 签名与防跨子域盗用校验
+    // 子域 Cookie HMAC 签名、防跨子域盗用与滑动续期校验
     const now = Date.now();
     const cookieVal = signPreviewAuthCookie(created.session.token, now);
     expect(verifyPreviewAuthCookie(cookieVal, created.session.token, now + 1000)).toBe(true);
     expect(verifyPreviewAuthCookie(cookieVal, "pv-ffffffffffff", now + 1000)).toBe(false);
+    expect(shouldRefreshPreviewAuthCookie(cookieVal, now + 1000)).toBe(false);
     expect(
-      verifyPreviewAuthCookie(cookieVal, created.session.token, now + 9 * 60 * 60 * 1000),
+      shouldRefreshPreviewAuthCookie(cookieVal, now + Math.floor(PREVIEW_AUTH_COOKIE_TTL_MS * 0.6)),
+    ).toBe(true);
+    expect(
+      verifyPreviewAuthCookie(
+        cookieVal,
+        created.session.token,
+        now + PREVIEW_AUTH_COOKIE_TTL_MS + 1000,
+      ),
     ).toBe(false);
 
     // Host 提取 token

@@ -53,9 +53,10 @@ type PreviewTicketEntry = {
   expiresAt: number;
 };
 
-const SESSION_TTL_MS = 4 * 60 * 60 * 1000; // 4 小时无活动自动清理
+const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 天无活动自动清理（每次访问滑动刷新）
 const TICKET_TTL_MS = 30 * 1000; // 一次性票据 30 秒有效
-const COOKIE_TTL_MS = 8 * 60 * 60 * 1000; // 子域鉴权 Cookie 8 小时有效
+export const PREVIEW_AUTH_COOKIE_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 子域鉴权 Cookie 30 天有效（访问时滑动续期）
+export const PREVIEW_AUTH_COOKIE_MAX_AGE_SECONDS = Math.floor(PREVIEW_AUTH_COOKIE_TTL_MS / 1000);
 
 export const PREVIEW_AUTH_COOKIE_NAME = "__hnc_pv_auth";
 export const PREVIEW_TICKET_QUERY_KEY = "__hnc_ticket";
@@ -339,10 +340,29 @@ export function consumePreviewTicket(ticket: string, expectedToken: string): boo
 
 /** 为指定子域 token 签发 HMAC-SHA256 鉴权 Cookie 值 */
 export function signPreviewAuthCookie(token: string, nowMs: number = Date.now()): string {
-  const exp = nowMs + COOKIE_TTL_MS;
+  const exp = nowMs + PREVIEW_AUTH_COOKIE_TTL_MS;
   const payload = `${token.toLowerCase()}.${exp}`;
   const sig = createHmac("sha256", getHmacSecret()).update(payload).digest("hex");
   return `${payload}.${sig}`;
+}
+
+/** 构造子域鉴权 Set-Cookie 头（HttpOnly + Secure + SameSite=None，支持 iframe 与新标签页共享） */
+export function buildPreviewAuthSetCookieHeader(token: string, nowMs: number = Date.now()): string {
+  const cookieVal = signPreviewAuthCookie(token, nowMs);
+  return `${PREVIEW_AUTH_COOKIE_NAME}=${cookieVal}; Path=/; HttpOnly; Secure; SameSite=None; Max-Age=${PREVIEW_AUTH_COOKIE_MAX_AGE_SECONDS}`;
+}
+
+/** 判断已通过校验的子域 Cookie 是否已过半程、需要滑动续期 */
+export function shouldRefreshPreviewAuthCookie(
+  cookieValue: string | undefined,
+  nowMs: number = Date.now(),
+): boolean {
+  if (!cookieValue) return false;
+  const parts = cookieValue.split(".");
+  if (parts.length !== 3) return false;
+  const exp = Number(parts[1]);
+  if (!Number.isFinite(exp)) return false;
+  return exp - nowMs < PREVIEW_AUTH_COOKIE_TTL_MS / 2;
 }
 
 /** 校验子域鉴权 Cookie 值是否合法、未过期且属于当前子域 token */
