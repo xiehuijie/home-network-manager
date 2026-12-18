@@ -247,14 +247,42 @@ export async function deployServicesToGateways(
     ...certUploadLines,
     "mkdir -p /etc/nginx/conf.d /var/log/nginx",
     `printf '%s' '${httpB64}' | base64 -d > ${NGINX_HTTP_CONF_PATH}`,
-    `printf '%s' '${streamB64}' | base64 -d > ${NGINX_STREAM_CONF_PATH}`,
     ...(hasActiveStreams
       ? [
+          "HAS_STREAM=0",
+          "if nginx -V 2>&1 | grep -Eq '(^|[[:space:]])--with-stream([[:space:]]|$)'; then",
+          "  HAS_STREAM=1",
+          "elif ls /etc/nginx/modules-enabled/*stream*.conf >/dev/null 2>&1 || grep -Eq '^[[:space:]]*load_module[[:space:]]+.*ngx_stream_module\\.so' /etc/nginx/nginx.conf 2>/dev/null; then",
+          "  HAS_STREAM=1",
+          "fi",
+          'if [ "$HAS_STREAM" != "1" ]; then',
+          '  echo "[services] 检测到节点缺少 Nginx stream 模块，正在自动安装 libnginx-mod-stream ..."',
+          `  if [ -f ${NGINX_STREAM_CONF_PATH} ]; then printf '# Pending libnginx-mod-stream installation\\n' > ${NGINX_STREAM_CONF_PATH}; fi`,
+          "  if command -v apt-get >/dev/null 2>&1; then",
+          "    DEBIAN_FRONTEND=noninteractive apt-get update -qq",
+          "    DEBIAN_FRONTEND=noninteractive apt-get install -y libnginx-mod-stream",
+          "  else",
+          '    echo "[ERROR] 目标节点缺少 Nginx stream 模块且无法自动安装，请手动安装 ngx_stream_module（如 libnginx-mod-stream）。" >&2',
+          "    exit 1",
+          "  fi",
+          "fi",
+          "if ! nginx -V 2>&1 | grep -Eq '(^|[[:space:]])--with-stream([[:space:]]|$)'; then",
+          "  if ! grep -Eq 'include[[:space:]]+/etc/nginx/modules-enabled/' /etc/nginx/nginx.conf 2>/dev/null && ! grep -Eq '^[[:space:]]*load_module[[:space:]]+.*ngx_stream_module\\.so' /etc/nginx/nginx.conf 2>/dev/null; then",
+          "    STREAM_SO=$(ls /usr/lib/nginx/modules/ngx_stream_module.so /usr/lib64/nginx/modules/ngx_stream_module.so 2>/dev/null | head -n1 || true)",
+          '    if [ -n "$STREAM_SO" ]; then',
+          "      TMP_CONF=$(mktemp)",
+          '      printf \'load_module %s;\\n\' "$STREAM_SO" > "$TMP_CONF"',
+          '      cat /etc/nginx/nginx.conf >> "$TMP_CONF"',
+          '      mv "$TMP_CONF" /etc/nginx/nginx.conf',
+          "    fi",
+          "  fi",
+          "fi",
+          `printf '%s' '${streamB64}' | base64 -d > ${NGINX_STREAM_CONF_PATH}`,
           `if ! grep -Fq "include ${NGINX_STREAM_CONF_PATH};" /etc/nginx/nginx.conf; then`,
           `  printf '\\ninclude ${NGINX_STREAM_CONF_PATH};\\n' >> /etc/nginx/nginx.conf`,
           "fi",
         ]
-      : []),
+      : [`printf '%s' '${streamB64}' | base64 -d > ${NGINX_STREAM_CONF_PATH}`]),
     "nginx -t",
     "if systemctl is-active --quiet nginx.service 2>/dev/null; then systemctl reload nginx.service; else systemctl enable --now nginx.service || nginx; fi",
     'echo "[OK] Nginx 配置已校验并重载生效"',
@@ -472,7 +500,8 @@ export function parseNginxCapabilityProbeOutput(
   const hasSslModule = configureText.includes("--with-http_ssl_module");
   const hasHttp2Module = configureText.includes("--with-http_v2_module");
   const hasDynamicStream = readField("STREAM_MOD_FILE") === "1";
-  const hasStreamModule = configureText.includes("--with-stream") || hasDynamicStream;
+  const hasStaticStream = /(?:^|\s)--with-stream(?:\s|$)/.test(configureText);
+  const hasStreamModule = hasStaticStream || hasDynamicStream;
 
   const nginxConfExists = readField("NGINX_CONF_EXISTS") === "1";
   const confDIncluded = readField("CONF_D_INCLUDED") === "1";
@@ -570,7 +599,7 @@ export async function verifyNginxNodes(
     '  echo "__NGINX_V_END__"',
     '  if [ -f /etc/nginx/nginx.conf ]; then echo "__NGINX_CONF_EXISTS__=1"; else echo "__NGINX_CONF_EXISTS__=0"; fi',
     '  if grep -Eq "include[[:space:]]+/etc/nginx/conf\\.d/" /etc/nginx/nginx.conf 2>/dev/null; then echo "__CONF_D_INCLUDED__=1"; else echo "__CONF_D_INCLUDED__=0"; fi',
-    '  if ls /etc/nginx/modules-enabled/*stream*.conf >/dev/null 2>&1 || ls /usr/lib/nginx/modules/ngx_stream_module.so >/dev/null 2>&1; then echo "__STREAM_MOD_FILE__=1"; else echo "__STREAM_MOD_FILE__=0"; fi',
+    '  if ls /etc/nginx/modules-enabled/*stream*.conf >/dev/null 2>&1 || grep -Eq "^[[:space:]]*load_module[[:space:]]+.*ngx_stream_module\\.so" /etc/nginx/nginx.conf 2>/dev/null; then echo "__STREAM_MOD_FILE__=1"; else echo "__STREAM_MOD_FILE__=0"; fi',
     '  if nginx -t >/dev/null 2>&1; then echo "__NGINX_TEST_OK__=1"; else echo "__NGINX_TEST_OK__=0"; fi',
     '  ACTIVE=$(systemctl is-active nginx 2>/dev/null || echo "inactive")',
     '  echo "__NGINX_ACTIVE__=$ACTIVE"',

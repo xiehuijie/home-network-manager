@@ -12,6 +12,39 @@ import { formatBytes, querySystemdRuntimeMeta, runAsRootScript } from "../helper
 export class NginxSoftware extends DebianAptSoftware {
   readonly aptPackage = "nginx";
 
+  protected override get aptPackages(): string[] {
+    return ["nginx", "libnginx-mod-stream"];
+  }
+
+  override async install(
+    ctx: HostExecutionContext,
+    onChunk: (chunk: string) => void,
+    signal?: AbortSignal,
+  ): Promise<StreamActionResult> {
+    const pkgs = this.aptPackages.join(" ");
+    onChunk(`$ apt-get update && apt-get install -y ${pkgs}\n`);
+    // Debian 下 libnginx-mod-stream 依赖 nginx 先完成 configure；
+    // 若 /etc/nginx/hnc-stream.conf 残留了 stream 块且动态模块尚未启用，nginx postinst 执行 nginx -t 会失败并导致 dpkg 死锁。
+    // 安装前先临时用注释占位，待两个包均配置完成后再还原并重载。
+    const script = [
+      "set -eu",
+      "STREAM_CONF=/etc/nginx/hnc-stream.conf",
+      "STREAM_BAK=/etc/nginx/hnc-stream.conf.hnc-install-bak",
+      'if [ -f "$STREAM_CONF" ] && ! ls /etc/nginx/modules-enabled/*stream*.conf >/dev/null 2>&1; then',
+      '  cp -a "$STREAM_CONF" "$STREAM_BAK"',
+      '  printf "# Temporarily paused during nginx + libnginx-mod-stream installation\\n" > "$STREAM_CONF"',
+      "fi",
+      "DEBIAN_FRONTEND=noninteractive apt-get update",
+      `DEBIAN_FRONTEND=noninteractive apt-get install -y ${pkgs}`,
+      'if [ -f "$STREAM_BAK" ]; then',
+      '  mv "$STREAM_BAK" "$STREAM_CONF"',
+      "  nginx -t",
+      "  if systemctl is-active --quiet nginx.service 2>/dev/null; then systemctl reload nginx.service; else systemctl restart nginx.service; fi",
+      "fi",
+    ].join("\n");
+    return ctx.streamCommand(runAsRootScript(script), onChunk, signal);
+  }
+
   readonly meta: SoftwareMetadata = {
     id: "nginx",
     name: "Nginx",

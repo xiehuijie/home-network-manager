@@ -568,6 +568,47 @@ describe("services / nginx node capability probe parser", () => {
     expect(cap.message).toContain("nginx 1.26.3");
   });
 
+  it("does not misreport --with-stream=dynamic as ready when libnginx-mod-stream is absent", () => {
+    const dynamicMissing = parseNginxCapabilityProbeOutput(
+      [
+        "__NGINX_INSTALLED__=1",
+        "__NGINX_VERSION_LINE__=nginx version: nginx/1.26.3",
+        "__NGINX_V_BEGIN__",
+        "configure arguments: --with-http_ssl_module --with-http_v2_module --with-stream=dynamic",
+        "__NGINX_V_END__",
+        "__NGINX_CONF_EXISTS__=1",
+        "__CONF_D_INCLUDED__=1",
+        "__STREAM_MOD_FILE__=0",
+        "__NGINX_TEST_OK__=1",
+        "__NGINX_ACTIVE__=active",
+      ].join("\n"),
+      "host-1b",
+      "长兴网关",
+    );
+    expect(dynamicMissing.ok).toBe(true);
+    expect(dynamicMissing.hasStreamModule).toBe(false);
+    expect(dynamicMissing.warnings.some((w) => w.includes("libnginx-mod-stream"))).toBe(true);
+
+    const staticBuiltIn = parseNginxCapabilityProbeOutput(
+      [
+        "__NGINX_INSTALLED__=1",
+        "__NGINX_VERSION_LINE__=nginx version: nginx/1.26.3",
+        "__NGINX_V_BEGIN__",
+        "configure arguments: --with-http_ssl_module --with-stream --with-http_v2_module",
+        "__NGINX_V_END__",
+        "__NGINX_CONF_EXISTS__=1",
+        "__CONF_D_INCLUDED__=1",
+        "__STREAM_MOD_FILE__=0",
+        "__NGINX_TEST_OK__=1",
+        "__NGINX_ACTIVE__=active",
+      ].join("\n"),
+      "host-1c",
+      "静态编译节点",
+    );
+    expect(staticBuiltIn.hasStreamModule).toBe(true);
+    expect(staticBuiltIn.warnings).toHaveLength(0);
+  });
+
   it("reports missing Nginx or outdated version clearly", () => {
     const notInstalled = parseNginxCapabilityProbeOutput(
       "__NGINX_INSTALLED__=0\n",
