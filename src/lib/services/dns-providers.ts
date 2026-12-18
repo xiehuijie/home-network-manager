@@ -29,14 +29,32 @@ const SECOND_LEVEL_SUFFIXES = new Set([
   "co.uk",
   "org.uk",
   "me.uk",
+  "ac.uk",
+  "gov.uk",
   "com.hk",
+  "org.hk",
+  "net.hk",
+  "edu.hk",
   "com.tw",
   "org.tw",
+  "net.tw",
+  "idv.tw",
+  "com.mo",
   "co.jp",
   "ne.jp",
+  "or.jp",
+  "ac.jp",
   "com.au",
+  "org.au",
+  "net.au",
+  "co.nz",
+  "co.kr",
   "com.sg",
   "com.my",
+  "eu.org",
+  "com.br",
+  "co.in",
+  "co.za",
 ]);
 
 /**
@@ -201,12 +219,7 @@ async function aliEsaRequest(
   params: Record<string, string>,
 ): Promise<Record<string, unknown>> {
   const host = "esa.cn-hangzhou.aliyuncs.com";
-  const body =
-    method === "POST"
-      ? Object.entries(params)
-          .map(([k, v]) => `${rfc3986Encode(k)}=${rfc3986Encode(v)}`)
-          .join("&")
-      : "";
+  // 参考 DDNS-Go (dns/aliesa.go): ESA OpenAPI 2024-09-10 的参数通过 URL Query 传递
   const signed = signAliyunAcs3Headers({
     accessKeyId,
     accessKeySecret,
@@ -214,14 +227,13 @@ async function aliEsaRequest(
     method,
     action,
     version: "2024-09-10",
-    queryParams: method === "GET" ? params : undefined,
-    body,
+    queryParams: params,
+    body: "",
   });
 
-  const init: RequestInit = { method, headers: signed.headers };
-  if (method === "POST") init.body = body;
-  const res = await fetch(signed.url, init);
-  const data = (await res.json()) as Record<string, unknown>;
+  const res = await fetch(signed.url, { method, headers: signed.headers });
+  const text = await res.text();
+  const data = (text ? JSON.parse(text) : {}) as Record<string, unknown>;
   if (!res.ok || data.Code) {
     const code =
       typeof data.Code === "string" || typeof data.Code === "number"
@@ -234,8 +246,53 @@ async function aliEsaRequest(
 }
 
 // ============================================================================
-// 3. 腾讯云 (TC3-HMAC-SHA256, dnspod.tencentcloudapi.com)
+// 3. 腾讯云 (TC3-HMAC-SHA256, dnspod.tencentcloudapi.com — 参考 DDNS-Go util/tencent_cloud_signer.go)
 // ============================================================================
+
+export function signTencentCloudTc3Headers(options: {
+  secretId: string;
+  secretKey: string;
+  action: string;
+  payload: string;
+  service?: string;
+  version?: string;
+  now?: Date;
+}): { url: string; headers: Record<string, string> } {
+  const service = options.service ?? "dnspod";
+  const host = `${service}.tencentcloudapi.com`;
+  const version = options.version ?? "2021-03-23";
+  const now = options.now ?? new Date();
+  const timestamp = Math.floor(now.getTime() / 1000);
+  const date = new Date(timestamp * 1000).toISOString().slice(0, 10);
+  const hashedPayload = sha256Hex(options.payload);
+
+  // 与 DDNS-Go util/tencent_cloud_signer.go 保持完全一致
+  const canonicalHeaders = `content-type:application/json\nhost:${host}\nx-tc-action:${options.action.toLowerCase()}\n`;
+  const signedHeaders = "content-type;host;x-tc-action";
+  const canonicalRequest = `POST\n/\n\n${canonicalHeaders}\n${signedHeaders}\n${hashedPayload}`;
+
+  const credentialScope = `${date}/${service}/tc3_request`;
+  const stringToSign = `TC3-HMAC-SHA256\n${timestamp}\n${credentialScope}\n${sha256Hex(canonicalRequest)}`;
+
+  const kDate = hmacSha256(`TC3${options.secretKey.trim()}`, date);
+  const kService = hmacSha256(kDate, service);
+  const kSigning = hmacSha256(kService, "tc3_request");
+  const signature = hmacSha256Hex(kSigning, stringToSign);
+
+  const authHeader = `TC3-HMAC-SHA256 Credential=${options.secretId.trim()}/${credentialScope}, SignedHeaders=${signedHeaders}, Signature=${signature}`;
+
+  return {
+    url: `https://${host}`,
+    headers: {
+      "Content-Type": "application/json",
+      Host: host,
+      "X-TC-Action": options.action,
+      "X-TC-Version": version,
+      "X-TC-Timestamp": String(timestamp),
+      Authorization: authHeader,
+    },
+  };
+}
 
 async function tencentDnsRequest(
   secretId: string,
@@ -243,45 +300,34 @@ async function tencentDnsRequest(
   action: string,
   payload: Record<string, unknown>,
 ): Promise<Record<string, unknown>> {
-  const host = "dnspod.tencentcloudapi.com";
-  const service = "dnspod";
-  const timestamp = Math.floor(Date.now() / 1000);
-  const date = new Date(timestamp * 1000).toISOString().slice(0, 10);
   const bodyStr = JSON.stringify(payload);
-  const hashedPayload = sha256Hex(bodyStr);
+  const signed = signTencentCloudTc3Headers({
+    secretId,
+    secretKey,
+    action,
+    payload: bodyStr,
+  });
 
-  const canonicalHeaders = `content-type:application/json; charset=utf-8\nhost:${host}\n`;
-  const signedHeaders = "content-type;host";
-  const canonicalRequest = `POST\n/\n\n${canonicalHeaders}\n${signedHeaders}\n${hashedPayload}`;
-
-  const credentialScope = `${date}/${service}/tc3_request`;
-  const stringToSign = `TC3-HMAC-SHA256\n${timestamp}\n${credentialScope}\n${sha256Hex(canonicalRequest)}`;
-
-  const kDate = hmacSha256(`TC3${secretKey.trim()}`, date);
-  const kService = hmacSha256(kDate, service);
-  const kSigning = hmacSha256(kService, "tc3_request");
-  const signature = hmacSha256Hex(kSigning, stringToSign);
-
-  const authHeader = `TC3-HMAC-SHA256 Credential=${secretId.trim()}/${credentialScope}, SignedHeaders=${signedHeaders}, Signature=${signature}`;
-
-  const res = await fetch(`https://${host}`, {
+  const res = await fetch(signed.url, {
     method: "POST",
-    headers: {
-      "Content-Type": "application/json; charset=utf-8",
-      Host: host,
-      "X-TC-Action": action,
-      "X-TC-Version": "2021-03-23",
-      "X-TC-Timestamp": String(timestamp),
-      Authorization: authHeader,
-    },
+    headers: signed.headers,
     body: bodyStr,
   });
 
-  const data = (await res.json()) as { Response?: Record<string, unknown> };
+  const text = await res.text();
+  let data: { Response?: Record<string, unknown> } = {};
+  try {
+    data = (text ? JSON.parse(text) : {}) as { Response?: Record<string, unknown> };
+  } catch {
+    if (!res.ok) {
+      throw new Error(`腾讯云 DNS API HTTP 错误 (${res.status}): ${text.slice(0, 200)}`);
+    }
+  }
   const resp = data.Response ?? {};
-  if (resp.Error) {
-    const errObj = resp.Error as { Message?: string };
-    throw new Error(`腾讯云 DNS API 错误: ${errObj.Message ?? "未知错误"}`);
+  if (!res.ok || resp.Error) {
+    const errObj = resp.Error as { Code?: string; Message?: string } | undefined;
+    const code = errObj?.Code ? ` (${errObj.Code})` : !res.ok ? ` (${res.status})` : "";
+    throw new Error(`腾讯云 DNS API 错误${code}: ${errObj?.Message ?? "未知错误"}`);
   }
   return resp;
 }
@@ -442,7 +488,7 @@ async function huaweiDnsRequest(
 }
 
 // ============================================================================
-// 7. 百度云 DNS (bce-auth-v1, dns.baidubce.com)
+// 7. 百度云域名服务 BCD (bce-auth-v1, bcd.baidubce.com — 参考 DDNS-Go dns/baidu.go)
 // ============================================================================
 
 export function signBaiduBceHeaders(options: {
@@ -468,8 +514,9 @@ export function signBaiduBceHeaders(options: {
     .map(([k, v]) => `${rfc3986Encode(k)}=${rfc3986Encode(v)}`)
     .join("&");
 
-  const canonicalHeaders = `host:${rfc3986Encode(options.host)}\nx-bce-date:${rfc3986Encode(timestamp)}`;
-  const signedHeaders = "host;x-bce-date";
+  // 与 DDNS-Go util/baidu_signer.go 保持一致：仅对 host 签名
+  const canonicalHeaders = `host:${rfc3986Encode(options.host)}`;
+  const signedHeaders = "host";
   const canonicalRequest = [options.method, canonicalUri, canonicalQuery, canonicalHeaders].join(
     "\n",
   );
@@ -483,7 +530,6 @@ export function signBaiduBceHeaders(options: {
     headers: {
       Host: options.host,
       "Content-Type": "application/json; charset=utf-8",
-      "x-bce-date": timestamp,
       Authorization: authorization,
     },
   };
@@ -501,7 +547,7 @@ async function baiduDnsRequest(
     accessKeyId,
     accessKeySecret,
     method,
-    host: "dns.baidubce.com",
+    host: "bcd.baidubce.com",
     path: apiPath,
     queryParams,
   });
@@ -629,8 +675,36 @@ async function volcengineDnsRequest(
 }
 
 // ============================================================================
-// 9. GoDaddy (sso-key Key:Secret)
+// 9. GoDaddy (优先 v3 Bearer Token，兼容旧版 v1 sso-key — 参考 DDNS-Go dns/godaddy.go)
 // ============================================================================
+
+async function godaddyV3Request<T>(
+  token: string,
+  apiPath: string,
+  init: RequestInit = {},
+): Promise<T> {
+  const headers = new Headers(init.headers);
+  headers.set("Authorization", `Bearer ${token.trim()}`);
+  headers.set("Content-Type", "application/json");
+  headers.set("Accept", "application/json");
+
+  const res = await fetch(`https://api.godaddy.com/v3/domains/zones${apiPath}`, {
+    ...init,
+    headers,
+  });
+  const text = await res.text();
+  if (!res.ok) {
+    let msg = String(res.status);
+    try {
+      const parsed = JSON.parse(text) as { message?: string };
+      if (parsed.message) msg = parsed.message;
+    } catch {
+      if (text) msg = text.slice(0, 200);
+    }
+    throw new Error(`GoDaddy v3 API 错误 (${res.status}): ${msg}`);
+  }
+  return (text ? JSON.parse(text) : {}) as T;
+}
 
 async function godaddyRequest<T>(
   key: string,
@@ -841,8 +915,7 @@ export async function createDns01TxtRecord(
     case "huaweicloud": {
       const { id, secret } = requireKeyPair(creds, "华为云");
       const zoneRes = await huaweiDnsRequest(id, secret, "GET", "/v2/zones", {
-        name: `${rootDomain}.`,
-        type: "public",
+        name: rootDomain,
       });
       const zones = Array.isArray(zoneRes.zones)
         ? (zoneRes.zones as Array<{ id?: string; name?: string }>)
@@ -854,11 +927,12 @@ export async function createDns01TxtRecord(
       }
 
       const fqdnDot = fqdn.endsWith(".") ? fqdn : `${fqdn}.`;
+      // 参考 DDNS-Go (dns/huawei.go): 使用 /v2.1/zones/{zone_id}/recordsets
       const created = await huaweiDnsRequest(
         id,
         secret,
         "POST",
-        `/v2/zones/${zoneId}/recordsets`,
+        `/v2.1/zones/${zoneId}/recordsets`,
         undefined,
         {
           name: fqdnDot,
@@ -874,7 +948,7 @@ export async function createDns01TxtRecord(
             id,
             secret,
             "DELETE",
-            `/v2/zones/${zoneId}/recordsets/${recordsetId}`,
+            `/v2.1/zones/${zoneId}/recordsets/${recordsetId}`,
           ).catch(() => {});
         }
       };
@@ -882,41 +956,47 @@ export async function createDns01TxtRecord(
 
     case "baiducloud": {
       const { id, secret } = requireKeyPair(creds, "百度云");
-      const clientToken = randomBytes(12).toString("hex");
-      await baiduDnsRequest(
-        id,
-        secret,
-        "POST",
-        `/v1/dns/zone/${rootDomain}/record`,
-        { clientToken },
-        {
-          rr,
-          type: "TXT",
-          value,
-          ttl: 300,
-        },
-      );
+      // 参考 DDNS-Go (dns/baidu.go): 百度智能云 BCD 接口 bcd.baidubce.com
+      await baiduDnsRequest(id, secret, "POST", "/v1/domain/resolve/add", undefined, {
+        domain: rr,
+        rdType: "TXT",
+        ttl: 300,
+        rdata: value,
+        zoneName: rootDomain,
+      });
       return async () => {
         try {
           const listRes = await baiduDnsRequest(
             id,
             secret,
-            "GET",
-            `/v1/dns/zone/${rootDomain}/record`,
-            { rr },
+            "POST",
+            "/v1/domain/resolve/list",
+            undefined,
+            {
+              domain: rootDomain,
+              pageNum: 1,
+              pageSize: 1000,
+            },
           );
-          const records = Array.isArray(listRes.records)
-            ? (listRes.records as Array<{ id?: string; type?: string; value?: string }>)
+          const records = Array.isArray(listRes.result)
+            ? (listRes.result as Array<{
+                recordId?: number;
+                domain?: string;
+                rdtype?: string;
+                rdata?: string;
+              }>)
             : [];
-          const target = records.find((r) => r.type === "TXT" && r.value === value);
-          if (target?.id) {
-            await baiduDnsRequest(
-              id,
-              secret,
-              "DELETE",
-              `/v1/dns/zone/${rootDomain}/record/${target.id}`,
-              { clientToken: randomBytes(12).toString("hex") },
-            );
+          const target = records.find(
+            (r) =>
+              r.domain === rr &&
+              r.rdtype?.toUpperCase() === "TXT" &&
+              (r.rdata === value || r.rdata === `"${value}"`),
+          );
+          if (typeof target?.recordId === "number") {
+            await baiduDnsRequest(id, secret, "POST", "/v1/domain/resolve/delete", undefined, {
+              zoneName: rootDomain,
+              recordId: target.recordId,
+            });
           }
         } catch {
           // ignore cleanup errors
@@ -928,7 +1008,6 @@ export async function createDns01TxtRecord(
       const { id, secret } = requireKeyPair(creds, "火山引擎");
       const zoneRes = await volcengineDnsRequest(id, secret, "GET", "ListZones", {
         Key: rootDomain,
-        SearchMode: "exact",
       });
       const zones = Array.isArray(zoneRes.Zones)
         ? (zoneRes.Zones as Array<{ ZID?: number | string; ZoneName?: string }>)
@@ -944,6 +1023,7 @@ export async function createDns01TxtRecord(
         Type: "TXT",
         Value: value,
         TTL: 600,
+        Line: "default",
       });
       const recordId =
         typeof created.RecordID === "string" || typeof created.RecordID === "number"
@@ -959,8 +1039,48 @@ export async function createDns01TxtRecord(
     }
 
     case "godaddy": {
-      const { id, secret } = requireKeyPair(creds, "GoDaddy");
-      await godaddyRequest(id, secret, `/domains/${encodeURIComponent(rootDomain)}/records`, {
+      const key = creds.accessKeyId?.trim() ?? "";
+      const secret = creds.accessKeySecret?.trim() ?? "";
+      const v3Token =
+        creds.apiToken?.trim() || (secret.startsWith("gd_") || (!key && secret) ? secret : "");
+
+      // 参考 DDNS-Go (dns/godaddy.go): GoDaddy v3 使用 Bearer Personal Access Token（以 gd_ 开头，无需 Key）
+      if (v3Token) {
+        const zonePath = `/${encodeURIComponent(rootDomain)}/dns-records`;
+        const created = await godaddyV3Request<{ recordId?: string }>(v3Token, zonePath, {
+          method: "POST",
+          body: JSON.stringify({
+            type: "TXT",
+            name: rr,
+            data: value,
+            ttl: 600,
+          }),
+        });
+        let recordId = typeof created.recordId === "string" ? created.recordId : "";
+        return async () => {
+          try {
+            if (!recordId) {
+              const listed = await godaddyV3Request<
+                | { items?: Array<{ recordId?: string; data?: string }> }
+                | Array<{ recordId?: string; data?: string }>
+              >(v3Token, `${zonePath}?type=TXT&name=${encodeURIComponent(rr)}&page=1&pageSize=100`);
+              const items = Array.isArray(listed) ? listed : (listed.items ?? []);
+              recordId = items.find((r) => r.data === value)?.recordId ?? "";
+            }
+            if (recordId) {
+              await godaddyV3Request(v3Token, `${zonePath}/${encodeURIComponent(recordId)}`, {
+                method: "DELETE",
+              });
+            }
+          } catch {
+            // ignore cleanup errors
+          }
+        };
+      }
+
+      // 兼容旧版 GoDaddy v1 sso-key (Key + Secret)
+      const { id, secret: v1Secret } = requireKeyPair(creds, "GoDaddy");
+      await godaddyRequest(id, v1Secret, `/domains/${encodeURIComponent(rootDomain)}/records`, {
         method: "PATCH",
         body: JSON.stringify([
           {
@@ -977,21 +1097,21 @@ export async function createDns01TxtRecord(
             Array<{ data: string; name: string; ttl: number; type: string }>
           >(
             id,
-            secret,
+            v1Secret,
             `/domains/${encodeURIComponent(rootDomain)}/records/TXT/${encodeURIComponent(rr)}`,
           );
           const remaining = Array.isArray(existing) ? existing.filter((r) => r.data !== value) : [];
           if (remaining.length === 0) {
             await godaddyRequest(
               id,
-              secret,
+              v1Secret,
               `/domains/${encodeURIComponent(rootDomain)}/records/TXT/${encodeURIComponent(rr)}`,
               { method: "DELETE" },
             );
           } else {
             await godaddyRequest(
               id,
-              secret,
+              v1Secret,
               `/domains/${encodeURIComponent(rootDomain)}/records/TXT/${encodeURIComponent(rr)}`,
               { method: "PUT", body: JSON.stringify(remaining) },
             );

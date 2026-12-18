@@ -102,10 +102,10 @@ export const DNS_PROVIDERS: readonly DnsProviderMeta[] = [
     label: "GoDaddy",
     ddnsGoNames: ["godaddy"],
     authMode: "keyPair",
-    idLabel: "Key",
-    idPlaceholder: "GoDaddy API Key",
-    secretLabel: "Secret",
-    secretPlaceholder: "GoDaddy API Secret",
+    idLabel: "Key（v3 可留空）",
+    idPlaceholder: "GoDaddy v1 API Key（v3 无需填写）",
+    secretLabel: "Secret / v3 Token",
+    secretPlaceholder: "GoDaddy v3 Personal Access Token（gd_...）或 v1 Secret",
   },
 ] as const;
 

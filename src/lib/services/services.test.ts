@@ -20,6 +20,7 @@ import {
   signAliyunAcs3Headers,
   signBaiduBceHeaders,
   signHuaweiSdkHeaders,
+  signTencentCloudTc3Headers,
   signVolcengineV4Headers,
   splitRootDomain,
 } from "./dns-providers";
@@ -208,7 +209,7 @@ dnsconf:
   - dns: { name: aliesa, id: ak_esa, secret: sk_esa }
     ipv4: { domains: ["home.example.com?Line=default"] }
   - dns: { name: dnspod, id: "123456", secret: "dnspod_token" }
-    ipv4: { domains: ["sub:example.cn"] }
+    ipv4: { domains: ["sub:example.cn", "@:root.example.cn", ":apex.example.cn"] }
   - dns: { name: huaweicloud, id: hw_ak, secret: hw_sk }
     ipv4: { domains: ["hw.example.com"] }
   - dns: { name: baiducloud, id: bd_ak, secret: bd_sk }
@@ -232,10 +233,14 @@ dnsconf:
       "godaddy",
     ]);
     expect(profiles[0].domains).toEqual(["home.example.com"]);
-    expect(profiles[1].domains).toEqual(["sub.example.cn"]);
+    expect(profiles[1].domains).toEqual(["sub.example.cn", "root.example.cn", "apex.example.cn"]);
   });
 
-  it("splits root domains and signs ACS3, Huawei, Baidu BCE, and Volcengine V4 requests", () => {
+  it("splits root domains and signs TC3, ACS3, Huawei, Baidu BCE, and Volcengine V4 requests", () => {
+    expect(splitRootDomain("_acme-challenge.geek213.cn")).toEqual({
+      rootDomain: "geek213.cn",
+      rr: "_acme-challenge",
+    });
     expect(splitRootDomain("_acme-challenge.a.example.com")).toEqual({
       rootDomain: "example.com",
       rr: "_acme-challenge.a",
@@ -244,8 +249,34 @@ dnsconf:
       rootDomain: "example.com.cn",
       rr: "_acme-challenge.home",
     });
+    expect(splitRootDomain("_acme-challenge.home.demo.eu.org")).toEqual({
+      rootDomain: "demo.eu.org",
+      rr: "_acme-challenge.home",
+    });
 
     const fixedDate = new Date("2026-12-18T00:00:00Z");
+
+    const tc = signTencentCloudTc3Headers({
+      secretId: "AKID_TEST",
+      secretKey: "SK_TEST",
+      action: "CreateRecord",
+      payload: JSON.stringify({
+        Domain: "geek213.cn",
+        SubDomain: "_acme-challenge",
+        RecordType: "TXT",
+        RecordLine: "默认",
+        Value: "token-val",
+        TTL: 600,
+      }),
+      now: fixedDate,
+    });
+    expect(tc.url).toBe("https://dnspod.tencentcloudapi.com");
+    expect(tc.headers["Content-Type"]).toBe("application/json");
+    expect(tc.headers["X-TC-Action"]).toBe("CreateRecord");
+    expect(tc.headers["X-TC-Version"]).toBe("2021-03-23");
+    expect(tc.headers.Authorization).toMatch(
+      /^TC3-HMAC-SHA256 Credential=AKID_TEST\/2026-12-18\/dnspod\/tc3_request, SignedHeaders=content-type;host;x-tc-action, Signature=[0-9a-f]{64}$/,
+    );
 
     const esa = signAliyunAcs3Headers({
       accessKeyId: "ak",
@@ -265,7 +296,7 @@ dnsconf:
       method: "GET",
       host: "dns.myhuaweicloud.com",
       path: "/v2/zones",
-      queryParams: { name: "example.com." },
+      queryParams: { name: "example.com" },
       now: fixedDate,
     });
     expect(hw.headers.Authorization).toMatch(/^SDK-HMAC-SHA256 Access=hw_ak,/);
@@ -275,11 +306,13 @@ dnsconf:
       accessKeyId: "bd_ak",
       accessKeySecret: "bd_sk",
       method: "POST",
-      host: "dns.baidubce.com",
-      path: "/v1/dns/zone/example.com/record",
+      host: "bcd.baidubce.com",
+      path: "/v1/domain/resolve/add",
       now: fixedDate,
     });
-    expect(bd.headers.Authorization).toMatch(/^bce-auth-v1\/bd_ak\/2026-12-18T00:00:00Z\/1800\//);
+    expect(bd.headers.Authorization).toMatch(
+      /^bce-auth-v1\/bd_ak\/2026-12-18T00:00:00Z\/1800\/host\/[0-9a-f]{64}$/,
+    );
 
     const volc = signVolcengineV4Headers({
       accessKeyId: "volc_ak",

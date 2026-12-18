@@ -72,7 +72,11 @@ export async function POST(request: Request) {
       const accessKeySecret =
         typeof body.accessKeySecret === "string" ? body.accessKeySecret.trim() : "";
       const apiToken = typeof body.apiToken === "string" ? body.apiToken.trim() : "";
-      if (apiToken || (accessKeyId && accessKeySecret)) {
+      if (
+        apiToken ||
+        (accessKeyId && accessKeySecret) ||
+        (dnsProvider === "godaddy" && accessKeySecret)
+      ) {
         dnsCredentials = {
           provider: dnsProvider,
           accessKeyId: accessKeyId || undefined,

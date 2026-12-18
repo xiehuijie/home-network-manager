@@ -1,4 +1,5 @@
 import { X509Certificate } from "node:crypto";
+import { Resolver } from "node:dns/promises";
 import acme from "acme-client";
 import { parse as parseYaml } from "yaml";
 
@@ -94,16 +95,24 @@ export function parseDdnsGoYaml(yamlText: string, sourcePath = ""): ImportedDdns
     const provider = resolveDdnsGoProvider(item.dns?.name ?? "");
     if (!provider) continue;
 
-    // 剥离 ddns-go 域名中可能携带的自定义参数（如 example.com?Line=default 或 sub:example.com）
+    // 剥离 ddns-go 域名中可能携带的自定义参数（如 example.com?Line=default 或 sub:example.com / @:example.com）
     const domains = [
       ...(Array.isArray(item.ipv4?.domains) ? item.ipv4.domains : []),
       ...(Array.isArray(item.ipv6?.domains) ? item.ipv6.domains : []),
     ]
       .map((raw) => {
-        const s = String(raw).trim().split("?")[0] ?? "";
-        // 兼容 ddns-go 冒号分隔自定义主域语法（如 sub:example.com -> sub.example.com）
-        const colonParts = s.split(":").filter(Boolean);
-        return colonParts.length === 2 ? `${colonParts[0]}.${colonParts[1]}` : s;
+        const s = (String(raw).trim().split("?")[0] ?? "").trim();
+        if (!s) return "";
+        // 兼容 ddns-go 冒号分隔自定义主域语法（如 sub:example.com -> sub.example.com，@:example.com / :example.com -> example.com）
+        const colonIdx = s.indexOf(":");
+        if (colonIdx !== -1) {
+          const sub = s.slice(0, colonIdx).trim();
+          const root = s.slice(colonIdx + 1).trim();
+          if (!root) return "";
+          if (!sub || sub === "@") return root;
+          return `${sub}.${root}`;
+        }
+        return s;
       })
       .filter(Boolean);
 
@@ -176,6 +185,136 @@ export function startAcmeCertificateIssuance(certId: string): ServicesWorkspaceS
   return nextState;
 }
 
+const PUBLIC_DNS_SERVERS = ["119.29.29.29", "223.5.5.5", "8.8.8.8", "1.1.1.1"];
+
+const DOH_JSON_ENDPOINTS = ["https://doh.pub/dns-query", "https://dns.alidns.com/resolve"];
+
+function stripTxtQuotes(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    return trimmed.slice(1, -1);
+  }
+  return trimmed;
+}
+
+/**
+ * 查找指定 FQDN 对应权威 DNS 服务器的 IPv4 地址列表，避免本地路由器/ISP 递归缓存干扰。
+ */
+async function resolveAuthoritativeNsIps(fqdn: string): Promise<string[]> {
+  const lookupResolver = new Resolver();
+  lookupResolver.setServers(PUBLIC_DNS_SERVERS);
+
+  const labels = fqdn.replace(/\.$/, "").toLowerCase().split(".").filter(Boolean);
+  for (let i = 0; i <= labels.length - 2; i += 1) {
+    const candidate = labels.slice(i).join(".");
+    try {
+      const nsHosts = await lookupResolver.resolveNs(candidate);
+      if (!nsHosts.length) continue;
+
+      const ipLists = await Promise.all(
+        nsHosts.slice(0, 4).map((host) => lookupResolver.resolve4(host).catch(() => [])),
+      );
+      const ips = [...new Set(ipLists.flat().filter(Boolean))];
+      if (ips.length > 0) return ips;
+    } catch {
+      // 继续向上级域名查找 NS
+    }
+  }
+  return [];
+}
+
+async function queryTxtViaResolver(servers: string[], fqdn: string): Promise<string[]> {
+  if (servers.length === 0) return [];
+  const resolver = new Resolver();
+  resolver.setServers(servers);
+  try {
+    const records = await resolver.resolveTxt(fqdn);
+    return records.map((chunks) => chunks.join(""));
+  } catch {
+    return [];
+  }
+}
+
+async function queryTxtViaDoh(fqdn: string): Promise<string[]> {
+  const values: string[] = [];
+  for (const endpoint of DOH_JSON_ENDPOINTS) {
+    try {
+      const url = `${endpoint}?name=${encodeURIComponent(fqdn)}&type=TXT`;
+      const res = await fetch(url, {
+        headers: { Accept: "application/dns-json" },
+        signal: AbortSignal.timeout(5_000),
+      });
+      if (!res.ok) continue;
+      const data = (await res.json()) as {
+        Answer?: Array<{ type?: number; data?: string }>;
+      };
+      for (const ans of data.Answer ?? []) {
+        if (ans.type === 16 && typeof ans.data === "string") {
+          values.push(stripTxtQuotes(ans.data));
+        }
+      }
+      if (values.length > 0) return values;
+    } catch {
+      // 忽略单个 DoH 端点异常，尝试下一个
+    }
+  }
+  return values;
+}
+
+/**
+ * 轮询权威 NS 与公共 DNS/DoH，确认 ACME DNS-01 TXT 记录已实际生效，
+ * 避免固定 sleep 过短或本地 DNS 缓存导致 acme-client 误报 TXT record not found。
+ */
+export async function waitForDnsTxtPropagation(
+  fqdn: string,
+  expectedValue: string,
+  options: { timeoutMs?: number; intervalMs?: number; initialDelayMs?: number } = {},
+): Promise<void> {
+  const timeoutMs = options.timeoutMs ?? 120_000;
+  const intervalMs = options.intervalMs ?? 5_000;
+  const initialDelayMs = options.initialDelayMs ?? 5_000;
+
+  if (initialDelayMs > 0) {
+    await new Promise((resolve) => setTimeout(resolve, initialDelayMs));
+  }
+
+  const authoritativeIps = await resolveAuthoritativeNsIps(fqdn);
+  const deadline = Date.now() + timeoutMs;
+
+  while (Date.now() <= deadline) {
+    // 1. 优先直连权威 NS 校验（绕过本地与公共递归缓存，尤其适配 *.domain + domain 同名多 TXT 场景）
+    if (authoritativeIps.length > 0) {
+      const authValues = await queryTxtViaResolver(authoritativeIps, fqdn);
+      if (authValues.includes(expectedValue)) {
+        // 权威 NS 已生效，额外等待 5s 便于 Let's Encrypt 全球多视角节点同步
+        await new Promise((resolve) => setTimeout(resolve, 5_000));
+        return;
+      }
+    }
+
+    // 2. 公共 DoH 兜底（应对宿主机防火墙/代理拦截 UDP 53 的情况）
+    const dohValues = await queryTxtViaDoh(fqdn);
+    if (dohValues.includes(expectedValue)) {
+      await new Promise((resolve) => setTimeout(resolve, 3_000));
+      return;
+    }
+
+    // 3. 公共递归 DNS 兜底
+    const pubValues = await queryTxtViaResolver(PUBLIC_DNS_SERVERS, fqdn);
+    if (pubValues.includes(expectedValue)) {
+      await new Promise((resolve) => setTimeout(resolve, 3_000));
+      return;
+    }
+
+    if (Date.now() + intervalMs > deadline) break;
+    await new Promise((resolve) => setTimeout(resolve, intervalMs));
+  }
+
+  throw new Error(
+    `DNS TXT 记录未在 ${Math.round(timeoutMs / 1000)} 秒内生效（${fqdn}），请检查 DNS 服务商凭证、域名归属与解析生效状态。`,
+  );
+}
+
 /**
  * 由当前 Node 后端通过 ACME v2 (Let's Encrypt) DNS-01 单一签发 SSL 证书，
  * 签发完成后持久化到 `data/certs/<certId>/`，供后续统一推送到所有 Nginx 节点。
@@ -193,7 +332,16 @@ export async function issueAcmeCertificate(certId: string): Promise<SslCertifica
     throw new Error("请先配置 DNS 服务商凭证（或从 DDNS-Go 导入）后再签发证书。");
   }
 
-  const cleanupCallbacks: Array<() => Promise<void>> = [];
+  // 按单条 challenge（fqdn + keyAuthorization）独立管理清理函数，
+  // 防止 *.example.com 与 example.com 并发校验时，先完成的 challenge 误删另一条仍在校验中的 TXT 记录。
+  const cleanupMap = new Map<string, () => Promise<void>>();
+  const cleanupAllRemaining = async () => {
+    const entries = [...cleanupMap.entries()];
+    cleanupMap.clear();
+    for (const [, fn] of entries) {
+      await fn().catch(() => {});
+    }
+  };
 
   try {
     const accountKey = await acme.crypto.createPrivateKey();
@@ -212,26 +360,34 @@ export async function issueAcmeCertificate(certId: string): Promise<SslCertifica
       email: certRecord.email || undefined,
       termsOfServiceAgreed: true,
       challengePriority: ["dns-01"],
-      skipChallengeVerification: false,
+      // 我们已在 challengeCreateFn 中通过权威 NS / DoH 轮询确认 TXT 记录生效，
+      // 跳过 acme-client 内置的单次本地 DNS 预检，避免本地 DNS 缓存或并发多 TXT 场景误报 TXT record not found。
+      skipChallengeVerification: true,
       challengeCreateFn: async (authz, _challenge, keyAuthorization) => {
         const domain = authz.identifier.value.replace(/^\*\./, "");
         const fqdn = `_acme-challenge.${domain}`;
+        const cleanupKey = `${fqdn}:${keyAuthorization}`;
         const cleanup = await createDns01TxtRecord(
           certRecord.dnsCredentials!,
           fqdn,
           keyAuthorization,
         );
-        cleanupCallbacks.push(cleanup);
-        // 等待 DNS TXT 记录在全球递归解析器生效
-        await new Promise((resolve) => setTimeout(resolve, 15_000));
+        cleanupMap.set(cleanupKey, cleanup);
+        await waitForDnsTxtPropagation(fqdn, keyAuthorization);
       },
-      challengeRemoveFn: async () => {
-        while (cleanupCallbacks.length > 0) {
-          const fn = cleanupCallbacks.pop();
-          if (fn) await fn();
+      challengeRemoveFn: async (authz, _challenge, keyAuthorization) => {
+        const domain = authz.identifier.value.replace(/^\*\./, "");
+        const fqdn = `_acme-challenge.${domain}`;
+        const cleanupKey = `${fqdn}:${keyAuthorization}`;
+        const fn = cleanupMap.get(cleanupKey);
+        if (fn) {
+          cleanupMap.delete(cleanupKey);
+          await fn().catch(() => {});
         }
       },
     });
+
+    await cleanupAllRemaining();
 
     const keyPem = keyBuf.toString("utf8");
     writeCertFiles(certRecord.id, certPem, keyPem);
@@ -248,10 +404,7 @@ export async function issueAcmeCertificate(certId: string): Promise<SslCertifica
     });
     return cert;
   } catch (err) {
-    while (cleanupCallbacks.length > 0) {
-      const fn = cleanupCallbacks.pop();
-      if (fn) await fn();
-    }
+    await cleanupAllRemaining();
     const message = err instanceof Error ? err.message : "ACME 证书签发失败";
     upsertCertificateRecord({
       ...certRecord,
