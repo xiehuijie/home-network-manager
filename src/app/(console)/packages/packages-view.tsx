@@ -27,27 +27,43 @@ import type { SshHostPublic } from "@/lib/ssh/types";
 
 import { DraggableGlassDialog } from "../components/draggable-glass-dialog";
 import { useTerminalDesktop } from "../terminal-desktop-context";
+import { Fail2banManagerModal } from "./fail2ban-manager-modal";
 
 /**
  * 解析该软件通过后端统一注册机制声明的专属额外操作列表，
  * 同时向后兼容尚未重新刷新的旧缓存（仅含 webPreview 字段）。
  */
 function resolveSoftwareExtraActions(item: SoftwareStatusSnapshot): SoftwareExtraAction[] {
-  if (item.extraActions && item.extraActions.length > 0) {
-    return item.extraActions;
+  const base: SoftwareExtraAction[] =
+    item.extraActions && item.extraActions.length > 0
+      ? [...item.extraActions]
+      : item.installed && item.webPreview
+        ? [
+            {
+              id: "web-panel",
+              label: item.webPreview.label || "Web 面板",
+              kind: "web-preview",
+              tone: "primary",
+              preview: item.webPreview,
+            },
+          ]
+        : [];
+
+  if (
+    item.id === "fail2ban" &&
+    item.installed &&
+    !base.some((a) => a.kind === "native-panel" && a.panelId === "fail2ban")
+  ) {
+    base.unshift({
+      id: "fail2ban-panel",
+      label: "打开 Fail2ban 管理面板",
+      kind: "native-panel",
+      panelId: "fail2ban",
+      tone: "primary",
+    });
   }
-  if (item.installed && item.webPreview) {
-    return [
-      {
-        id: "web-panel",
-        label: item.webPreview.label || "Web 面板",
-        kind: "web-preview",
-        tone: "primary",
-        preview: item.webPreview,
-      },
-    ];
-  }
-  return [];
+
+  return base;
 }
 
 function RefreshIcon({ spinning }: { spinning?: boolean }) {
@@ -234,6 +250,7 @@ export function PackagesView() {
   const [activeTab, setActiveTab] = useState<"presets" | "system">("presets");
   const [pkgSearch, setPkgSearch] = useState("");
   const [detailSoftwareId, setDetailSoftwareId] = useState<string | null>(null);
+  const [fail2banPanelOpen, setFail2banPanelOpen] = useState(false);
 
   const [verifying, setVerifying] = useState(false);
   const [refreshingLocal, setRefreshingLocal] = useState(false);
@@ -475,6 +492,13 @@ export function PackagesView() {
   /** 执行软件注册的专属额外操作（同域 Web 面板预览或后端任务命令） */
   const handleRunExtraAction = (item: SoftwareStatusSnapshot, action: SoftwareExtraAction) => {
     if (!selectedHostId) return;
+    if (action.kind === "native-panel") {
+      if (action.panelId === "fail2ban") {
+        setFail2banPanelOpen(true);
+      }
+      return;
+    }
+
     if (action.kind === "web-preview") {
       openServicePreview({
         title: `${item.name} · ${action.label} · ${activeHostName}`,
@@ -627,7 +651,7 @@ export function PackagesView() {
           </span>
           <h3 className="text-base font-medium">尚未添加任何 SSH 主机</h3>
           <p className="max-w-md text-xs leading-relaxed opacity-70">
-            请先前往「SSH 主机管理」添加主机，再回到此处绑定系统管理适配器。
+            请先前往「主机管理」添加主机，再回到此处绑定系统管理适配器。
           </p>
         </GlassCard>
       ) : (
@@ -1440,6 +1464,11 @@ export function PackagesView() {
             })()
           : null}
       </DraggableGlassDialog>
+
+      <Fail2banManagerModal
+        host={fail2banPanelOpen ? (hosts.find((h) => h.id === selectedHostId) ?? null) : null}
+        onClose={() => setFail2banPanelOpen(false)}
+      />
     </div>
   );
 }

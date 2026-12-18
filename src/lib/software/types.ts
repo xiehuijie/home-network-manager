@@ -73,6 +73,16 @@ export type SoftwareExtraAction =
       preview: SoftwareWebPreview;
     }
   | {
+      /** 软件内唯一动作标识（如 fail2ban-panel） */
+      id: string;
+      /** More 菜单中显示的按钮文案 */
+      label: string;
+      /** 动作类型：打开控制台原生液态玻璃管理弹窗 */
+      kind: "native-panel";
+      panelId: "fail2ban";
+      tone?: "default" | "primary" | "danger";
+    }
+  | {
       /** 软件内唯一动作标识（如 nginx-test / nginx-reload / wg-show） */
       id: string;
       /** More 菜单中显示的按钮文案 */

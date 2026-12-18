@@ -133,6 +133,13 @@ export class Fail2banSoftware extends DebianAptSoftware {
     return [
       ...actions,
       {
+        id: "fail2ban-panel",
+        label: "打开 Fail2ban 管理面板",
+        kind: "native-panel",
+        panelId: "fail2ban",
+        tone: "primary",
+      },
+      {
         id: "fail2ban-status",
         label: "查看防护 Jail 状态",
         kind: "command",
