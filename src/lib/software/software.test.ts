@@ -7,6 +7,7 @@ import {
   compareVersions,
   isValidAptPackageName,
   parseAptUpgradableList,
+  queryAptPackageStatus,
 } from "./adapters/debian/helpers";
 import { mapUnameToDdnsGoArch, parseDdnsGoVersion } from "./adapters/debian/software/ddns-go";
 import {
@@ -490,5 +491,93 @@ describe("System-level software adapter architecture & backend cache", () => {
     expect(uninstallCmd).toContain("gpasswd -d");
     expect(uninstallCmd).toContain("groupdel docker");
     expect(uninstallCmd).not.toContain("rm -rf /var/lib/docker");
+  });
+
+  it("installs libnginx-mod-stream alongside nginx on Debian", async () => {
+    const adapter = getSystemAdapter("debian");
+    const nginx = adapter.getSoftware("nginx");
+    expect(nginx).toBeDefined();
+
+    const streamedCmds: string[] = [];
+    const ctx = createMockContext("host-nginx-1", (cmd) => {
+      streamedCmds.push(cmd);
+      return { stdout: "ok\n", stderr: "", exitCode: 0 };
+    });
+
+    await nginx?.install(ctx, () => {});
+    expect(streamedCmds).toHaveLength(1);
+    expect(streamedCmds[0]).toContain("apt-get install -y nginx libnginx-mod-stream");
+    expect(streamedCmds[0]).toContain("/etc/nginx/hnc-stream.conf.hnc-install-bak");
+  });
+
+  it("distinguishes half-configured APT packages as installBroken rather than uninstalled", async () => {
+    const brokenCtx = createMockContext("host-apt-broken", () => ({
+      stdout: "DPKG=install ok half-configured|\t|1.26.3-3+deb13u12\nCAND=1.26.3-3+deb13u12\n",
+      stderr: "",
+      exitCode: 0,
+    }));
+    const brokenProbe = await queryAptPackageStatus(brokenCtx, "nginx");
+    expect(brokenProbe).toEqual({
+      installed: false,
+      installBroken: true,
+      installStateDetail: "install ok half-configured",
+      installedVersion: "1.26.3-3+deb13u12",
+      candidateVersion: "1.26.3-3+deb13u12",
+      upgradable: false,
+    });
+
+    const removedCtx = createMockContext("host-apt-removed", () => ({
+      stdout: "DPKG=deinstall ok config-files|\t|1.26.3-3+deb13u12\nCAND=1.26.3-3+deb13u12\n",
+      stderr: "",
+      exitCode: 0,
+    }));
+    const removedProbe = await queryAptPackageStatus(removedCtx, "nginx");
+    expect(removedProbe).toEqual({
+      installed: false,
+      installBroken: undefined,
+      installStateDetail: undefined,
+      installedVersion: undefined,
+      candidateVersion: "1.26.3-3+deb13u12",
+      upgradable: false,
+    });
+  });
+
+  it("composes reinstall as uninstall followed by install and stops when uninstall fails", async () => {
+    const adapter = getSystemAdapter("debian");
+    const nginx = adapter.getSoftware("nginx");
+    const ddnsGo = adapter.getSoftware("ddns-go");
+    expect(nginx).toBeDefined();
+    expect(ddnsGo).toBeDefined();
+
+    const okCmds: string[] = [];
+    const okCtx = createMockContext("host-reinstall-ok", (cmd) => {
+      okCmds.push(cmd);
+      return { stdout: "ok\n", stderr: "", exitCode: 0 };
+    });
+
+    const okRes = await nginx?.executeAction(okCtx, "reinstall", () => {});
+    expect(okRes?.ok).toBe(true);
+    expect(okCmds).toHaveLength(2);
+    expect(okCmds[0]).toContain("apt-get remove -y nginx libnginx-mod-stream");
+    expect(okCmds[0]).toContain('systemctl stop "nginx.service"');
+    expect(okCmds[1]).toContain("apt-get install -y nginx libnginx-mod-stream");
+
+    const failCmds: string[] = [];
+    const failCtx = createMockContext("host-reinstall-fail", (cmd) => {
+      failCmds.push(cmd);
+      return { stdout: "", stderr: "remove failed\n", exitCode: 100 };
+    });
+
+    const failRes = await nginx?.executeAction(failCtx, "reinstall", () => {});
+    expect(failRes?.ok).toBe(false);
+    expect(failCmds).toHaveLength(1);
+
+    const ddnsCmds: string[] = [];
+    const ddnsCtx = createMockContext("host-ddns-uninstall", (cmd) => {
+      ddnsCmds.push(cmd);
+      return { stdout: "ok\n", stderr: "", exitCode: 0 };
+    });
+    await ddnsGo?.uninstall(ddnsCtx, () => {});
+    expect(ddnsCmds[0]).toContain("command -v ddns-go 2>/dev/null || true");
   });
 });

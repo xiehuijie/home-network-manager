@@ -121,6 +121,22 @@ function renderServiceBadge(item: SoftwareStatusSnapshot) {
     return <span className="text-xs opacity-45">未获取</span>;
   }
 
+  if (item.installBroken) {
+    return (
+      <span
+        title={item.installStateDetail}
+        className="inline-flex items-center gap-1.5 rounded-full bg-rose-500/12 px-2.5 py-0.5 text-xs font-medium text-rose-700 dark:text-rose-300"
+      >
+        <span className="size-1.5 rounded-full bg-rose-500" />
+        安装未完成
+      </span>
+    );
+  }
+
+  if (!item.installed) {
+    return <span className="text-xs opacity-45">—</span>;
+  }
+
   const { active, enabled, unit } = item.service;
   if (active === "none" && !unit) {
     return <span className="text-xs opacity-45">无常驻服务</span>;
@@ -820,7 +836,7 @@ export function PackagesView() {
 
                   {softwareList.map((item) => {
                     const isSingleRefreshing = refreshingSoftwareId === item.id;
-                    const canControlService = Boolean(item.service.unit);
+                    const canControlService = Boolean(item.installed && item.service.unit);
                     const extraActions = resolveSoftwareExtraActions(item);
 
                     const menuItems: ReactNode[] = [
@@ -870,7 +886,17 @@ export function PackagesView() {
 
                     menuItems.push(<GlassDropdownMenuSeparator key="sep-install" />);
 
-                    if (!item.installed) {
+                    if (item.installBroken) {
+                      menuItems.push(
+                        <GlassDropdownMenuItem
+                          key="repair-install"
+                          disabled={hasRunningTask}
+                          onSelect={() => handleRunSoftwareAction(item, "reinstall", "修复安装")}
+                        >
+                          修复 / 重新安装 {item.name}
+                        </GlassDropdownMenuItem>,
+                      );
+                    } else if (!item.installed) {
                       menuItems.push(
                         <GlassDropdownMenuItem
                           key="install"
@@ -892,7 +918,7 @@ export function PackagesView() {
                         <GlassDropdownMenuItem
                           key="reinstall"
                           disabled={hasRunningTask}
-                          onSelect={() => handleRunSoftwareAction(item, "install", "重新安装")}
+                          onSelect={() => handleRunSoftwareAction(item, "reinstall", "重新安装")}
                         >
                           重新安装
                         </GlassDropdownMenuItem>,
@@ -959,16 +985,22 @@ export function PackagesView() {
                       }
                     }
 
-                    if (item.installed) {
+                    if (item.installed || item.installBroken) {
                       menuItems.push(
                         <GlassDropdownMenuSeparator key="sep-uninstall" />,
                         <GlassDropdownMenuItem
                           key="uninstall"
                           disabled={hasRunningTask}
                           className="text-rose-600 dark:text-rose-400"
-                          onSelect={() => handleRunSoftwareAction(item, "uninstall", "卸载")}
+                          onSelect={() =>
+                            handleRunSoftwareAction(
+                              item,
+                              "uninstall",
+                              item.installBroken ? "卸载清理" : "卸载",
+                            )
+                          }
                         >
-                          卸载 {item.name}
+                          {item.installBroken ? `卸载清理 ${item.name}` : `卸载 ${item.name}`}
                         </GlassDropdownMenuItem>,
                       );
                     }
@@ -1018,6 +1050,24 @@ export function PackagesView() {
                                 </span>
                               ) : null}
                             </div>
+                          ) : item.installBroken ? (
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span
+                                title={item.installStateDetail ?? "软件包安装或配置未完成"}
+                                className="inline-flex items-center gap-1 rounded-full bg-rose-500/12 px-2 py-0.5 text-[11px] font-medium text-rose-700 dark:text-rose-300"
+                              >
+                                <span className="size-1.5 rounded-full bg-rose-500" />
+                                安装异常
+                              </span>
+                              {item.installedVersion ? (
+                                <span
+                                  className="truncate font-mono text-xs opacity-70"
+                                  title={item.installedVersion}
+                                >
+                                  {item.installedVersion}
+                                </span>
+                              ) : null}
+                            </div>
                           ) : (
                             <span className="inline-flex items-center gap-1 rounded-full bg-slate-900/6 px-2 py-0.5 text-[11px] font-medium opacity-65 dark:bg-white/10">
                               未安装
@@ -1057,7 +1107,17 @@ export function PackagesView() {
 
                         {/* 操作区 */}
                         <div className="flex items-center justify-end gap-1.5">
-                          {item.inspected && !item.installed ? (
+                          {item.inspected && item.installBroken ? (
+                            <GlassButton
+                              size="sm"
+                              material="tinted"
+                              className="bg-rose-600 text-white"
+                              disabled={hasRunningTask}
+                              onClick={() => handleRunSoftwareAction(item, "reinstall", "修复安装")}
+                            >
+                              修复
+                            </GlassButton>
+                          ) : item.inspected && !item.installed ? (
                             <GlassButton
                               size="sm"
                               material="tinted"
@@ -1272,7 +1332,9 @@ export function PackagesView() {
                     ? "尚未探测"
                     : detailSoftware.installed
                       ? "已安装"
-                      : "未安装",
+                      : detailSoftware.installBroken
+                        ? `安装异常${detailSoftware.installStateDetail ? ` (${detailSoftware.installStateDetail})` : ""}`
+                        : "未安装",
                 },
                 {
                   label: "当前版本",

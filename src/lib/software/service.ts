@@ -399,6 +399,7 @@ export class HostSoftwareService {
 
     const actionLabelMap: Record<SoftwareActionKind, string> = {
       install: "安装",
+      reinstall: "重新安装",
       upgrade: "升级",
       uninstall: "卸载",
       "svc-start": "启动服务",

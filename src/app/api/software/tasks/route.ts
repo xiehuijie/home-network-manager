@@ -9,6 +9,7 @@ export const dynamic = "force-dynamic";
 
 const ALLOWED_SOFTWARE_ACTIONS = new Set<SoftwareActionKind>([
   "install",
+  "reinstall",
   "upgrade",
   "uninstall",
   "svc-start",

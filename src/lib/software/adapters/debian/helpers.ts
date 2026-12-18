@@ -189,6 +189,8 @@ export async function querySystemdRuntimeMeta(
 
 export type AptPackageProbe = {
   installed: boolean;
+  installBroken?: boolean;
+  installStateDetail?: string;
   installedVersion?: string;
   candidateVersion?: string;
   upgradable: boolean;
@@ -217,6 +219,8 @@ export async function queryAptPackageStatus(
 
   const res = await ctx.runCommand(cmd);
   let installed = false;
+  let installBroken = false;
+  let installStateDetail: string | undefined;
   let installedVersion: string | undefined;
   let candidateVersion: string | undefined;
 
@@ -224,8 +228,17 @@ export async function queryAptPackageStatus(
     if (line.startsWith("DPKG=")) {
       const val = line.slice(5);
       const [statusPart, versionPart] = val.split("|\t|");
-      if (statusPart?.includes("install ok installed")) {
+      const trimmedStatus = statusPart?.trim() ?? "";
+      if (trimmedStatus.includes("install ok installed")) {
         installed = true;
+        installedVersion = normalizeVersion(versionPart);
+      } else if (
+        /\b(half-configured|half-installed|unpacked|triggers-awaited|triggers-pending|reinstreq)\b/.test(
+          trimmedStatus,
+        )
+      ) {
+        installBroken = true;
+        installStateDetail = trimmedStatus;
         installedVersion = normalizeVersion(versionPart);
       }
     } else if (line.startsWith("CAND=")) {
@@ -239,6 +252,8 @@ export async function queryAptPackageStatus(
 
   return {
     installed,
+    installBroken: installBroken || undefined,
+    installStateDetail,
     installedVersion,
     candidateVersion,
     upgradable,

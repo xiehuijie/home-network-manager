@@ -272,7 +272,7 @@ export class DdnsGoSoftware extends ManagedSoftware {
     const script = [
       "set -eu",
       'TARGET_BIN=""',
-      'for p in /usr/local/bin/ddns-go /usr/bin/ddns-go "$(command -v ddns-go 2>/dev/null)"; do',
+      'for p in /usr/local/bin/ddns-go /usr/bin/ddns-go "$(command -v ddns-go 2>/dev/null || true)"; do',
       '  if [ -n "$p" ] && [ -x "$p" ]; then TARGET_BIN="$p"; break; fi',
       "done",
       'if [ -n "$TARGET_BIN" ]; then "$TARGET_BIN" -s uninstall || true; fi',

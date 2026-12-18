@@ -93,6 +93,10 @@ export type SoftwareStatusSnapshot = {
   homepage?: string;
   /** 是否已安装 */
   installed: boolean;
+  /** 是否处于安装未完成/配置异常的中间态（例如 dpkg half-configured / half-installed） */
+  installBroken?: boolean;
+  /** 异常安装态原始说明（如 install ok half-configured） */
+  installStateDetail?: string;
   /** 是否已向远端主机实际探测过（未刷新前为 false） */
   inspected: boolean;
   /** 当前已安装版本 */
@@ -117,6 +121,7 @@ export type SoftwareStatusSnapshot = {
 
 export type SoftwareActionKind =
   | "install"
+  | "reinstall"
   | "upgrade"
   | "uninstall"
   | "svc-start"
