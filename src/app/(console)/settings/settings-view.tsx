@@ -16,6 +16,7 @@ import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react
 
 import { BackupRestorePanel } from "@/app/components/backup-restore-dialog";
 import { DraggableGlassDialog } from "../components/draggable-glass-dialog";
+import { AboutPanel } from "./about-panel";
 
 import {
   AI_PROVIDER_PRESETS,
@@ -32,7 +33,7 @@ import type {
 } from "@/lib/github/access";
 import { applyThemePreference, getStoredThemePreference, type ThemePreference } from "@/lib/theme";
 
-type SettingsSection = "appearance" | "network" | "security" | "backup" | "ai";
+type SettingsSection = "appearance" | "network" | "security" | "backup" | "ai" | "about";
 
 const SAMPLE_GITHUB_URL =
   "https://github.com/jeessy2/ddns-go/releases/download/v6.18.2/ddns-go_6.18.2_linux_x86_64.tar.gz";
@@ -661,6 +662,7 @@ export function SettingsView() {
               { id: "security", title: "账号与安全", desc: "修改管理员登录密码" },
               { id: "backup", title: "数据与备份", desc: "全量二进制导出与覆盖恢复" },
               { id: "ai", title: "AI 助手", desc: "服务商、密钥与模型网关" },
+              { id: "about", title: "关于", desc: "版本、构建元数据与运行环境" },
             ] as const
           ).map((item) => {
             const active = section === item.id;
@@ -1076,6 +1078,8 @@ export function SettingsView() {
                 <BackupRestorePanel mode="overwrite" />
               </GlassCard>
             </>
+          ) : section === "about" ? (
+            <AboutPanel />
           ) : (
             <>
               {/* AI 助手局部顶部操作 */}
