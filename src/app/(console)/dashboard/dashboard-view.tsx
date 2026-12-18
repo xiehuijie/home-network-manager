@@ -639,7 +639,7 @@ export function DashboardView() {
 
           {(data?.nodes.items.length ?? 0) === 0 ? (
             <div className="rounded-2xl border border-dashed border-slate-900/12 p-8 text-center text-xs opacity-60 dark:border-white/15">
-              尚未纳管任何 SSH 主机，前往「SSH 主机管理」添加第一台家庭服务器。
+              尚未纳管任何主机，前往「主机管理」添加第一台家庭服务器。
             </div>
           ) : (
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">

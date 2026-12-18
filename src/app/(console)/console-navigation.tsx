@@ -416,7 +416,7 @@ function ConsoleNavigationInner({ children }: { children: ReactNode }) {
               <p className="text-sm font-semibold tracking-tight">Home Network Console</p>
               <p className="text-[11px] opacity-60">
                 {isSsh
-                  ? "SSH 主机管理 · 日志审计 · 多路终端"
+                  ? "主机管理 · 系统配置 · 多路终端 · 日志审计"
                   : isPackages
                     ? "主机软件与服务管理 · 系统级适配器"
                     : isMesh
@@ -466,7 +466,7 @@ function ConsoleNavigationInner({ children }: { children: ReactNode }) {
               <GlassButtonGroupSeparator />
 
               <GlassButtonGroupItem
-                reveal="SSH 主机管理"
+                reveal="主机管理"
                 aria-current={isSsh ? "page" : undefined}
                 className={
                   isSsh

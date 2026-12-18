@@ -12,6 +12,8 @@ import { useState } from "react";
 
 import type { SshHostPublic, SshHostRuntimeStatus } from "@/lib/ssh/types";
 
+import type { HostConfigSection } from "./host-config-modal";
+
 type HostCardProps = {
   host: SshHostPublic;
   runtimeStatus?: SshHostRuntimeStatus;
@@ -19,8 +21,7 @@ type HostCardProps = {
   refreshing: boolean;
   openingTerminal: boolean;
   onRefresh: (hostId: string) => void;
-  onViewLogs: (hostId: string) => void;
-  onViewSessionLogs: (host: SshHostPublic) => void;
+  onOpenConfig: (host: SshHostPublic, section?: HostConfigSection) => void;
   onEditProxy: (host: SshHostPublic) => void;
   onEdit: (host: SshHostPublic) => void;
   onDeleted: (hostId: string) => void;
@@ -105,8 +106,7 @@ export function HostCard({
   refreshing,
   openingTerminal,
   onRefresh,
-  onViewLogs,
-  onViewSessionLogs,
+  onOpenConfig,
   onEditProxy,
   onEdit,
   onDeleted,
@@ -219,17 +219,19 @@ export function HostCard({
               >
                 文件管理
               </GlassDropdownMenuItem>
-              <GlassDropdownMenuItem onSelect={() => onViewSessionLogs(host)}>
-                查看 SSH 会话日志
+              <GlassDropdownMenuSeparator />
+              <GlassDropdownMenuItem
+                className="font-medium"
+                onSelect={() => onOpenConfig(host, "hostname")}
+              >
+                主机配置中心
               </GlassDropdownMenuItem>
-              <GlassDropdownMenuItem onSelect={() => onViewLogs(host.id)}>
-                查看 SSH 登录日志
-              </GlassDropdownMenuItem>
+              <GlassDropdownMenuSeparator />
               <GlassDropdownMenuItem onSelect={() => onEditProxy(host)}>
                 主机代理设置
               </GlassDropdownMenuItem>
               <GlassDropdownMenuItem onSelect={() => onEdit(host)}>
-                编辑主机配置
+                编辑连接凭证
               </GlassDropdownMenuItem>
               <GlassDropdownMenuSeparator />
               <GlassDropdownMenuItem

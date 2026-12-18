@@ -16,7 +16,9 @@ import type {
 
 type HostSessionLogsModalProps = {
   host: SshHostPublic | null;
-  onClose: () => void;
+  onClose?: () => void;
+  /** 嵌入主机配置弹窗时直接渲染内容区，不套外层弹窗 */
+  embedded?: boolean;
 };
 
 const CATEGORY_LABELS: Record<SshActivityCategory, string> = {
@@ -149,7 +151,11 @@ function statusBadgeMeta(status: SshActivityStatus): { label: string; cls: strin
   }
 }
 
-export function HostSessionLogsModal({ host, onClose }: HostSessionLogsModalProps) {
+export function HostSessionLogsModal({
+  host,
+  onClose,
+  embedded = false,
+}: HostSessionLogsModalProps) {
   const [items, setItems] = useState<SshActivitySummary[]>([]);
   const [total, setTotal] = useState(0);
   const [activeCount, setActiveCount] = useState(0);
@@ -347,238 +353,244 @@ export function HostSessionLogsModal({ host, onClose }: HostSessionLogsModalProp
     }
   }
 
+  const content = (
+    <div className="flex flex-col gap-3">
+      {/* 顶部筛选工具栏 */}
+      <div className="flex flex-wrap items-center justify-between gap-2.5">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => setOnlyActive((v) => !v)}
+            className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-medium transition ${
+              onlyActive
+                ? "bg-emerald-500 text-white"
+                : "bg-slate-100/85 text-slate-700 hover:bg-slate-200/80 dark:bg-white/10 dark:text-slate-200"
+            }`}
+          >
+            <span
+              className={`size-1.5 rounded-full ${
+                onlyActive ? "bg-white" : "bg-emerald-500 animate-pulse"
+              }`}
+            />
+            仅看活跃 ({activeCount})
+          </button>
+
+          {FILTER_TABS.map((tab) => {
+            const active = category === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setCategory(tab.id)}
+                className={`rounded-full px-2.5 py-1 text-[11px] font-medium transition ${
+                  active
+                    ? "bg-sky-600 text-white"
+                    : "bg-slate-100/85 text-slate-700 hover:bg-slate-200/80 dark:bg-white/10 dark:text-slate-200"
+                }`}
+              >
+                {tab.label}
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="flex items-center gap-2">
+          <div className="w-44">
+            <GlassInput
+              type="text"
+              size="sm"
+              className="w-full! min-w-0 text-xs"
+              placeholder="搜索原因、软件包或命令…"
+              value={search}
+              onValueChange={setSearch}
+              clearable={false}
+            />
+          </div>
+          <GlassButton size="sm" onClick={() => void fetchList()} disabled={loading}>
+            {loading ? "刷新中…" : "刷新"}
+          </GlassButton>
+          <GlassButton size="sm" onClick={() => void handleClearHistory()} disabled={clearing}>
+            清空历史
+          </GlassButton>
+        </div>
+      </div>
+
+      {/* 双栏主体：左侧会话列表 + 右侧只读实时往来查看器 */}
+      <div className="grid grid-cols-1 gap-3 lg:grid-cols-12">
+        <div className="flex h-[54vh] flex-col gap-1.5 overflow-y-auto rounded-2xl border border-black/8 bg-slate-100/60 p-2 lg:col-span-5 dark:border-white/10 dark:bg-white/[0.03]">
+          {items.length === 0 ? (
+            <div className="flex flex-1 items-center justify-center p-6 text-center text-xs opacity-60">
+              {loading ? "正在加载会话记录…" : "暂无符合条件的 SSH 会话记录"}
+            </div>
+          ) : (
+            items.map((item) => {
+              const selected = item.id === selectedId;
+              const badge = statusBadgeMeta(item.status);
+              const metaPills = buildMetadataPills(item);
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setSelectedId(item.id)}
+                  className={`flex flex-col gap-1.5 rounded-xl border p-2.5 text-left transition ${
+                    selected
+                      ? "border-sky-500/50 bg-sky-500/12"
+                      : "border-transparent bg-white/70 hover:bg-white dark:bg-white/[0.04] dark:hover:bg-white/[0.08]"
+                  }`}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex min-w-0 flex-wrap items-center gap-1">
+                      {item.status === "active" ? (
+                        <span className="size-2 shrink-0 animate-pulse rounded-full bg-emerald-500" />
+                      ) : null}
+                      <span className="rounded-md bg-black/[0.06] px-1.5 py-0.5 text-[10px] font-medium dark:bg-white/10">
+                        {CATEGORY_LABELS[item.category] ?? item.category}
+                      </span>
+                      {metaPills.map((pill) => (
+                        <span
+                          key={`${pill.label}-${pill.cls}`}
+                          title={pill.title}
+                          className={`max-w-[120px] truncate rounded-md px-1.5 py-0.5 text-[10px] font-medium ${pill.cls}`}
+                        >
+                          {pill.label}
+                        </span>
+                      ))}
+                    </div>
+                    <span
+                      className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-medium ${badge.cls}`}
+                    >
+                      {badge.label}
+                    </span>
+                  </div>
+
+                  <div className="line-clamp-2 text-xs font-medium leading-snug">{item.reason}</div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 font-mono text-[10px] opacity-60">
+                    <span>{formatTime(item.startedAt)}</span>
+                    <span>
+                      {formatDuration(item.durationMs)} · {formatBytes(item.transcriptBytes)}
+                    </span>
+                  </div>
+                </button>
+              );
+            })
+          )}
+        </div>
+
+        {/* 右侧：只读实时查看 / 历史回放 */}
+        <div className="flex h-[54vh] flex-col overflow-hidden rounded-2xl border border-black/10 bg-[#0b1020] text-slate-100 lg:col-span-7 dark:border-white/12">
+          {detail ? (
+            <>
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 bg-white/[0.03] px-3.5 py-2.5">
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="truncate text-xs font-semibold text-white">
+                      {detail.reason}
+                    </span>
+                    {liveConnected ? (
+                      <GlassBadge tint={0.78} className="bg-emerald-500 text-white">
+                        LIVE · 只读实时流
+                      </GlassBadge>
+                    ) : (
+                      <span className="rounded-full bg-white/10 px-2 py-0.5 text-[10px] text-slate-300">
+                        只读回放
+                      </span>
+                    )}
+                  </div>
+                  <div className="mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-1 font-mono text-[10px] text-slate-400">
+                    <span>模块: {CATEGORY_LABELS[detail.category] ?? detail.category}</span>
+                    <span>性质: {detail.kind === "task" ? "任务" : "持久会话"}</span>
+                    <span>开始: {formatTime(detail.startedAt)}</span>
+                    {detail.exitCode !== undefined && detail.exitCode !== null ? (
+                      <span>exit={detail.exitCode}</span>
+                    ) : null}
+                    {detail.metadata?.adapter ? (
+                      <span className="text-indigo-300">适配器: {detail.metadata.adapter}</span>
+                    ) : null}
+                    {detail.metadata?.packageName ? (
+                      <span className="text-sky-300">软件包: {detail.metadata.packageName}</span>
+                    ) : null}
+                    {detail.metadata?.filePath ? (
+                      <span className="truncate text-cyan-300">
+                        路径: {detail.metadata.filePath}
+                      </span>
+                    ) : null}
+                    {detail.proxyUrl ? (
+                      <span className="text-violet-300">代理: {detail.proxyUrl}</span>
+                    ) : (
+                      <span>代理: 未启用</span>
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {detail.status === "active" && detail.cancellable ? (
+                    <button
+                      type="button"
+                      disabled={cancellingId === detail.id}
+                      onClick={() => void handleCancelActivity(detail)}
+                      className="rounded-lg bg-rose-600/90 px-2.5 py-1 text-[11px] font-medium text-white transition hover:bg-rose-500 disabled:opacity-50"
+                    >
+                      {cancellingId === detail.id
+                        ? "终止中…"
+                        : detail.kind === "task"
+                          ? "强制终止任务"
+                          : "断开会话"}
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    onClick={() => setAutoFollow((v) => !v)}
+                    className={`rounded-lg px-2 py-1 text-[11px] transition ${
+                      autoFollow
+                        ? "bg-sky-500/25 text-sky-200"
+                        : "bg-white/10 text-slate-300 hover:bg-white/15"
+                    }`}
+                  >
+                    {autoFollow ? "自动滚底: 开" : "自动滚底: 关"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyTranscript()}
+                    className="rounded-lg bg-white/10 px-2 py-1 text-[11px] text-slate-200 transition hover:bg-white/15"
+                  >
+                    {copied ? "已复制" : "复制"}
+                  </button>
+                </div>
+              </div>
+
+              <pre
+                ref={logBoxRef}
+                className="flex-1 overflow-auto p-3.5 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-all text-slate-200 select-text"
+              >
+                {transcript || "(暂无往来输出内容)"}
+              </pre>
+            </>
+          ) : (
+            <div className="flex flex-1 items-center justify-center p-6 text-xs text-slate-400">
+              从左侧选择一条 SSH 会话，即可实时只读查看或回放完整信息来往。
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+
+  if (embedded) {
+    return content;
+  }
+
   return (
     <DraggableGlassDialog
       open={Boolean(host)}
       onOpenChange={(next) => {
-        if (!next) onClose();
+        if (!next) onClose?.();
       }}
       title={`SSH 会话日志与实时查看 · ${host.name}`}
       subtitle={`${host.username}@${host.host}:${host.port} · 共 ${total} 条记录，当前活跃 ${activeCount} 个会话`}
       widthClassName="w-[min(96vw,72rem)]"
     >
-      <div className="flex flex-col gap-3">
-        {/* 顶部筛选工具栏 */}
-        <div className="flex flex-wrap items-center justify-between gap-2.5">
-          <div className="flex flex-wrap items-center gap-1.5">
-            <button
-              type="button"
-              onClick={() => setOnlyActive((v) => !v)}
-              className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-medium transition ${
-                onlyActive
-                  ? "bg-emerald-500 text-white"
-                  : "bg-slate-100/85 text-slate-700 hover:bg-slate-200/80 dark:bg-white/10 dark:text-slate-200"
-              }`}
-            >
-              <span
-                className={`size-1.5 rounded-full ${
-                  onlyActive ? "bg-white" : "bg-emerald-500 animate-pulse"
-                }`}
-              />
-              仅看活跃 ({activeCount})
-            </button>
-
-            {FILTER_TABS.map((tab) => {
-              const active = category === tab.id;
-              return (
-                <button
-                  key={tab.id}
-                  type="button"
-                  onClick={() => setCategory(tab.id)}
-                  className={`rounded-full px-2.5 py-1 text-[11px] font-medium transition ${
-                    active
-                      ? "bg-sky-600 text-white"
-                      : "bg-slate-100/85 text-slate-700 hover:bg-slate-200/80 dark:bg-white/10 dark:text-slate-200"
-                  }`}
-                >
-                  {tab.label}
-                </button>
-              );
-            })}
-          </div>
-
-          <div className="flex items-center gap-2">
-            <div className="w-44">
-              <GlassInput
-                type="text"
-                size="sm"
-                className="w-full! min-w-0 text-xs"
-                placeholder="搜索原因、软件包或命令…"
-                value={search}
-                onValueChange={setSearch}
-                clearable={false}
-              />
-            </div>
-            <GlassButton size="sm" onClick={() => void fetchList()} disabled={loading}>
-              {loading ? "刷新中…" : "刷新"}
-            </GlassButton>
-            <GlassButton size="sm" onClick={() => void handleClearHistory()} disabled={clearing}>
-              清空历史
-            </GlassButton>
-          </div>
-        </div>
-
-        {/* 双栏主体：左侧会话列表 + 右侧只读实时往来查看器 */}
-        <div className="grid grid-cols-1 gap-3 lg:grid-cols-12">
-          <div className="flex h-[54vh] flex-col gap-1.5 overflow-y-auto rounded-2xl border border-black/8 bg-slate-100/60 p-2 lg:col-span-5 dark:border-white/10 dark:bg-white/[0.03]">
-            {items.length === 0 ? (
-              <div className="flex flex-1 items-center justify-center p-6 text-center text-xs opacity-60">
-                {loading ? "正在加载会话记录…" : "暂无符合条件的 SSH 会话记录"}
-              </div>
-            ) : (
-              items.map((item) => {
-                const selected = item.id === selectedId;
-                const badge = statusBadgeMeta(item.status);
-                const metaPills = buildMetadataPills(item);
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => setSelectedId(item.id)}
-                    className={`flex flex-col gap-1.5 rounded-xl border p-2.5 text-left transition ${
-                      selected
-                        ? "border-sky-500/50 bg-sky-500/12"
-                        : "border-transparent bg-white/70 hover:bg-white dark:bg-white/[0.04] dark:hover:bg-white/[0.08]"
-                    }`}
-                  >
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="flex min-w-0 flex-wrap items-center gap-1">
-                        {item.status === "active" ? (
-                          <span className="size-2 shrink-0 animate-pulse rounded-full bg-emerald-500" />
-                        ) : null}
-                        <span className="rounded-md bg-black/[0.06] px-1.5 py-0.5 text-[10px] font-medium dark:bg-white/10">
-                          {CATEGORY_LABELS[item.category] ?? item.category}
-                        </span>
-                        {metaPills.map((pill) => (
-                          <span
-                            key={`${pill.label}-${pill.cls}`}
-                            title={pill.title}
-                            className={`max-w-[120px] truncate rounded-md px-1.5 py-0.5 text-[10px] font-medium ${pill.cls}`}
-                          >
-                            {pill.label}
-                          </span>
-                        ))}
-                      </div>
-                      <span
-                        className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-medium ${badge.cls}`}
-                      >
-                        {badge.label}
-                      </span>
-                    </div>
-
-                    <div className="line-clamp-2 text-xs font-medium leading-snug">
-                      {item.reason}
-                    </div>
-
-                    <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 font-mono text-[10px] opacity-60">
-                      <span>{formatTime(item.startedAt)}</span>
-                      <span>
-                        {formatDuration(item.durationMs)} · {formatBytes(item.transcriptBytes)}
-                      </span>
-                    </div>
-                  </button>
-                );
-              })
-            )}
-          </div>
-
-          {/* 右侧：只读实时查看 / 历史回放 */}
-          <div className="flex h-[54vh] flex-col overflow-hidden rounded-2xl border border-black/10 bg-[#0b1020] text-slate-100 lg:col-span-7 dark:border-white/12">
-            {detail ? (
-              <>
-                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 bg-white/[0.03] px-3.5 py-2.5">
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="truncate text-xs font-semibold text-white">
-                        {detail.reason}
-                      </span>
-                      {liveConnected ? (
-                        <GlassBadge tint={0.78} className="bg-emerald-500 text-white">
-                          LIVE · 只读实时流
-                        </GlassBadge>
-                      ) : (
-                        <span className="rounded-full bg-white/10 px-2 py-0.5 text-[10px] text-slate-300">
-                          只读回放
-                        </span>
-                      )}
-                    </div>
-                    <div className="mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-1 font-mono text-[10px] text-slate-400">
-                      <span>模块: {CATEGORY_LABELS[detail.category] ?? detail.category}</span>
-                      <span>性质: {detail.kind === "task" ? "任务" : "持久会话"}</span>
-                      <span>开始: {formatTime(detail.startedAt)}</span>
-                      {detail.exitCode !== undefined && detail.exitCode !== null ? (
-                        <span>exit={detail.exitCode}</span>
-                      ) : null}
-                      {detail.metadata?.adapter ? (
-                        <span className="text-indigo-300">适配器: {detail.metadata.adapter}</span>
-                      ) : null}
-                      {detail.metadata?.packageName ? (
-                        <span className="text-sky-300">软件包: {detail.metadata.packageName}</span>
-                      ) : null}
-                      {detail.metadata?.filePath ? (
-                        <span className="truncate text-cyan-300">
-                          路径: {detail.metadata.filePath}
-                        </span>
-                      ) : null}
-                      {detail.proxyUrl ? (
-                        <span className="text-violet-300">代理: {detail.proxyUrl}</span>
-                      ) : (
-                        <span>代理: 未启用</span>
-                      )}
-                    </div>
-                  </div>
-
-                  <div className="flex shrink-0 items-center gap-1.5">
-                    {detail.status === "active" && detail.cancellable ? (
-                      <button
-                        type="button"
-                        disabled={cancellingId === detail.id}
-                        onClick={() => void handleCancelActivity(detail)}
-                        className="rounded-lg bg-rose-600/90 px-2.5 py-1 text-[11px] font-medium text-white transition hover:bg-rose-500 disabled:opacity-50"
-                      >
-                        {cancellingId === detail.id
-                          ? "终止中…"
-                          : detail.kind === "task"
-                            ? "强制终止任务"
-                            : "断开会话"}
-                      </button>
-                    ) : null}
-                    <button
-                      type="button"
-                      onClick={() => setAutoFollow((v) => !v)}
-                      className={`rounded-lg px-2 py-1 text-[11px] transition ${
-                        autoFollow
-                          ? "bg-sky-500/25 text-sky-200"
-                          : "bg-white/10 text-slate-300 hover:bg-white/15"
-                      }`}
-                    >
-                      {autoFollow ? "自动滚底: 开" : "自动滚底: 关"}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void handleCopyTranscript()}
-                      className="rounded-lg bg-white/10 px-2 py-1 text-[11px] text-slate-200 transition hover:bg-white/15"
-                    >
-                      {copied ? "已复制" : "复制"}
-                    </button>
-                  </div>
-                </div>
-
-                <pre
-                  ref={logBoxRef}
-                  className="flex-1 overflow-auto p-3.5 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-all text-slate-200 select-text"
-                >
-                  {transcript || "(暂无往来输出内容)"}
-                </pre>
-              </>
-            ) : (
-              <div className="flex flex-1 items-center justify-center p-6 text-xs text-slate-400">
-                从左侧选择一条 SSH 会话，即可实时只读查看或回放完整信息来往。
-              </div>
-            )}
-          </div>
-        </div>
-      </div>
+      {content}
     </DraggableGlassDialog>
   );
 }
