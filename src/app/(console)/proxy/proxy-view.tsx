@@ -3,10 +3,11 @@
 import { GlassButton, GlassCard, GlassTabs } from "@home-network/liquid-glass";
 import { Checkbox as GlassCheckbox } from "@home-network/liquid-glass/controls/Checkbox";
 import { GlassInput } from "@home-network/liquid-glass/glass-input";
+import { GlassSelect } from "@home-network/liquid-glass/glass-select";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import type { DeployJobState } from "@/lib/deploy/deploy-job-manager";
-
+import type { DeployHistoryEntry } from "@/lib/deploy/history-types";
 import type {
   ProxyDnsEnhancedMode,
   ProxyGlobalConfig,
@@ -14,12 +15,13 @@ import type {
   ProxyRunMode,
   ProxySubscriptionProvider,
   ProxyTunStack,
-  ProxyUiChoice,
   TransparentProxyWorkspaceState,
 } from "@/lib/proxy/types";
 import type { SshHostPublic } from "@/lib/ssh/types";
 
 import { ConfigDiffDialog } from "../components/config-diff-dialog";
+import { ConfigPreviewDialog } from "../components/config-preview-dialog";
+import { DeployHistoryDialog } from "../components/deploy-history-dialog";
 import { DraggableGlassDialog } from "../components/draggable-glass-dialog";
 import { useTerminalDesktop } from "../terminal-desktop-context";
 
@@ -68,6 +70,7 @@ export function ProxyView() {
 
   // YAML 预览弹窗
   const [previewYamlOpen, setPreviewYamlOpen] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
   const [deployDiffOpen, setDeployDiffOpen] = useState(false);
 
   const { openServicePreview, launchPackageTask, taskWindows } = useTerminalDesktop();
@@ -382,10 +385,8 @@ export function ProxyView() {
   const openVisualPanel = (host: SshHostPublic) => {
     const port = draft?.externalControllerPort ?? state?.config.externalControllerPort ?? 9090;
     const secret = draft?.secret ?? state?.config.secret ?? "";
-    const uiLabel =
-      (draft?.uiChoice ?? state?.config.uiChoice) === "metacubexd" ? "MetaCubeXD" : "Zashboard";
     openServicePreview({
-      title: `Mihomo 可视化面板 (${uiLabel}) · ${host.name}`,
+      title: `Mihomo 可视化面板 (Zashboard) · ${host.name}`,
       subtitle: secret
         ? `Node 后端 SSH 隧道同域转发 · 127.0.0.1:${port}/ui/ · Secret: ${secret}`
         : `Node 后端 SSH 隧道同域转发 · 127.0.0.1:${port}/ui/`,
@@ -499,7 +500,26 @@ export function ProxyView() {
 
         <div className="flex flex-wrap items-center gap-2">
           <GlassButton size="sm" onClick={() => setPreviewYamlOpen(true)}>
-            预览 YAML
+            预览配置
+          </GlassButton>
+          <GlassButton size="sm" onClick={() => setHistoryOpen(true)}>
+            {state?.lastDeploy ? (
+              <span
+                className={`inline-block size-1.5 rounded-full ${
+                  state.lastDeploy.overallOk ? "bg-emerald-500" : "bg-rose-500"
+                }`}
+              />
+            ) : null}
+            下发记录
+          </GlassButton>
+          <GlassButton
+            size="sm"
+            material={configDirty ? "tinted" : "clear"}
+            className={configDirty ? "bg-sky-600 text-white" : undefined}
+            disabled={savingConfig || !configDirty}
+            onClick={() => void handleSaveConfig()}
+          >
+            {savingConfig ? "保存中…" : configDirty ? "保存配置" : "已保存"}
           </GlassButton>
           <GlassButton
             size="sm"
@@ -508,7 +528,7 @@ export function ProxyView() {
             disabled={busy || selectedHostIds.length === 0}
             onClick={() => void handleDeployAll()}
           >
-            {isDeployRunning ? "正在下发…" : `一键下发 (${selectedHostIds.length} 节点)`}
+            {isDeployRunning ? "正在下发…" : `下发配置 (${selectedHostIds.length} 节点)`}
           </GlassButton>
         </div>
       </div>
@@ -581,7 +601,7 @@ export function ProxyView() {
             </div>
 
             {hosts.length === 0 ? (
-              <p className="text-xs opacity-60">尚未添加 SSH 主机，请先前往「SSH 主机管理」。</p>
+              <p className="text-xs opacity-60">尚未添加主机，请先前往「主机管理」。</p>
             ) : (
               <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
                 {hosts.map((host) => {
@@ -800,35 +820,25 @@ export function ProxyView() {
                     配置运行模式、TUN 虚拟网卡栈、内置 DNS 解析及可视化控制面板端口与密钥。
                   </p>
                 </div>
-                <GlassButton
-                  size="sm"
-                  material="tinted"
-                  className="bg-sky-600 text-white"
-                  disabled={savingConfig || !configDirty}
-                  onClick={() => void handleSaveConfig()}
-                >
-                  {savingConfig ? "保存中…" : "保存配置"}
-                </GlassButton>
               </div>
 
               {/* 基础参数 */}
               <div className="space-y-3 rounded-2xl border border-slate-900/10 bg-white/45 p-4 dark:border-white/10 dark:bg-white/[0.03]">
                 <h3 className="text-xs font-semibold opacity-75">基础运行参数</h3>
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-                  <div className="flex min-w-0 flex-col gap-1.5">
-                    <span className="text-xs opacity-65">代理模式</span>
-                    <GlassTabs
-                      aria-label="代理模式"
-                      size="sm"
-                      value={draft.mode}
-                      onValueChange={(v) => updateDraft({ mode: v as ProxyRunMode })}
-                      options={[
-                        { value: "rule", label: "规则分流" },
-                        { value: "global", label: "全局" },
-                        { value: "direct", label: "直连" },
-                      ]}
-                    />
-                  </div>
+                  <GlassSelect
+                    label="代理模式"
+                    className="w-full gap-1! [&>*:first-child]:text-xs! [&>*:first-child]:font-normal! [&>*:first-child]:opacity-65! [&>button]:h-8! [&>button]:pr-3! [&>button]:pl-3.5! [&>button]:text-xs!"
+                    value={draft.mode}
+                    onValueChange={(v) => {
+                      if (v) updateDraft({ mode: v as ProxyRunMode });
+                    }}
+                    options={[
+                      { value: "rule", label: "规则分流" },
+                      { value: "global", label: "全局" },
+                      { value: "direct", label: "直连" },
+                    ]}
+                  />
                   <div className="flex min-w-0 flex-col gap-1">
                     <span className="text-xs opacity-65">混合代理端口 (HTTP/SOCKS5)</span>
                     <GlassInput
@@ -839,20 +849,19 @@ export function ProxyView() {
                       onValueChange={(v) => updateDraft({ mixedPort: Number(v) || 7890 })}
                     />
                   </div>
-                  <div className="flex min-w-0 flex-col gap-1.5">
-                    <span className="text-xs opacity-65">日志级别</span>
-                    <GlassTabs
-                      aria-label="日志级别"
-                      size="sm"
-                      value={draft.logLevel}
-                      onValueChange={(v) => updateDraft({ logLevel: v as ProxyLogLevel })}
-                      options={[
-                        { value: "info", label: "Info" },
-                        { value: "warning", label: "Warn" },
-                        { value: "error", label: "Error" },
-                      ]}
-                    />
-                  </div>
+                  <GlassSelect
+                    label="日志级别"
+                    className="w-full gap-1! [&>*:first-child]:text-xs! [&>*:first-child]:font-normal! [&>*:first-child]:opacity-65! [&>button]:h-8! [&>button]:pr-3! [&>button]:pl-3.5! [&>button]:text-xs!"
+                    value={draft.logLevel}
+                    onValueChange={(v) => {
+                      if (v) updateDraft({ logLevel: v as ProxyLogLevel });
+                    }}
+                    options={[
+                      { value: "info", label: "Info" },
+                      { value: "warning", label: "Warn" },
+                      { value: "error", label: "Error" },
+                    ]}
+                  />
                 </div>
                 <div className="flex flex-wrap items-center gap-5 pt-1">
                   <GlassCheckbox
@@ -882,20 +891,19 @@ export function ProxyView() {
                   />
                 </div>
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                  <div className="flex min-w-0 flex-col gap-1.5">
-                    <span className="text-xs opacity-65">网络协议栈 (Stack)</span>
-                    <GlassTabs
-                      aria-label="TUN 协议栈"
-                      size="sm"
-                      value={draft.tunStack}
-                      onValueChange={(v) => updateDraft({ tunStack: v as ProxyTunStack })}
-                      options={[
-                        { value: "mixed", label: "Mixed（推荐）" },
-                        { value: "system", label: "System" },
-                        { value: "gvisor", label: "gVisor" },
-                      ]}
-                    />
-                  </div>
+                  <GlassSelect
+                    label="网络协议栈 (Stack)"
+                    className="w-full gap-1! [&>*:first-child]:text-xs! [&>*:first-child]:font-normal! [&>*:first-child]:opacity-65! [&>button]:h-8! [&>button]:pr-3! [&>button]:pl-3.5! [&>button]:text-xs!"
+                    value={draft.tunStack}
+                    onValueChange={(v) => {
+                      if (v) updateDraft({ tunStack: v as ProxyTunStack });
+                    }}
+                    options={[
+                      { value: "mixed", label: "Mixed（推荐）" },
+                      { value: "system", label: "System" },
+                      { value: "gvisor", label: "gVisor" },
+                    ]}
+                  />
                   <div className="flex min-w-0 flex-col gap-1">
                     <span className="text-xs opacity-65">TUN 虚拟网卡名称</span>
                     <GlassInput
@@ -952,21 +960,18 @@ export function ProxyView() {
                       onValueChange={(v) => updateDraft({ dnsListenPort: Number(v) || 53 })}
                     />
                   </div>
-                  <div className="flex min-w-0 flex-col gap-1.5">
-                    <span className="text-xs opacity-65">DNS 增强模式</span>
-                    <GlassTabs
-                      aria-label="DNS 增强模式"
-                      size="sm"
-                      value={draft.dnsEnhancedMode}
-                      onValueChange={(v) =>
-                        updateDraft({ dnsEnhancedMode: v as ProxyDnsEnhancedMode })
-                      }
-                      options={[
-                        { value: "fake-ip", label: "Fake-IP（推荐）" },
-                        { value: "redir-host", label: "Redir-Host" },
-                      ]}
-                    />
-                  </div>
+                  <GlassSelect
+                    label="DNS 增强模式"
+                    className="w-full gap-1! [&>*:first-child]:text-xs! [&>*:first-child]:font-normal! [&>*:first-child]:opacity-65! [&>button]:h-8! [&>button]:pr-3! [&>button]:pl-3.5! [&>button]:text-xs!"
+                    value={draft.dnsEnhancedMode}
+                    onValueChange={(v) => {
+                      if (v) updateDraft({ dnsEnhancedMode: v as ProxyDnsEnhancedMode });
+                    }}
+                    options={[
+                      { value: "fake-ip", label: "Fake-IP（推荐）" },
+                      { value: "redir-host", label: "Redir-Host" },
+                    ]}
+                  />
                   <div className="flex min-w-0 flex-col gap-1">
                     <span className="text-xs opacity-65">Fake-IP 网段</span>
                     <GlassInput
@@ -1009,22 +1014,9 @@ export function ProxyView() {
               {/* 可视化控制面板 & External Controller */}
               <div className="space-y-3 rounded-2xl border border-slate-900/10 bg-white/45 p-4 dark:border-white/10 dark:bg-white/[0.03]">
                 <h3 className="text-xs font-semibold opacity-75">
-                  可视化控制面板 (External Controller)
+                  可视化控制面板 · Zashboard (External Controller)
                 </h3>
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
-                  <div className="flex min-w-0 flex-col gap-1.5">
-                    <span className="text-xs opacity-65">内置面板版本</span>
-                    <GlassTabs
-                      aria-label="面板版本"
-                      size="sm"
-                      value={draft.uiChoice}
-                      onValueChange={(v) => updateDraft({ uiChoice: v as ProxyUiChoice })}
-                      options={[
-                        { value: "zashboard", label: "Zashboard（推荐）" },
-                        { value: "metacubexd", label: "MetaCubeXD" },
-                      ]}
-                    />
-                  </div>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                   <div className="flex min-w-0 flex-col gap-1">
                     <span className="text-xs opacity-65">控制器监听地址</span>
                     <GlassInput
@@ -1119,48 +1111,6 @@ export function ProxyView() {
               </div>
             </GlassCard>
           ) : null}
-
-          {/* 最近一次安装 / 下发执行结果 */}
-          {state?.lastDeploy ? (
-            <GlassCard className="flex flex-col gap-3 p-5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <h2 className="text-sm font-semibold">最近一次节点执行结果</h2>
-                <span
-                  className={`rounded-full px-2.5 py-0.5 text-xs font-medium ${
-                    state.lastDeploy.overallOk
-                      ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
-                      : "bg-rose-500/15 text-rose-700 dark:text-rose-300"
-                  }`}
-                >
-                  {state.lastDeploy.overallOk ? "全部节点成功" : "部分节点失败"}
-                </span>
-              </div>
-              <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-                {state.lastDeploy.results.map((r) => (
-                  <div
-                    key={r.hostId}
-                    className="rounded-2xl border border-slate-900/10 bg-white/50 p-3.5 dark:border-white/10 dark:bg-white/[0.03]"
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-semibold">{r.hostName}</span>
-                      <span
-                        className={`text-[11px] font-medium ${
-                          r.ok
-                            ? "text-emerald-600 dark:text-emerald-300"
-                            : "text-rose-600 dark:text-rose-300"
-                        }`}
-                      >
-                        {r.ok ? "成功" : r.error || "失败"}
-                      </span>
-                    </div>
-                    <pre className="mt-2 max-h-36 overflow-auto rounded-xl bg-slate-950/88 p-2.5 font-mono text-[11px] leading-relaxed text-slate-200">
-                      {r.log}
-                    </pre>
-                  </div>
-                ))}
-              </div>
-            </GlassCard>
-          ) : null}
         </>
       )}
 
@@ -1236,19 +1186,54 @@ export function ProxyView() {
         </div>
       </DraggableGlassDialog>
 
-      {/* YAML 配置预览弹窗 */}
-      <DraggableGlassDialog
+      {/* 统一预览配置弹窗 */}
+      <ConfigPreviewDialog
         open={previewYamlOpen}
         onOpenChange={setPreviewYamlOpen}
-        title="Mihomo 配置预览 (/etc/mihomo/config.yaml)"
-        subtitle="下发前可检查生成的完整透明代理配置"
-        widthClassName="w-[min(92vw,46rem)]"
-        bodyClassName="px-5 py-4"
-      >
-        <pre className="max-h-[28rem] overflow-auto rounded-2xl border border-slate-900/10 bg-slate-950/90 p-4 font-mono text-[11.5px] leading-relaxed text-slate-200 dark:border-white/10">
-          {configYaml}
-        </pre>
-      </DraggableGlassDialog>
+        title="预览配置 · Mihomo 透明代理"
+        subtitle="下发前可检查生成的完整透明代理 YAML 配置"
+        files={[
+          {
+            id: "mihomo-config.yaml",
+            label: "Mihomo 主配置",
+            path: "/etc/mihomo/config.yaml",
+            language: "yaml",
+            content: configYaml,
+          },
+        ]}
+      />
+
+      {/* 统一配置下发记录弹窗 */}
+      <DeployHistoryDialog
+        open={historyOpen}
+        onOpenChange={setHistoryOpen}
+        title="配置下发记录 · 透明代理"
+        history={
+          state?.deployHistory && state.deployHistory.length > 0
+            ? state.deployHistory
+            : state?.lastDeploy
+              ? [
+                  {
+                    id: "legacy-proxy-last",
+                    module: "proxy",
+                    deployedAt: state.lastDeploy.deployedAt,
+                    overallOk: state.lastDeploy.overallOk,
+                    summary: state.lastDeploy.overallOk
+                      ? "最近一次透明代理配置下发成功"
+                      : "最近一次透明代理配置部分节点失败",
+                    nodeResults: state.lastDeploy.results.map((r) => ({
+                      hostId: r.hostId,
+                      hostName: r.hostName,
+                      ok: r.ok,
+                      stdout: r.log,
+                      error: r.error,
+                    })),
+                    files: [],
+                  } satisfies DeployHistoryEntry,
+                ]
+              : []
+        }
+      />
 
       {/* 下发前配置差分比对弹窗 */}
       <ConfigDiffDialog

@@ -163,7 +163,7 @@ describe("proxy / store persistence", () => {
 
   it("persists target hosts, config updates, and subscriptions", () => {
     setProxyTargetHosts(["host-a", "host-b"]);
-    updateProxyGlobalConfig({ mode: "global", uiChoice: "metacubexd" });
+    updateProxyGlobalConfig({ mode: "global", logLevel: "warning" });
     const afterSub = upsertProxySubscription({
       name: "节点一",
       url: "https://example.com/sub",
@@ -171,7 +171,8 @@ describe("proxy / store persistence", () => {
 
     expect(afterSub.targetHostIds).toEqual(["host-a", "host-b"]);
     expect(afterSub.config.mode).toBe("global");
-    expect(afterSub.config.uiChoice).toBe("metacubexd");
+    expect(afterSub.config.logLevel).toBe("warning");
+    expect(afterSub.config.uiChoice).toBe("zashboard");
     expect(afterSub.subscriptions).toHaveLength(1);
 
     const subId = afterSub.subscriptions[0].id;

@@ -1,3 +1,5 @@
+import type { DeployHistoryEntry } from "../deploy/history-types";
+
 export type ProxyServiceConfig = {
   id: string;
   name: string;
@@ -155,6 +157,8 @@ export type ServicesWorkspaceState = {
     overallOk: boolean;
     results: ServiceNodeDeployResult[];
   };
+  /** 历次 Nginx 配置下发归档记录 */
+  deployHistory?: DeployHistoryEntry[];
   lastCollect?: ServiceLogCollectSummary;
   updatedAt: string;
 };
@@ -195,17 +199,32 @@ export type StreamAccessLogEntry = {
   upstreamAddr: string;
 };
 
+export type TrafficStatusGroupFilter = "all" | "2xx" | "3xx" | "4xx" | "5xx";
+export type TrafficSortBy = "ts" | "latency" | "bytes";
+export type TrafficSortDir = "asc" | "desc";
+
 export type TrafficStatsQuery = {
   serviceId?: string;
   hostId?: string;
   rangeHours?: number;
   kind?: "http" | "stream";
   search?: string;
+  statusGroup?: TrafficStatusGroupFilter;
+  sortBy?: TrafficSortBy;
+  sortDir?: TrafficSortDir;
+  page?: number;
+  pageSize?: number;
   limit?: number;
 };
 
 export type TrafficStatsResponse = {
   rangeHours: number;
+  pagination: {
+    page: number;
+    pageSize: number;
+    totalHttp: number;
+    totalStream: number;
+  };
   summary: {
     totalRequests: number;
     errorRequests: number;
@@ -219,6 +238,7 @@ export type TrafficStatsResponse = {
     requests: number;
     errors: number;
     bytes: number;
+    avgLatencyMs: number;
   }>;
   statusBreakdown: Array<{ group: string; count: number }>;
   topServices: Array<{

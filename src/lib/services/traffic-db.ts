@@ -444,7 +444,14 @@ export function queryTrafficStats(query: TrafficStatsQuery = {}): TrafficStatsRe
   const db = getDb();
   const rangeHours = Math.max(1, Math.min(24 * 90, Number(query.rangeHours) || 24));
   const sinceTs = Date.now() - rangeHours * 3600 * 1000;
-  const limit = Math.max(10, Math.min(200, Number(query.limit) || 60));
+  const pageSize = Math.max(10, Math.min(100, Number(query.pageSize ?? query.limit) || 20));
+  const page = Math.max(1, Math.floor(Number(query.page) || 1));
+  const offset = (page - 1) * pageSize;
+  const sortDir = query.sortDir === "asc" ? "ASC" : "DESC";
+  const httpOrderCol =
+    query.sortBy === "latency" ? "request_time_ms" : query.sortBy === "bytes" ? "bytes_sent" : "ts";
+  const streamOrderCol =
+    query.sortBy === "latency" ? "session_time_ms" : query.sortBy === "bytes" ? "bytes_sent" : "ts";
 
   const httpWhere: string[] = ["ts >= ?"];
   const httpParams: SQLInputValue[] = [sinceTs];
@@ -509,7 +516,8 @@ export function queryTrafficStats(query: TrafficStatsQuery = {}): TrafficStatsRe
         (ts / ?) * ? AS bucket_ts,
         COUNT(*) AS requests,
         SUM(CASE WHEN status >= 400 THEN 1 ELSE 0 END) AS errors,
-        COALESCE(SUM(bytes_sent + request_length), 0) AS bytes
+        COALESCE(SUM(bytes_sent + request_length), 0) AS bytes,
+        COALESCE(AVG(request_time_ms), 0) AS avg_latency_ms
       FROM http_access_logs
       WHERE ${httpWhereSql}
       GROUP BY bucket_ts
@@ -528,6 +536,7 @@ export function queryTrafficStats(query: TrafficStatsQuery = {}): TrafficStatsRe
       requests: Number(r.requests ?? 0),
       errors: Number(r.errors ?? 0),
       bytes: Number(r.bytes ?? 0),
+      avgLatencyMs: Number(r.avg_latency_ms ?? 0),
     };
   });
 
@@ -593,26 +602,52 @@ export function queryTrafficStats(query: TrafficStatsQuery = {}): TrafficStatsRe
     )
     .all(...httpParams);
 
+  // HTTP 明细支持按状态码分组筛选与服务端分页
+  const httpListWhere = [...httpWhere];
+  const httpListParams = [...httpParams];
+  if (query.statusGroup === "2xx") {
+    httpListWhere.push("status >= 200 AND status < 300");
+  } else if (query.statusGroup === "3xx") {
+    httpListWhere.push("status >= 300 AND status < 400");
+  } else if (query.statusGroup === "4xx") {
+    httpListWhere.push("status >= 400 AND status < 500");
+  } else if (query.statusGroup === "5xx") {
+    httpListWhere.push("status >= 500");
+  }
+  const httpListWhereSql = httpListWhere.join(" AND ");
+
+  const httpTotalRow = db
+    .prepare(`SELECT COUNT(*) AS cnt FROM http_access_logs WHERE ${httpListWhereSql}`)
+    .get(...httpListParams);
+  const totalHttp = Number(httpTotalRow?.cnt ?? 0);
+  const totalStream = Number(streamAgg?.total_sessions ?? 0);
+
   const recentHttpRows = db
     .prepare(
       `SELECT * FROM http_access_logs
-       WHERE ${httpWhereSql}
-       ORDER BY ts DESC
-       LIMIT ?`,
+       WHERE ${httpListWhereSql}
+       ORDER BY ${httpOrderCol} ${sortDir}, id DESC
+       LIMIT ? OFFSET ?`,
     )
-    .all(...httpParams, limit);
+    .all(...httpListParams, pageSize, offset);
 
   const recentStreamRows = db
     .prepare(
       `SELECT * FROM stream_access_logs
        WHERE ${streamWhereSql}
-       ORDER BY ts DESC
-       LIMIT ?`,
+       ORDER BY ${streamOrderCol} ${sortDir}, id DESC
+       LIMIT ? OFFSET ?`,
     )
-    .all(...streamParams, limit);
+    .all(...streamParams, pageSize, offset);
 
   return {
     rangeHours,
+    pagination: {
+      page,
+      pageSize,
+      totalHttp,
+      totalStream,
+    },
     summary: {
       totalRequests: Number(httpAgg?.total_requests ?? 0) + Number(streamAgg?.total_sessions ?? 0),
       errorRequests: Number(httpAgg?.error_requests ?? 0),

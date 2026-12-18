@@ -15,6 +15,7 @@ import { GlassSelect } from "@home-network/liquid-glass/glass-select";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import type { DeployJobState } from "@/lib/deploy/deploy-job-manager";
+import type { DeployHistoryEntry } from "@/lib/deploy/history-types";
 
 import {
   DNS_PROVIDERS,
@@ -34,6 +35,8 @@ import type {
 import type { SshHostPublic } from "@/lib/ssh/types";
 
 import { ConfigDiffDialog } from "../components/config-diff-dialog";
+import { ConfigPreviewDialog } from "../components/config-preview-dialog";
+import { DeployHistoryDialog } from "../components/deploy-history-dialog";
 import { DraggableGlassDialog } from "../components/draggable-glass-dialog";
 import { useTerminalDesktop } from "../terminal-desktop-context";
 import { TrafficPanel } from "./traffic-panel";
@@ -50,6 +53,7 @@ type ServicesPublicState = {
     overallOk: boolean;
     results: ServiceNodeDeployResult[];
   };
+  deployHistory?: DeployHistoryEntry[];
   updatedAt: string;
 };
 
@@ -74,7 +78,7 @@ export function ServicesView() {
   const lastFinishedJobIdsRef = useRef<Record<string, string | null>>({});
   const { launchPackageTask, taskWindows } = useTerminalDesktop();
   const [previewOpen, setPreviewOpen] = useState(false);
-  const [previewKind, setPreviewKind] = useState<"http" | "stream">("http");
+  const [historyOpen, setHistoryOpen] = useState(false);
 
   // 反向代理弹窗状态
   const [proxyDialogOpen, setProxyDialogOpen] = useState(false);
@@ -742,7 +746,17 @@ export function ServicesView() {
 
         <div className="flex flex-wrap items-center gap-2">
           <GlassButton size="sm" onClick={() => setPreviewOpen(true)}>
-            预览 Nginx 配置
+            预览配置
+          </GlassButton>
+          <GlassButton size="sm" onClick={() => setHistoryOpen(true)}>
+            {state?.lastDeploy ? (
+              <span
+                className={`inline-block size-1.5 rounded-full ${
+                  state.lastDeploy.overallOk ? "bg-emerald-500" : "bg-rose-500"
+                }`}
+              />
+            ) : null}
+            下发记录
           </GlassButton>
           <GlassButton
             size="sm"
@@ -751,7 +765,7 @@ export function ServicesView() {
             disabled={isDeployRunning || selectedHostIds.length === 0}
             onClick={() => void handleDeployAll()}
           >
-            {isDeployRunning ? "正在下发…" : `一键下发 (${selectedHostIds.length} 节点)`}
+            {isDeployRunning ? "正在下发…" : `下发配置 (${selectedHostIds.length} 节点)`}
           </GlassButton>
         </div>
       </div>
@@ -824,7 +838,7 @@ export function ServicesView() {
             </div>
 
             {hosts.length === 0 ? (
-              <p className="text-xs opacity-60">尚未添加 SSH 主机，请先前往「SSH 主机管理」。</p>
+              <p className="text-xs opacity-60">尚未添加主机，请先前往「主机管理」。</p>
             ) : (
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
                 {hosts.map((host) => {
@@ -1197,44 +1211,6 @@ export function ServicesView() {
               hasTargetHosts={selectedHostIds.length > 0}
             />
           )}
-
-          {/* 最近下发结果 */}
-          {state?.lastDeploy ? (
-            <GlassCard className="flex flex-col gap-3 p-5">
-              <div className="flex items-center justify-between">
-                <h3 className="text-sm font-semibold">最近下发结果</h3>
-                <span className="text-xs opacity-60">
-                  {new Date(state.lastDeploy.deployedAt).toLocaleString("zh-CN")}
-                </span>
-              </div>
-              <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
-                {state.lastDeploy.results.map((r) => (
-                  <div
-                    key={r.hostId}
-                    className="flex flex-col gap-2 rounded-2xl border border-slate-900/10 bg-white/50 p-3.5 dark:border-white/10 dark:bg-white/[0.04]"
-                  >
-                    <div className="flex items-center justify-between">
-                      <span className="text-xs font-semibold">{r.hostName}</span>
-                      <span
-                        className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
-                          r.ok
-                            ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
-                            : "bg-rose-500/15 text-rose-700 dark:text-rose-300"
-                        }`}
-                      >
-                        {r.ok ? "生效成功" : (r.error ?? "下发失败")}
-                      </span>
-                    </div>
-                    {r.log ? (
-                      <pre className="max-h-36 overflow-auto rounded-xl bg-slate-950/90 p-2.5 font-mono text-[11px] text-slate-200">
-                        {r.log}
-                      </pre>
-                    ) : null}
-                  </div>
-                ))}
-              </div>
-            </GlassCard>
-          ) : null}
         </>
       )}
 
@@ -1699,29 +1675,61 @@ export function ServicesView() {
         )}
       </DraggableGlassDialog>
 
-      {/* Nginx 配置预览弹窗 */}
-      <DraggableGlassDialog
+      {/* 统一预览配置弹窗 */}
+      <ConfigPreviewDialog
         open={previewOpen}
         onOpenChange={setPreviewOpen}
-        title="全局 Nginx 配置预览"
+        title="预览配置 · Nginx 服务网关"
         subtitle="以下配置将在下发时统一写入所有勾选节点并校验重载"
-        widthClassName="w-[min(92vw,46rem)]"
-        bodyClassName="space-y-3 px-5 py-4"
-      >
-        <GlassTabs
-          aria-label="Nginx 配置预览类型"
-          size="sm"
-          value={previewKind}
-          onValueChange={(v) => setPreviewKind(v as "http" | "stream")}
-          options={[
-            { value: "http", label: "HTTP 反向代理 (hnc-services.conf)" },
-            { value: "stream", label: "Stream 端口转发 (hnc-stream.conf)" },
-          ]}
-        />
-        <pre className="max-h-96 overflow-auto rounded-2xl border border-slate-900/10 bg-slate-950/90 p-4 font-mono text-[11.5px] leading-relaxed text-slate-200 dark:border-white/10">
-          {previewKind === "http" ? httpConfig : streamConfig}
-        </pre>
-      </DraggableGlassDialog>
+        files={[
+          {
+            id: "hnc-services.conf",
+            label: "HTTP 反向代理",
+            path: "/etc/nginx/conf.d/hnc-services.conf",
+            language: "nginx",
+            content: httpConfig,
+          },
+          {
+            id: "hnc-stream.conf",
+            label: "TCP/UDP 端口转发",
+            path: "/etc/nginx/hnc-stream.conf",
+            language: "nginx",
+            content: streamConfig,
+          },
+        ]}
+      />
+
+      {/* 统一配置下发记录弹窗 */}
+      <DeployHistoryDialog
+        open={historyOpen}
+        onOpenChange={setHistoryOpen}
+        title="配置下发记录 · 服务管理"
+        history={
+          state?.deployHistory && state.deployHistory.length > 0
+            ? state.deployHistory
+            : state?.lastDeploy
+              ? [
+                  {
+                    id: "legacy-services-last",
+                    module: "services",
+                    deployedAt: state.lastDeploy.deployedAt,
+                    overallOk: state.lastDeploy.overallOk,
+                    summary: state.lastDeploy.overallOk
+                      ? "最近一次 Nginx 配置下发成功"
+                      : "最近一次 Nginx 配置部分节点失败",
+                    nodeResults: state.lastDeploy.results.map((r) => ({
+                      hostId: r.hostId,
+                      hostName: r.hostName,
+                      ok: r.ok,
+                      stdout: r.log,
+                      error: r.error,
+                    })),
+                    files: [],
+                  } satisfies DeployHistoryEntry,
+                ]
+              : []
+        }
+      />
 
       {/* 下发前配置差分比对弹窗 */}
       <ConfigDiffDialog

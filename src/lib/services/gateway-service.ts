@@ -350,7 +350,22 @@ export async function deployServicesToGateways(
 
   const okCount = results.filter((r) => r.ok).length;
   onLog?.(`\n[services] 下发汇总：成功 ${okCount}/${results.length} 台节点。\n`);
-  return saveServiceDeployResults(results);
+  return saveServiceDeployResults(results, [
+    {
+      id: "hnc-services.conf",
+      label: "HTTP 反向代理配置",
+      path: NGINX_HTTP_CONF_PATH,
+      language: "nginx",
+      content: httpConf,
+    },
+    {
+      id: "hnc-stream.conf",
+      label: "TCP/UDP 端口转发配置",
+      path: NGINX_STREAM_CONF_PATH,
+      language: "nginx",
+      content: streamConf,
+    },
+  ]);
 }
 
 async function fetchIncrementalLogLines(

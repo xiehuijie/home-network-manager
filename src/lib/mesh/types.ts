@@ -124,6 +124,8 @@ export type MeshNodeCapability = {
   error?: string;
 };
 
+import type { DeployHistoryEntry } from "../deploy/history-types";
+
 export type MeshNodeDeployResult = {
   hostId: string;
   nodeName: string;
@@ -232,6 +234,8 @@ export type MeshWorkspaceState = {
     overallOk: boolean;
     results: MeshNodeDeployResult[];
   };
+  /** 历次配置下发归档记录（含时间、结果与当时配置文件快照） */
+  deployHistory?: DeployHistoryEntry[];
   /** 最近一次全网互联互通测试报告 */
   lastTest?: MeshConnectivityReport;
   updatedAt: string;

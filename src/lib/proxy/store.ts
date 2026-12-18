@@ -2,6 +2,11 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
+import {
+  appendDeployHistory,
+  createDeployHistoryEntry,
+  type ConfigFileSnapshot,
+} from "../deploy/history-types";
 import type {
   ProxyGlobalConfig,
   ProxyNodeCapability,
@@ -80,6 +85,7 @@ export function readTransparentProxyWorkspace(): TransparentProxyWorkspaceState 
       },
       subscriptions: Array.isArray(parsed.subscriptions) ? parsed.subscriptions : [],
       lastDeploy: parsed.lastDeploy,
+      deployHistory: Array.isArray(parsed.deployHistory) ? parsed.deployHistory : [],
       updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : new Date().toISOString(),
     };
   } catch {
@@ -219,15 +225,37 @@ export function saveProxyNodeCapabilities(
 
 export function saveProxyDeployResults(
   results: ProxyNodeDeployResult[],
+  files: ConfigFileSnapshot[] = [],
 ): TransparentProxyWorkspaceState {
   const state = readTransparentProxyWorkspace();
+  const deployedAt = new Date().toISOString();
+  const overallOk = results.length > 0 && results.every((r) => r.ok);
+  const okCount = results.filter((r) => r.ok).length;
+  const entry = createDeployHistoryEntry({
+    module: "proxy",
+    deployedAt,
+    overallOk,
+    summary: overallOk
+      ? `成功下发 Mihomo 配置至 ${okCount}/${results.length} 台节点`
+      : `部分失败：成功 ${okCount}/${results.length} 台透明代理节点`,
+    nodeResults: results.map((r) => ({
+      hostId: r.hostId,
+      hostName: r.hostName,
+      ok: r.ok,
+      stdout: r.log,
+      error: r.error,
+    })),
+    files,
+  });
+
   return writeTransparentProxyWorkspace({
     ...state,
     lastDeploy: {
-      deployedAt: new Date().toISOString(),
-      overallOk: results.length > 0 && results.every((r) => r.ok),
+      deployedAt,
+      overallOk,
       results,
     },
-    updatedAt: new Date().toISOString(),
+    deployHistory: appendDeployHistory(state.deployHistory, entry),
+    updatedAt: deployedAt,
   });
 }

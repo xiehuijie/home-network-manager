@@ -4,6 +4,7 @@ import {
   inspectHostConfigDiff,
   summarizeConfigDiffPlan,
 } from "../deploy/config-diff";
+import type { ConfigFileSnapshot } from "../deploy/history-types";
 import { runAsRootScript } from "../software/adapters/debian/helpers";
 import { sshHostMonitor } from "../ssh/monitor";
 
@@ -438,9 +439,46 @@ export async function deployMeshConfig(
     }),
   );
 
+  const iface = state.global.interfaceName.trim() || "wg0";
+  const snapshotFiles: ConfigFileSnapshot[] = [];
+  for (const node of targetNodes) {
+    snapshotFiles.push({
+      id: `${node.hostId}-${iface}`,
+      label: `${iface}.conf`,
+      path: `/etc/wireguard/${iface}.conf`,
+      language: "ini",
+      hostName: node.name,
+      content: buildNodeWireGuardConfig(
+        state.global,
+        state.roaming,
+        state.nodes,
+        state.clients,
+        node,
+      ),
+    });
+    if (node.isHub) {
+      const roamingConf = buildHubRoamingWireGuardConfig(
+        state.global,
+        state.roaming,
+        state.nodes,
+        state.clients,
+      );
+      if (roamingConf) {
+        snapshotFiles.push({
+          id: `${node.hostId}-${roamingConf.interfaceName}`,
+          label: `${roamingConf.interfaceName}.conf`,
+          path: `/etc/wireguard/${roamingConf.interfaceName}.conf`,
+          language: "ini",
+          hostName: node.name,
+          content: roamingConf.config,
+        });
+      }
+    }
+  }
+
   const okCount = results.filter((r) => r.ok).length;
   onLog?.(`\n[mesh] 下发汇总：成功 ${okCount}/${results.length} 台节点。\n`);
-  return saveMeshDeployResults(results);
+  return saveMeshDeployResults(results, snapshotFiles);
 }
 
 /** 解析 `wg show <iface> dump` 输出 */

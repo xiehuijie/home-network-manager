@@ -482,7 +482,15 @@ export async function deployTransparentProxyToNodes(
     }),
   );
 
-  saveProxyDeployResults(results);
+  saveProxyDeployResults(results, [
+    {
+      id: "mihomo-config.yaml",
+      label: "Mihomo 主配置",
+      path: `${MIHOMO_WORK_DIR}/config.yaml`,
+      language: "yaml",
+      content: configYaml,
+    },
+  ]);
   onLog?.("\n[proxy] 正在复检目标节点 Mihomo 运行状态与面板连通性...\n");
   const verified = await verifyProxyNodes(targetIds);
   const okCount = results.filter((r) => r.ok).length;

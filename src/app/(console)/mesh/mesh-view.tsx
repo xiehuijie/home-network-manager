@@ -6,6 +6,7 @@ import { GlassInput } from "@home-network/liquid-glass/glass-input";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import type { DeployJobState } from "@/lib/deploy/deploy-job-manager";
+import type { ConfigFileSnapshot, DeployHistoryEntry } from "@/lib/deploy/history-types";
 import type { MeshRoamingHubPreview } from "@/lib/mesh/config-builder";
 import { endpointTypeLabel, tryParseMeshEndpoint } from "@/lib/mesh/endpoint";
 import type {
@@ -20,7 +21,8 @@ import type {
 import type { SshHostPublic } from "@/lib/ssh/types";
 
 import { ConfigDiffDialog } from "../components/config-diff-dialog";
-import { DraggableGlassDialog } from "../components/draggable-glass-dialog";
+import { ConfigPreviewDialog } from "../components/config-preview-dialog";
+import { DeployHistoryDialog } from "../components/deploy-history-dialog";
 import { useTerminalDesktop } from "../terminal-desktop-context";
 import { ClientQrDialog } from "./client-qr-dialog";
 import { MeshConnectivityDialog } from "./connectivity-dialog";
@@ -67,9 +69,9 @@ export function MeshView() {
 
   // 配置预览弹窗、下发差分确认与互联测试弹窗
   const [previewOpen, setPreviewOpen] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
   const [deployDiffOpen, setDeployDiffOpen] = useState(false);
   const [connectivityOpen, setConnectivityOpen] = useState(false);
-  const [previewHostId, setPreviewHostId] = useState<string>("");
   const [deployJob, setDeployJob] = useState<DeployJobState | null>(null);
   const [verifyJob, setVerifyJob] = useState<DeployJobState | null>(null);
   const [testJob, setTestJob] = useState<DeployJobState | null>(null);
@@ -108,11 +110,6 @@ export function MeshView() {
         setDraftNodes(Array.isArray(nextState.nodes) ? nextState.nodes : []);
         setDirty(false);
       }
-      setPreviewHostId((prev) =>
-        prev === "__roaming__" || (prev && nextState.nodes.some((n) => n.hostId === prev))
-          ? prev
-          : (nextState.nodes[0]?.hostId ?? ""),
-      );
     },
     [],
   );
@@ -635,8 +632,20 @@ export function MeshView() {
           >
             预览配置
           </GlassButton>
+          <GlassButton size="sm" onClick={() => setHistoryOpen(true)}>
+            {workspace?.lastDeploy ? (
+              <span
+                className={`inline-block size-1.5 rounded-full ${
+                  workspace.lastDeploy.overallOk ? "bg-emerald-500" : "bg-rose-500"
+                }`}
+              />
+            ) : null}
+            下发记录
+          </GlassButton>
           <GlassButton
             size="sm"
+            material={dirty ? "tinted" : "clear"}
+            className={dirty ? "bg-sky-600 text-white" : undefined}
             disabled={savingConfig || !dirty}
             onClick={() => void handleSaveConfig()}
           >
@@ -737,7 +746,7 @@ export function MeshView() {
 
             {hosts.length === 0 ? (
               <div className="rounded-2xl border border-slate-900/10 bg-white/40 p-6 text-center text-xs opacity-65 dark:border-white/10 dark:bg-white/[0.03]">
-                尚未添加任何 SSH 主机，请先前往「SSH 主机管理」添加主机。
+                尚未添加任何主机，请先前往「主机管理」添加主机。
               </div>
             ) : (
               <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
@@ -1404,123 +1413,102 @@ export function MeshView() {
                   </GlassCard>
                 </>
               )}
-
-              {/* 最近下发结果（有记录时自动展示） */}
-              {workspace?.lastDeploy ? (
-                <GlassCard className="flex flex-col gap-3 p-5">
-                  <div className="flex items-center justify-between">
-                    <h3 className="text-sm font-semibold">最近下发结果</h3>
-                    <span className="text-xs opacity-60">
-                      {new Date(workspace.lastDeploy.deployedAt).toLocaleString("zh-CN")}
-                    </span>
-                  </div>
-                  <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
-                    {workspace.lastDeploy.results.map((r) => (
-                      <div
-                        key={r.hostId}
-                        className="flex flex-col gap-2 rounded-2xl border border-slate-900/10 bg-white/50 p-3.5 dark:border-white/10 dark:bg-white/[0.04]"
-                      >
-                        <div className="flex items-center justify-between">
-                          <span className="text-xs font-semibold">{r.nodeName}</span>
-                          <span
-                            className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
-                              r.ok
-                                ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
-                                : "bg-rose-500/15 text-rose-700 dark:text-rose-300"
-                            }`}
-                          >
-                            {r.ok ? "下发成功" : (r.error ?? "下发失败")}
-                          </span>
-                        </div>
-                        {r.log ? (
-                          <pre className="max-h-40 overflow-auto rounded-xl bg-slate-950/90 p-2.5 font-mono text-[11px] text-slate-200">
-                            {r.log}
-                          </pre>
-                        ) : null}
-                      </div>
-                    ))}
-                  </div>
-                </GlassCard>
-              ) : null}
             </>
           )}
         </>
       )}
 
-      {/* 节点 WireGuard 配置与主路由静态路由预览弹窗（使用全站共通可拖动弹窗） */}
-      <DraggableGlassDialog
+      {/* 统一预览配置弹窗 */}
+      <ConfigPreviewDialog
         open={previewOpen}
         onOpenChange={setPreviewOpen}
-        title="WireGuard 配置与静态路由预览"
+        title="预览配置 · WireGuard 组网"
         subtitle={`下发时将写入各节点的 /etc/wireguard/${workspace?.global.interfaceName ?? "wg0"}.conf${roamingHubConfig ? ` 及漫游 Hub 的 /etc/wireguard/${roamingHubConfig.interfaceName}.conf` : ""}`}
-        widthClassName="w-[min(92vw,44rem)]"
-        maxHeightClassName="max-h-[85vh]"
-        bodyClassName="space-y-4 px-5 py-4"
-      >
-        {routeHints.length > 0 ? (
-          <div className="space-y-2 rounded-2xl border border-slate-900/10 bg-white/50 p-4 dark:border-white/10 dark:bg-white/[0.04]">
-            <h4 className="text-xs font-semibold opacity-75">
-              主路由器静态路由对照（透明直通保留真实源 IP 必备）
-            </h4>
-            <div className="divide-y divide-slate-900/8 text-xs dark:divide-white/10">
-              {routeHints.map((hint) => (
-                <div
-                  key={hint.nodeName}
-                  className="flex flex-wrap items-center justify-between gap-2 py-2"
-                >
-                  <span className="font-medium">
-                    {hint.nodeName}（主路由 <span className="font-mono">{hint.routerGateway}</span>
-                    ）
-                  </span>
-                  <span className="font-mono text-[11.5px] opacity-80">
-                    目标 {hint.destinationCidrs.join(" , ")} → 下一跳 {hint.nextHopIp}
-                  </span>
-                </div>
-              ))}
+        files={[
+          ...configuredNodes.map((n): ConfigFileSnapshot => ({
+            id: n.hostId,
+            label: `${workspace?.global.interfaceName ?? "wg0"}.conf`,
+            path: `/etc/wireguard/${workspace?.global.interfaceName ?? "wg0"}.conf`,
+            language: "ini",
+            hostName: n.name,
+            content: nodeConfigs[n.hostId] ?? "",
+          })),
+          ...(roamingHubConfig
+            ? [
+                {
+                  id: "__roaming__",
+                  label: `${roamingHubConfig.interfaceName}.conf (漫游 Hub)`,
+                  path: `/etc/wireguard/${roamingHubConfig.interfaceName}.conf`,
+                  language: "ini" as const,
+                  hostName: roamingHubConfig.hubNodeName,
+                  content: roamingHubConfig.config,
+                },
+              ]
+            : []),
+        ]}
+        headerSlot={
+          routeHints.length > 0 ? (
+            <div className="space-y-2 rounded-2xl border border-slate-900/10 bg-white/50 p-4 dark:border-white/10 dark:bg-white/[0.04]">
+              <h4 className="text-xs font-semibold opacity-75">
+                主路由器静态路由对照（透明直通保留真实源 IP 必备）
+              </h4>
+              <div className="divide-y divide-slate-900/8 text-xs dark:divide-white/10">
+                {routeHints.map((hint) => (
+                  <div
+                    key={hint.nodeName}
+                    className="flex flex-wrap items-center justify-between gap-2 py-2"
+                  >
+                    <span className="font-medium">
+                      {hint.nodeName}（主路由{" "}
+                      <span className="font-mono">{hint.routerGateway}</span>）
+                    </span>
+                    <span className="font-mono text-[11.5px] opacity-80">
+                      目标 {hint.destinationCidrs.join(" , ")} → 下一跳 {hint.nextHopIp}
+                    </span>
+                  </div>
+                ))}
+              </div>
+              <p className="pt-1 text-[11px] leading-relaxed opacity-65">
+                提示：请先在主路由为各 WG 节点做 DHCP 静态 IP
+                绑定；若终端默认网关已指向该节点（旁路由模式）则无需配静态路由；若主路由不支持静态路由或遇非对称路由断流，可关闭「保持访问者真实源
+                IP」改用 NAT 模式。
+              </p>
             </div>
-            <p className="pt-1 text-[11px] leading-relaxed opacity-65">
-              提示：请先在主路由为各 WG 节点做 DHCP 静态 IP
-              绑定；若终端默认网关已指向该节点（旁路由模式）则无需配静态路由；若主路由不支持静态路由或遇非对称路由断流，可关闭「保持访问者真实源
-              IP」改用 NAT 模式。
-            </p>
-          </div>
-        ) : null}
+          ) : undefined
+        }
+      />
 
-        {configuredNodes.length > 0 ? (
-          <div className="space-y-2">
-            <div className="flex flex-wrap items-center gap-1.5">
-              {configuredNodes.map((n) => (
-                <GlassButton
-                  key={n.hostId}
-                  size="sm"
-                  material={previewHostId === n.hostId ? "tinted" : "clear"}
-                  className={previewHostId === n.hostId ? "bg-sky-600 text-white" : undefined}
-                  onClick={() => setPreviewHostId(n.hostId)}
-                >
-                  {n.name} ({workspace?.global.interfaceName ?? "wg0"})
-                </GlassButton>
-              ))}
-              {roamingHubConfig ? (
-                <GlassButton
-                  size="sm"
-                  material={previewHostId === "__roaming__" ? "tinted" : "clear"}
-                  className={
-                    previewHostId === "__roaming__" ? "bg-emerald-600 text-white" : undefined
-                  }
-                  onClick={() => setPreviewHostId("__roaming__")}
-                >
-                  漫游 Hub · {roamingHubConfig.hubNodeName} ({roamingHubConfig.interfaceName})
-                </GlassButton>
-              ) : null}
-            </div>
-            <pre className="max-h-72 overflow-auto rounded-2xl border border-slate-900/10 bg-slate-950/90 p-4 font-mono text-[11.5px] leading-relaxed text-slate-200 dark:border-white/10">
-              {previewHostId === "__roaming__"
-                ? (roamingHubConfig?.config ?? "暂无独立漫游接口配置")
-                : (nodeConfigs[previewHostId] ?? "暂无配置预览")}
-            </pre>
-          </div>
-        ) : null}
-      </DraggableGlassDialog>
+      {/* 统一配置下发记录弹窗 */}
+      <DeployHistoryDialog
+        open={historyOpen}
+        onOpenChange={setHistoryOpen}
+        title="配置下发记录 · 组网管理"
+        history={
+          workspace?.deployHistory && workspace.deployHistory.length > 0
+            ? workspace.deployHistory
+            : workspace?.lastDeploy
+              ? [
+                  {
+                    id: "legacy-mesh-last",
+                    module: "mesh",
+                    deployedAt: workspace.lastDeploy.deployedAt,
+                    overallOk: workspace.lastDeploy.overallOk,
+                    summary: workspace.lastDeploy.overallOk
+                      ? "最近一次组网配置下发成功"
+                      : "最近一次组网配置部分节点失败",
+                    nodeResults: workspace.lastDeploy.results.map((r) => ({
+                      hostId: r.hostId,
+                      hostName: r.nodeName,
+                      ok: r.ok,
+                      stdout: r.log,
+                      error: r.error,
+                    })),
+                    files: [],
+                  } satisfies DeployHistoryEntry,
+                ]
+              : []
+        }
+      />
 
       {/* 全网互联互通 GUI 拓扑测试弹窗 */}
       <MeshConnectivityDialog
