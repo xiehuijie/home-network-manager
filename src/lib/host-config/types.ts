@@ -63,6 +63,33 @@ export type SshAuthorizedKeyEntry = {
   comment: string;
   fingerprint: string;
   rawLine: string;
+  /** OpenSSH authorized_keys 行首附加限制选项（如 from="...", command="..."） */
+  options?: string;
+};
+
+export type SshKeyAlgorithm = "ed25519" | "rsa-4096";
+
+export type GenerateSshKeyPairInput = {
+  user: string;
+  algorithm: SshKeyAlgorithm;
+  comment?: string;
+  passphrase?: string;
+  /** 是否自动写入目标用户的 authorized_keys（默认 true） */
+  autoAuthorize?: boolean;
+  /** 当目标用户为当前主机连接用户时，是否同步更新本控制台的 SSH 私钥凭证 */
+  syncToHostCredential?: boolean;
+};
+
+export type GeneratedSshKeyPairResult = {
+  user: string;
+  algorithm: SshKeyAlgorithm;
+  keyType: string;
+  comment: string;
+  fingerprint: string;
+  publicKey: string;
+  privateKey: string;
+  authorized: boolean;
+  syncedCredential: boolean;
 };
 
 export type SshConfigSnapshot = {

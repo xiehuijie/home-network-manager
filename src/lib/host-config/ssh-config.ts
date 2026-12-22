@@ -1,16 +1,23 @@
 import { createHash } from "node:crypto";
 
+import { utils as ssh2Utils } from "ssh2";
+
 import { sshExecutor } from "../ssh/executor";
 import { shellQuote } from "../ssh/shell";
-import { getSshHostRecord } from "../ssh/store";
+import { getSshHostRecord, updateSshHost } from "../ssh/store";
 
 import type {
+  GeneratedSshKeyPairResult,
+  GenerateSshKeyPairInput,
   SshAuthorizedKeyEntry,
   SshConfigSnapshot,
   SshDaemonConfig,
   SshRootLoginPolicy,
   UpdateSshDaemonConfigInput,
 } from "./types";
+
+const MANAGED_SSHD_CONF = "/etc/ssh/sshd_config.d/00-hnc.conf";
+const LEGACY_SSHD_CONF = "/etc/ssh/sshd_config.d/99-hnc.conf";
 
 const USERNAME_REGEX = /^[a-z_][a-z0-9_-]{0,31}$/;
 const ALLOWED_KEY_TYPES = new Set([
@@ -45,6 +52,7 @@ export function parseAuthorizedKeys(user: string, raw: string): SshAuthorizedKey
     const typeIdx = parts.findIndex((p) => ALLOWED_KEY_TYPES.has(p));
     if (typeIdx < 0 || typeIdx + 1 >= parts.length) return;
 
+    const options = typeIdx > 0 ? parts.slice(0, typeIdx).join(" ") : undefined;
     const keyType = parts[typeIdx]!;
     const keyBody = parts[typeIdx + 1]!;
     const comment = parts.slice(typeIdx + 2).join(" ");
@@ -58,6 +66,7 @@ export function parseAuthorizedKeys(user: string, raw: string): SshAuthorizedKey
       comment,
       fingerprint,
       rawLine: trimmed,
+      ...(options ? { options } : {}),
     });
   });
 
@@ -120,7 +129,7 @@ export function parseSshdEffectiveConfig(
     clientAliveCountMax,
     allowUsers: Array.from(new Set(allowUsers)),
     availableUsers,
-    configPath: "/etc/ssh/sshd_config.d/99-hnc.conf",
+    configPath: MANAGED_SSHD_CONF,
     rawEffective: rawEffective.slice(0, 8000),
   };
 }
@@ -233,12 +242,21 @@ export async function updateHostSshDaemonConfig(
     directives.push(`PubkeyAuthentication ${input.pubkeyAuthentication ? "yes" : "no"}`);
   }
 
+  // 安全防呆：不允许同时禁用公钥与密码登录
+  if (input.pubkeyAuthentication === false && input.passwordAuthentication === false) {
+    throw new Error("不能同时禁用公钥认证与密码认证，否则将导致主机无法通过 SSH 登录。");
+  }
+
+  // 一致性约束：禁用密码登录时，强制关闭空密码登录
+  const effectiveEmptyPasswords =
+    input.passwordAuthentication === false ? false : input.permitEmptyPasswords;
+
   if (input.passwordAuthentication !== undefined) {
     directives.push(`PasswordAuthentication ${input.passwordAuthentication ? "yes" : "no"}`);
   }
 
-  if (input.permitEmptyPasswords !== undefined) {
-    directives.push(`PermitEmptyPasswords ${input.permitEmptyPasswords ? "yes" : "no"}`);
+  if (effectiveEmptyPasswords !== undefined) {
+    directives.push(`PermitEmptyPasswords ${effectiveEmptyPasswords ? "yes" : "no"}`);
   }
 
   if (input.maxAuthTries !== undefined) {
@@ -277,31 +295,28 @@ export async function updateHostSshDaemonConfig(
     }
   }
 
-  // 安全防呆：不允许同时禁用公钥与密码登录
-  if (input.pubkeyAuthentication === false && input.passwordAuthentication === false) {
-    throw new Error("不能同时禁用公钥认证与密码认证，否则将导致主机无法通过 SSH 登录。");
-  }
-
   const content = `${directives.join("\n")}\n`;
   const b64 = Buffer.from(content, "utf8").toString("base64");
 
   const script = [
     "set -eu",
     "mkdir -p /etc/ssh/sshd_config.d",
-    // 确保主 sshd_config 包含 sshd_config.d/*.conf（且尽量靠前，OpenSSH 遵循首匹配生效）
+    // 确保主 sshd_config 包含 sshd_config.d/*.conf（OpenSSH 遵循首匹配生效，00-hnc.conf 优先于 50-cloud-init.conf）
     "if ! grep -qE '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\\.d/\\*\\.conf' /etc/ssh/sshd_config; then",
     "  cp /etc/ssh/sshd_config /etc/ssh/sshd_config.hnc.bak",
     "  { echo 'Include /etc/ssh/sshd_config.d/*.conf'; cat /etc/ssh/sshd_config.hnc.bak; } > /etc/ssh/sshd_config",
     "fi",
-    "if [ -f /etc/ssh/sshd_config.d/99-hnc.conf ]; then cp /etc/ssh/sshd_config.d/99-hnc.conf /etc/ssh/sshd_config.d/99-hnc.conf.bak; fi",
-    `printf '%s' '${b64}' | base64 -d > /etc/ssh/sshd_config.d/99-hnc.conf`,
-    "chmod 600 /etc/ssh/sshd_config.d/99-hnc.conf",
+    `if [ -f ${MANAGED_SSHD_CONF} ]; then cp ${MANAGED_SSHD_CONF} ${MANAGED_SSHD_CONF}.bak; fi`,
+    `if [ -f ${LEGACY_SSHD_CONF} ]; then cp ${LEGACY_SSHD_CONF} ${LEGACY_SSHD_CONF}.bak && rm -f ${LEGACY_SSHD_CONF}; fi`,
+    `printf '%s' '${b64}' | base64 -d > ${MANAGED_SSHD_CONF}`,
+    `chmod 600 ${MANAGED_SSHD_CONF}`,
     "if ! sshd -t; then",
     "  echo 'sshd -t 校验失败，正在自动回滚配置' >&2",
-    "  if [ -f /etc/ssh/sshd_config.d/99-hnc.conf.bak ]; then mv /etc/ssh/sshd_config.d/99-hnc.conf.bak /etc/ssh/sshd_config.d/99-hnc.conf; else rm -f /etc/ssh/sshd_config.d/99-hnc.conf; fi",
+    `  if [ -f ${MANAGED_SSHD_CONF}.bak ]; then mv ${MANAGED_SSHD_CONF}.bak ${MANAGED_SSHD_CONF}; else rm -f ${MANAGED_SSHD_CONF}; fi`,
+    `  if [ -f ${LEGACY_SSHD_CONF}.bak ]; then mv ${LEGACY_SSHD_CONF}.bak ${LEGACY_SSHD_CONF}; fi`,
     "  exit 1",
     "fi",
-    "rm -f /etc/ssh/sshd_config.d/99-hnc.conf.bak",
+    `rm -f ${MANAGED_SSHD_CONF}.bak ${LEGACY_SSHD_CONF}.bak`,
     "systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || service ssh reload 2>/dev/null || service sshd reload 2>/dev/null",
   ].join("\n");
 
@@ -311,7 +326,7 @@ export async function updateHostSshDaemonConfig(
     meta: {
       category: "host",
       reason: "更新 SSH 服务配置并重载 sshd",
-      metadata: { action: "更新 SSH 配置", filePath: "/etc/ssh/sshd_config.d/99-hnc.conf" },
+      metadata: { action: "更新 SSH 配置", filePath: MANAGED_SSHD_CONF },
     },
   });
 
@@ -349,11 +364,15 @@ export async function addAuthorizedKey(
     throw new Error(`无效的用户名: ${user}`);
   }
   const validKey = validatePublicKeyLine(publicKey);
+  const keyParts = validKey.split(/\s+/);
+  const typeIdx = keyParts.findIndex((p) => ALLOWED_KEY_TYPES.has(p));
+  const keyBody = keyParts[typeIdx + 1]!;
   const b64Key = Buffer.from(`${validKey}\n`, "utf8").toString("base64");
 
   const script = [
     "set -eu",
     `TARGET_USER=${shellQuote(cleanUser)}`,
+    `KEY_BODY=${shellQuote(keyBody)}`,
     'USER_HOME=$(getent passwd "$TARGET_USER" | cut -d: -f6)',
     'USER_GID=$(getent passwd "$TARGET_USER" | cut -d: -f4)',
     'if [ -z "$USER_HOME" ]; then echo "未找到用户: $TARGET_USER" >&2; exit 1; fi',
@@ -362,7 +381,7 @@ export async function addAuthorizedKey(
     'touch "$USER_HOME/.ssh/authorized_keys"',
     'chmod 600 "$USER_HOME/.ssh/authorized_keys"',
     `NEW_KEY=$(printf '%s' '${b64Key}' | base64 -d)`,
-    'if ! grep -Fqx "$NEW_KEY" "$USER_HOME/.ssh/authorized_keys"; then',
+    'if ! grep -Fq "$KEY_BODY" "$USER_HOME/.ssh/authorized_keys"; then',
     '  printf \'%s\\n\' "$NEW_KEY" >> "$USER_HOME/.ssh/authorized_keys"',
     "fi",
     'chown -R "$TARGET_USER:$USER_GID" "$USER_HOME/.ssh"',
@@ -429,4 +448,84 @@ export async function removeAuthorizedKey(
   }
 
   return getHostSshConfig(hostId);
+}
+
+/**
+ * 为指定系统用户在服务端内存生成 OpenSSH 密钥对（私钥绝不写入远端主机），
+ * 可选自动写入目标用户的 authorized_keys，以及同步更新当前主机的控制台 SSH 私钥凭证。
+ */
+export async function generateUserSshKeyPair(
+  hostId: string,
+  input: GenerateSshKeyPairInput,
+): Promise<{ snapshot: SshConfigSnapshot; generated: GeneratedSshKeyPairResult }> {
+  const record = getSshHostRecord(hostId);
+  if (!record) {
+    throw new Error("未找到指定的主机配置。");
+  }
+
+  const cleanUser = input.user.trim();
+  if (!USERNAME_REGEX.test(cleanUser)) {
+    throw new Error(`无效的用户名: ${input.user}`);
+  }
+
+  const algorithm = input.algorithm === "rsa-4096" ? "rsa-4096" : "ed25519";
+  const dateTag = new Date().toISOString().slice(0, 10).replaceAll("-", "");
+  const hostSlug = (record.name || record.host)
+    .replace(/[^a-zA-Z0-9._-]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  const rawComment = (input.comment ?? "").replace(/[\r\n]+/g, " ").trim();
+  const comment = rawComment || `${cleanUser}@${hostSlug || "host"}-${dateTag}`;
+  const passphrase = input.passphrase?.trim() ? input.passphrase : undefined;
+
+  const keyPair =
+    algorithm === "rsa-4096"
+      ? ssh2Utils.generateKeyPairSync("rsa", {
+          bits: 4096,
+          comment,
+          ...(passphrase ? { passphrase, cipher: "aes256-ctr" } : {}),
+        })
+      : ssh2Utils.generateKeyPairSync("ed25519", {
+          comment,
+          ...(passphrase ? { passphrase, cipher: "aes256-ctr" } : {}),
+        });
+
+  const publicKey = keyPair.public.trim();
+  const privateKey = keyPair.private;
+  const parts = publicKey.split(/\s+/);
+  const keyType = parts[0] ?? (algorithm === "rsa-4096" ? "ssh-rsa" : "ssh-ed25519");
+  const keyBody = parts[1] ?? "";
+  const fingerprint = computePublicKeyFingerprint(keyBody);
+
+  const autoAuthorize = input.autoAuthorize !== false;
+  let snapshot: SshConfigSnapshot;
+  if (autoAuthorize) {
+    snapshot = await addAuthorizedKey(hostId, cleanUser, publicKey);
+  } else {
+    snapshot = await getHostSshConfig(hostId);
+  }
+
+  let syncedCredential = false;
+  if (autoAuthorize && input.syncToHostCredential && cleanUser === record.username) {
+    updateSshHost(hostId, {
+      authType: "privateKey",
+      privateKey,
+      passphrase: passphrase ?? "",
+    });
+    syncedCredential = true;
+  }
+
+  return {
+    snapshot,
+    generated: {
+      user: cleanUser,
+      algorithm,
+      keyType,
+      comment,
+      fingerprint,
+      publicKey,
+      privateKey,
+      authorized: autoAuthorize,
+      syncedCredential,
+    },
+  };
 }

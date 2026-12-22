@@ -80,12 +80,16 @@ describe("host-config parsers & validators", () => {
 
     const sampleKey =
       "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl dev@laptop";
+    const restrictedKey = `from="192.168.10.0/24",no-port-forwarding ${sampleKey}`;
     expect(validatePublicKeyLine(sampleKey)).toBe(sampleKey);
-    const keys = parseAuthorizedKeys("root", `# comment\n${sampleKey}\n`);
-    expect(keys).toHaveLength(1);
+    const keys = parseAuthorizedKeys("root", `# comment\n${sampleKey}\n${restrictedKey}\n`);
+    expect(keys).toHaveLength(2);
     expect(keys[0]?.keyType).toBe("ssh-ed25519");
     expect(keys[0]?.comment).toBe("dev@laptop");
     expect(keys[0]?.fingerprint.startsWith("SHA256:")).toBe(true);
+    expect(keys[0]?.options).toBeUndefined();
+    expect(keys[1]?.options).toBe('from="192.168.10.0/24",no-port-forwarding');
+    expect(cfg.configPath).toBe("/etc/ssh/sshd_config.d/00-hnc.conf");
   });
 
   it("parses task manager load, processes, and listening ports", () => {
