@@ -1,7 +1,6 @@
 @import "tailwindcss";
 @custom-variant dark (&:where(.dark, .dark *));
 @source "../../packages/liquid-glass/src";
-@source "../../packages/aceternity-ui/src";
 @source "../../packages/magic-ui/src";
 
 :root {

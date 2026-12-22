@@ -44,7 +44,6 @@ next-env.d.ts
 
 # generated third-party workspace sources
 /packages/liquid-glass/src/
-/packages/aceternity-ui/src/
 /packages/magic-ui/src/
 /public/monaco/
 

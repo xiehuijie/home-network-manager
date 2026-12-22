@@ -97,16 +97,11 @@ const nextConfig: NextConfig = {
   ],
   /* config options here */
   serverExternalPackages: ["ssh2", "cpu-features", "acme-client"],
-  transpilePackages: [
-    "@home-network/liquid-glass",
-    "@home-network/aceternity-ui",
-    "@home-network/magic-ui",
-  ],
+  transpilePackages: ["@home-network/liquid-glass", "@home-network/magic-ui"],
   experimental: {
     agentFeedback: true,
     optimizePackageImports: [
       "@home-network/liquid-glass",
-      "@home-network/aceternity-ui",
       "@home-network/magic-ui",
       "@tabler/icons-react",
     ],

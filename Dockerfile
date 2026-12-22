@@ -14,7 +14,6 @@ RUN npm install -g pnpm@12.28.0
 
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY packages/liquid-glass/package.json ./packages/liquid-glass/package.json
-COPY packages/aceternity-ui/package.json ./packages/aceternity-ui/package.json
 COPY packages/magic-ui/package.json ./packages/magic-ui/package.json
 
 RUN --mount=type=cache,id=pnpm-store,target=/pnpm/store \
