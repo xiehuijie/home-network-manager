@@ -118,6 +118,19 @@ export function startDeployJob<TResult = unknown>(
   };
 }
 
+export function hasRunningDeployJobs(): boolean {
+  for (const job of deployJobs.values()) {
+    if (job.status === "running") {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function resetAllDeployJobs(): void {
+  deployJobs.clear();
+}
+
 /** 仅供单元测试复位指定模块状态 */
 export function resetDeployJobForTest(scope?: DeployJobScope): void {
   if (scope) {

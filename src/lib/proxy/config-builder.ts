@@ -1,5 +1,7 @@
 import { stringify as stringifyYaml } from "yaml";
 
+import { getGitHubAccessSettings, resolveGitHubUrl } from "../github/access";
+
 import type { ProxySubscriptionProvider, TransparentProxyWorkspaceState } from "./types";
 
 export const MIHOMO_BIN_PATH = "/usr/local/bin/mihomo";
@@ -156,11 +158,30 @@ export function buildMihomoConfigYaml(state: TransparentProxyWorkspaceState): st
     "find-process-mode": "strict",
     "geodata-mode": true,
     "geodata-loader": "memconservative",
-    "geox-url": {
-      geoip: "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geoip.dat",
-      geosite: "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geosite.dat",
-      mmdb: "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geoip.metadb",
-    },
+    "geox-url": (() => {
+      const ghSettings = getGitHubAccessSettings();
+      if (ghSettings.mode === "mirror") {
+        return {
+          geoip: resolveGitHubUrl(
+            "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.dat",
+            ghSettings,
+          ),
+          geosite: resolveGitHubUrl(
+            "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat",
+            ghSettings,
+          ),
+          mmdb: resolveGitHubUrl(
+            "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.metadb",
+            ghSettings,
+          ),
+        };
+      }
+      return {
+        geoip: "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geoip.dat",
+        geosite: "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geosite.dat",
+        mmdb: "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geoip.metadb",
+      };
+    })(),
     "external-controller": `${controllerBind}:${controllerPort}`,
     "external-ui": MIHOMO_UI_DIR,
     ...(config.secret.trim() ? { secret: config.secret.trim() } : {}),
@@ -183,7 +204,8 @@ export function buildMihomoConfigYaml(state: TransparentProxyWorkspaceState): st
       stack: config.tunStack,
       "auto-route": config.autoRoute,
       "auto-detect-interface": config.autoDetectInterface,
-      "strict-route": config.strictRoute,
+      // 当 ipv6=false 时禁止开启 strict-route，否则 Mihomo 会注入 `ip -6 rule 9000: from all unreachable` 导致宿主机 IPv6 SSH/入站全部失联
+      "strict-route": config.ipv6 ? config.strictRoute : false,
       "dns-hijack": ["any:53", "tcp://any:53"],
     },
     dns: {

@@ -67,7 +67,7 @@ export async function POST(request: Request, context: RouteContext) {
       if (!isValidSystemAdapterId(adapterId)) {
         return NextResponse.json({ ok: false, error: "不支持的系统管理适配器。" }, { status: 400 });
       }
-      const state = await hostSoftwareService.selectAdapter(id, adapterId);
+      const state = hostSoftwareService.selectAdapter(id, adapterId);
       return NextResponse.json({
         ok: true,
         state,

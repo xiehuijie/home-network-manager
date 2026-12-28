@@ -17,6 +17,8 @@ import type {
 
 export type SoftwareStatusProbeResult = {
   installed: boolean;
+  installBroken?: boolean;
+  installStateDetail?: string;
   installedVersion?: string;
   latestVersion?: string;
   upgradable: boolean;
@@ -132,6 +134,8 @@ export abstract class ManagedSoftware {
         installMethod: this.meta.installMethod,
         homepage: this.meta.homepage,
         installed: probe.installed,
+        installBroken: probe.installBroken || undefined,
+        installStateDetail: probe.installStateDetail,
         inspected: true,
         installedVersion: probe.installedVersion,
         latestVersion: probe.latestVersion,
@@ -178,6 +182,27 @@ export abstract class ManagedSoftware {
     return ctx.streamCommand(cmd, onChunk, signal);
   }
 
+  /** 组合操作：修复 / 重新安装（统一先执行卸载，再执行安装） */
+  async reinstall(
+    ctx: HostExecutionContext,
+    onChunk: (chunk: string) => void,
+    signal?: AbortSignal,
+  ): Promise<StreamActionResult> {
+    onChunk(`[reinstall] 步骤 1/2：正在卸载 ${this.meta.name} ...\n`);
+    const uninstallRes = await this.uninstall(ctx, onChunk, signal);
+    if (signal?.aborted) {
+      return uninstallRes;
+    }
+    if (!uninstallRes.ok) {
+      onChunk(
+        `\n[reinstall] 卸载阶段失败（退出码 ${uninstallRes.exitCode ?? "unknown"}），已中止后续安装。\n`,
+      );
+      return uninstallRes;
+    }
+    onChunk(`\n[reinstall] 步骤 2/2：正在重新安装 ${this.meta.name} ...\n`);
+    return this.install(ctx, onChunk, signal);
+  }
+
   /** 统一动作分发入口，供上层工厂/服务层调用 */
   async executeAction(
     ctx: HostExecutionContext,
@@ -189,6 +214,8 @@ export abstract class ManagedSoftware {
     switch (action) {
       case "install":
         return this.install(ctx, onChunk, signal);
+      case "reinstall":
+        return this.reinstall(ctx, onChunk, signal);
       case "upgrade":
         return this.upgrade(ctx, onChunk, signal);
       case "uninstall":

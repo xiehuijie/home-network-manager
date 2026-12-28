@@ -21,7 +21,6 @@ data
 
 # Generated UI workspace sources (synced cleanly inside Docker build)
 packages/liquid-glass/src
-packages/aceternity-ui/src
 packages/magic-ui/src
 
 # Logs & misc archives

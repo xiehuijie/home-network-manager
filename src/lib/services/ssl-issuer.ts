@@ -1,24 +1,18 @@
-import { createHash, createHmac, randomBytes, X509Certificate } from "node:crypto";
+import { X509Certificate } from "node:crypto";
+import { Resolver } from "node:dns/promises";
 import acme from "acme-client";
 import { parse as parseYaml } from "yaml";
 
-import { runAsRootScript } from "../software/adapters/debian/helpers";
-import { sshHostMonitor } from "../ssh/monitor";
+import { sshExecutor } from "../ssh/executor";
 
+import {
+  createDns01TxtRecord,
+  getDnsProviderLabel,
+  getDnsProviderMeta,
+  resolveDdnsGoProvider,
+} from "./dns-providers";
 import { readServicesWorkspace, upsertCertificateRecord, writeCertFiles } from "./store";
-import type {
-  DnsProviderCredentials,
-  DnsProviderId,
-  ImportedDdnsGoProfile,
-  ServicesWorkspaceState,
-  SslCertificateRecord,
-} from "./types";
-
-const PROVIDER_LABELS: Record<DnsProviderId, string> = {
-  alidns: "阿里云 DNS (AliDNS)",
-  dnspod: "腾讯云 / DNSPod",
-  cloudflare: "Cloudflare",
-};
+import type { ImportedDdnsGoProfile, ServicesWorkspaceState, SslCertificateRecord } from "./types";
 
 /** 用 Node.js 原生 X509Certificate 解析 PEM 证书的签发者与有效期 */
 export function parseX509Metadata(certPem: string): {
@@ -36,18 +30,6 @@ export function parseX509Metadata(certPem: string): {
   } catch {
     return {};
   }
-}
-
-/** 拆分根域名与子域前缀（例如 `_acme-challenge.a.example.com` -> root `example.com`, rr `_acme-challenge.a`） */
-function splitRootDomain(fqdn: string): { rootDomain: string; rr: string } {
-  const clean = fqdn.replace(/\.$/, "").toLowerCase();
-  const parts = clean.split(".");
-  if (parts.length <= 2) {
-    return { rootDomain: clean, rr: "@" };
-  }
-  const rootDomain = parts.slice(-2).join(".");
-  const rr = parts.slice(0, -2).join(".");
-  return { rootDomain, rr };
 }
 
 /** 从目标 SSH 主机读取 ddns-go YAML 配置文件并提取可用的 DNS 凭证与域名 */
@@ -75,7 +57,15 @@ export async function importDdnsGoCredentialsFromHost(
     "fi",
   ].join("\n");
 
-  const res = await sshHostMonitor.runCommandOnHost(hostId, runAsRootScript(probeScript));
+  const res = await sshExecutor.exec(hostId, probeScript, {
+    asRoot: true,
+    meta: {
+      category: "services",
+      kind: "task",
+      reason: "读取节点 DDNS-Go 配置以复用 DNS 凭证",
+      metadata: { action: "SSL 证书凭证读取" },
+    },
+  });
   const pathMatch = /__DDNS_PATH__=(.*)/.exec(res.stdout);
   const sourcePath = pathMatch?.[1]?.trim() ?? "";
   const yamlMatch = /__DDNS_YAML_BEGIN__\r?\n([\s\S]*?)__DDNS_YAML_END__/.exec(res.stdout);
@@ -87,7 +77,10 @@ export async function importDdnsGoCredentialsFromHost(
   return parseDdnsGoYaml(yamlMatch[1], sourcePath);
 }
 
-/** 解析 ddns-go YAML 文本并提取支持的 DNS 服务商凭证 */
+/**
+ * 解析 ddns-go YAML 文本并提取受支持的 9 家 DNS 服务商凭证（其他服务商一律忽略）：
+ * 阿里云、阿里云 ESA、腾讯云、DnsPod、Cloudflare、华为云、百度云、火山引擎、GoDaddy。
+ */
 export function parseDdnsGoYaml(yamlText: string, sourcePath = ""): ImportedDdnsGoProfile[] {
   const doc = parseYaml(yamlText) as {
     dnsconf?: Array<{
@@ -101,29 +94,41 @@ export function parseDdnsGoYaml(yamlText: string, sourcePath = ""): ImportedDdns
   const profiles: ImportedDdnsGoProfile[] = [];
 
   for (const item of list) {
-    const rawName = (item.dns?.name ?? "").trim().toLowerCase();
-    let provider: DnsProviderId | null = null;
-    if (rawName === "alidns" || rawName === "aliyun") provider = "alidns";
-    else if (rawName === "dnspod" || rawName === "tencentcloud") provider = "dnspod";
-    else if (rawName === "cloudflare") provider = "cloudflare";
+    const provider = resolveDdnsGoProvider(item.dns?.name ?? "");
     if (!provider) continue;
 
+    // 剥离 ddns-go 域名中可能携带的自定义参数（如 example.com?Line=default 或 sub:example.com / @:example.com）
     const domains = [
       ...(Array.isArray(item.ipv4?.domains) ? item.ipv4.domains : []),
       ...(Array.isArray(item.ipv6?.domains) ? item.ipv6.domains : []),
     ]
-      .map((d) => String(d).trim())
+      .map((raw) => {
+        const s = (String(raw).trim().split("?")[0] ?? "").trim();
+        if (!s) return "";
+        // 兼容 ddns-go 冒号分隔自定义主域语法（如 sub:example.com -> sub.example.com，@:example.com / :example.com -> example.com）
+        const colonIdx = s.indexOf(":");
+        if (colonIdx !== -1) {
+          const sub = s.slice(0, colonIdx).trim();
+          const root = s.slice(colonIdx + 1).trim();
+          if (!root) return "";
+          if (!sub || sub === "@") return root;
+          return `${sub}.${root}`;
+        }
+        return s;
+      })
       .filter(Boolean);
 
     const id = item.dns?.id?.trim();
     const secret = item.dns?.secret?.trim();
+    const meta = getDnsProviderMeta(provider);
+    const isTokenOnly = meta?.authMode === "token";
 
     profiles.push({
       provider,
-      providerLabel: PROVIDER_LABELS[provider],
-      accessKeyId: provider === "cloudflare" ? undefined : id,
-      accessKeySecret: provider === "cloudflare" ? undefined : secret,
-      apiToken: provider === "cloudflare" ? secret || id : undefined,
+      providerLabel: getDnsProviderLabel(provider),
+      accessKeyId: isTokenOnly ? undefined : id,
+      accessKeySecret: isTokenOnly ? undefined : secret,
+      apiToken: isTokenOnly ? secret || id : undefined,
       domains: [...new Set(domains)],
       sourcePath,
     });
@@ -132,285 +137,188 @@ export function parseDdnsGoYaml(yamlText: string, sourcePath = ""): ImportedDdns
   return profiles;
 }
 
-// ----------------- DNS-01 TXT 记录自动化操作（Cloudflare / AliDNS / TencentCloud） -----------------
-
-async function cfRequest<T>(
-  token: string,
-  path: string,
-  init: RequestInit = {},
-): Promise<{ success: boolean; result: T; errors?: Array<{ message?: string }> }> {
-  const headers = new Headers(init.headers);
-  headers.set("Authorization", `Bearer ${token}`);
-  headers.set("Content-Type", "application/json");
-  const res = await fetch(`https://api.cloudflare.com/client/v4${path}`, {
-    ...init,
-    headers,
-  });
-  return (await res.json()) as {
-    success: boolean;
-    result: T;
-    errors?: Array<{ message?: string }>;
-  };
-}
-
-function aliyunPercentEncode(str: string): string {
-  return encodeURIComponent(str)
-    .replaceAll("!", "%21")
-    .replaceAll("'", "%27")
-    .replaceAll("(", "%28")
-    .replaceAll(")", "%29")
-    .replaceAll("*", "%2A");
-}
-
-async function aliDnsRequest(
-  accessKeyId: string,
-  accessKeySecret: string,
-  params: Record<string, string>,
-): Promise<Record<string, unknown>> {
-  const allParams: Record<string, string> = {
-    Format: "JSON",
-    Version: "2015-01-09",
-    AccessKeyId: accessKeyId,
-    SignatureMethod: "HMAC-SHA1",
-    Timestamp: new Date().toISOString().replace(/\.\d{3}Z$/, "Z"),
-    SignatureVersion: "1.0",
-    SignatureNonce: randomBytes(8).toString("hex"),
-    ...params,
-  };
-
-  const canonicalQuery = Object.keys(allParams)
-    .toSorted()
-    .map((k) => `${aliyunPercentEncode(k)}=${aliyunPercentEncode(allParams[k])}`)
-    .join("&");
-
-  const stringToSign = `GET&%2F&${aliyunPercentEncode(canonicalQuery)}`;
-  const signature = createHmac("sha1", `${accessKeySecret}&`).update(stringToSign).digest("base64");
-
-  const url = `https://alidns.aliyuncs.com/?${canonicalQuery}&Signature=${aliyunPercentEncode(signature)}`;
-  const res = await fetch(url);
-  const data = (await res.json()) as Record<string, unknown>;
-  if (!res.ok) {
-    const msg = typeof data.Message === "string" ? data.Message : String(res.status);
-    throw new Error(`阿里云 DNS API 请求失败: ${msg}`);
-  }
-  return data;
-}
-
-async function dnspodTokenApiRequest(
-  id: string,
-  token: string,
-  endpoint: "Record.Create" | "Record.Remove",
-  params: Record<string, string>,
-): Promise<Record<string, unknown>> {
-  const form = new URLSearchParams({
-    login_token: `${id.trim()},${token.trim()}`,
-    format: "json",
-    lang: "cn",
-    ...params,
-  });
-
-  const res = await fetch(`https://dnsapi.cn/${endpoint}`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/x-www-form-urlencoded",
-      "User-Agent": "home-network-console/1.0 (acme-dns01)",
-    },
-    body: form.toString(),
-  });
-
-  const data = (await res.json()) as {
-    status?: { code?: string; message?: string };
-    record?: { id?: string | number };
-  };
-
-  if (!res.ok || data.status?.code !== "1") {
-    throw new Error(
-      `DNSPod Token API 错误 (${data.status?.code ?? res.status}): ${data.status?.message ?? "未知错误"}`,
-    );
-  }
-  return data as unknown as Record<string, unknown>;
-}
-
-async function tencentDnsRequest(
-  secretId: string,
-  secretKey: string,
-  action: string,
-  payload: Record<string, unknown>,
-): Promise<Record<string, unknown>> {
-  const host = "dnspod.tencentcloudapi.com";
-  const service = "dnspod";
-  const timestamp = Math.floor(Date.now() / 1000);
-  const date = new Date(timestamp * 1000).toISOString().slice(0, 10);
-  const bodyStr = JSON.stringify(payload);
-  const hashedPayload = createHash("sha256").update(bodyStr).digest("hex");
-
-  const canonicalHeaders = `content-type:application/json; charset=utf-8\nhost:${host}\n`;
-  const signedHeaders = "content-type;host";
-  const canonicalRequest = `POST\n/\n\n${canonicalHeaders}\n${signedHeaders}\n${hashedPayload}`;
-
-  const credentialScope = `${date}/${service}/tc3_request`;
-  const stringToSign = `TC3-HMAC-SHA256\n${timestamp}\n${credentialScope}\n${createHash("sha256").update(canonicalRequest).digest("hex")}`;
-
-  const kDate = createHmac("sha256", `TC3${secretKey}`).update(date).digest();
-  const kService = createHmac("sha256", kDate).update(service).digest();
-  const kSigning = createHmac("sha256", kService).update("tc3_request").digest();
-  const signature = createHmac("sha256", kSigning).update(stringToSign).digest("hex");
-
-  const authHeader = `TC3-HMAC-SHA256 Credential=${secretId}/${credentialScope}, SignedHeaders=${signedHeaders}, Signature=${signature}`;
-
-  const res = await fetch(`https://${host}`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json; charset=utf-8",
-      Host: host,
-      "X-TC-Action": action,
-      "X-TC-Version": "2021-03-23",
-      "X-TC-Timestamp": String(timestamp),
-      Authorization: authHeader,
-    },
-    body: bodyStr,
-  });
-
-  const data = (await res.json()) as { Response?: Record<string, unknown> };
-  const resp = data.Response ?? {};
-  if (resp.Error) {
-    const errObj = resp.Error as { Message?: string };
-    throw new Error(`腾讯云 DNSPod API 错误: ${errObj.Message ?? "未知错误"}`);
-  }
-  return resp;
-}
-
-async function createTxtRecord(
-  creds: DnsProviderCredentials,
-  fqdn: string,
-  value: string,
-): Promise<() => Promise<void>> {
-  const { rootDomain, rr } = splitRootDomain(fqdn);
-
-  if (creds.provider === "cloudflare") {
-    const token = creds.apiToken?.trim();
-    if (!token) throw new Error("缺少 Cloudflare API Token。");
-    const zoneRes = await cfRequest<Array<{ id: string }>>(
-      token,
-      `/zones?name=${encodeURIComponent(rootDomain)}`,
-    );
-    const zoneId = zoneRes.result?.[0]?.id;
-    if (!zoneId) throw new Error(`Cloudflare 中未找到域名 Zone：${rootDomain}`);
-
-    const created = await cfRequest<{ id: string }>(token, `/zones/${zoneId}/dns_records`, {
-      method: "POST",
-      body: JSON.stringify({ type: "TXT", name: fqdn, content: value, ttl: 120 }),
-    });
-    if (!created.success || !created.result?.id) {
-      throw new Error(`Cloudflare 创建 TXT 记录失败: ${created.errors?.[0]?.message ?? ""}`);
-    }
-    const recordId = created.result.id;
-    return async () => {
-      await cfRequest(token, `/zones/${zoneId}/dns_records/${recordId}`, {
-        method: "DELETE",
-      }).catch(() => {});
-    };
-  }
-
-  if (creds.provider === "alidns") {
-    if (!creds.accessKeyId || !creds.accessKeySecret) {
-      throw new Error("缺少阿里云 AccessKey ID 或 Secret。");
-    }
-    const created = await aliDnsRequest(creds.accessKeyId, creds.accessKeySecret, {
-      Action: "AddDomainRecord",
-      DomainName: rootDomain,
-      RR: rr,
-      Type: "TXT",
-      Value: value,
-      TTL: "600",
-    });
-    const recordId =
-      typeof created.RecordId === "string" || typeof created.RecordId === "number"
-        ? String(created.RecordId)
-        : "";
-    return async () => {
-      if (recordId) {
-        await aliDnsRequest(creds.accessKeyId!, creds.accessKeySecret!, {
-          Action: "DeleteDomainRecord",
-          RecordId: recordId,
-        }).catch(() => {});
-      }
-    };
-  }
-
-  if (creds.provider === "dnspod") {
-    if (!creds.accessKeyId || !creds.accessKeySecret) {
-      throw new Error("缺少 DNSPod ID/Token 或腾讯云 SecretId/SecretKey。");
-    }
-
-    // 自动兼容双协议：纯数字 ID 走 DNSPod 原生 Token API (dnsapi.cn，与 DDNS-Go 一致)；
-    // 非纯数字（如 AKID...）走腾讯云 API 3.0 (dnspod.tencentcloudapi.com)。
-    if (/^\d+$/.test(creds.accessKeyId.trim())) {
-      const created = await dnspodTokenApiRequest(
-        creds.accessKeyId,
-        creds.accessKeySecret,
-        "Record.Create",
-        {
-          domain: rootDomain,
-          sub_domain: rr,
-          record_type: "TXT",
-          record_line: "默认",
-          value,
-          ttl: "600",
-        },
-      );
-      const recordObj = created.record as { id?: string | number } | undefined;
-      const recordId =
-        typeof recordObj?.id === "string" || typeof recordObj?.id === "number"
-          ? String(recordObj.id)
-          : "";
-      return async () => {
-        if (recordId) {
-          await dnspodTokenApiRequest(creds.accessKeyId!, creds.accessKeySecret!, "Record.Remove", {
-            domain: rootDomain,
-            record_id: recordId,
-          }).catch(() => {});
-        }
-      };
-    }
-
-    const created = await tencentDnsRequest(
-      creds.accessKeyId,
-      creds.accessKeySecret,
-      "CreateRecord",
-      {
-        Domain: rootDomain,
-        SubDomain: rr,
-        RecordType: "TXT",
-        RecordLine: "默认",
-        Value: value,
-        TTL: 600,
-      },
-    );
-    const recordId = Number(created.RecordId ?? 0);
-    return async () => {
-      if (recordId > 0) {
-        await tencentDnsRequest(creds.accessKeyId!, creds.accessKeySecret!, "DeleteRecord", {
-          Domain: rootDomain,
-          RecordId: recordId,
-        }).catch(() => {});
-      }
-    };
-  }
-
-  throw new Error(`不支持的 DNS 服务商：${String(creds.provider)}`);
-}
-
 const globalForIssuance = globalThis as unknown as {
   __hncIssuingCertTasks?: Map<string, Promise<void>>;
+  __hncAutoRenewLastAttempt?: Map<string, number>;
+  __hncAutoRenewSchedulerStarted?: boolean;
 };
 
 const issuingCertTasks: Map<string, Promise<void>> = globalForIssuance.__hncIssuingCertTasks ??
 (globalForIssuance.__hncIssuingCertTasks = new Map<string, Promise<void>>());
 
+const autoRenewLastAttempt: Map<string, number> =
+  globalForIssuance.__hncAutoRenewLastAttempt ??
+  (globalForIssuance.__hncAutoRenewLastAttempt = new Map<string, number>());
+
+/** 到期前 7 天触发自动续签 */
+export const AUTO_RENEW_BEFORE_EXPIRY_MS = 7 * 24 * 60 * 60 * 1000;
+const AUTO_RENEW_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000;
+const AUTO_RENEW_RETRY_COOLDOWN_MS = 6 * 60 * 60 * 1000;
+
 /** 查询指定证书当前是否在后端异步签发中 */
 export function isCertificateIssuing(certId: string): boolean {
   return issuingCertTasks.has(certId);
+}
+
+/**
+ * 判断指定证书是否满足「到期前 7 日自动续签」条件：
+ * 仅对已配置 DNS 凭证、开启 autoRenew（默认 true）且已有到期时间的 ACME 证书生效。
+ */
+export function shouldAutoRenewCertificate(
+  cert: SslCertificateRecord,
+  nowMs = Date.now(),
+): boolean {
+  if (cert.source !== "acme") return false;
+  if (cert.autoRenew === false) return false;
+  if (!cert.dnsCredentials) return false;
+  if (!cert.notAfter) return false;
+  const expiryMs = Date.parse(cert.notAfter);
+  if (!Number.isFinite(expiryMs)) return false;
+  return expiryMs - nowMs <= AUTO_RENEW_BEFORE_EXPIRY_MS;
+}
+
+/**
+ * 扫描所有证书，对满足到期前 7 日自动续签条件的 ACME 证书启动后台续签任务。
+ * 返回本次触发续签的证书 ID 列表。
+ */
+export function runAutoRenewCheck(nowMs = Date.now()): string[] {
+  const state = readServicesWorkspace();
+  const triggered: string[] = [];
+
+  for (const cert of state.certificates) {
+    if (!shouldAutoRenewCertificate(cert, nowMs)) continue;
+    if (isCertificateIssuing(cert.id)) continue;
+
+    const lastAttempt = autoRenewLastAttempt.get(cert.id) ?? 0;
+    if (nowMs - lastAttempt < AUTO_RENEW_RETRY_COOLDOWN_MS) continue;
+
+    autoRenewLastAttempt.set(cert.id, nowMs);
+    try {
+      startAcmeCertificateIssuance(cert.id);
+      triggered.push(cert.id);
+    } catch {
+      // 忽略单条证书配置异常，继续检查其余证书
+    }
+  }
+
+  return triggered;
+}
+
+/**
+ * 启动全局 ACME 证书自动续签后台调度器（每 6 小时检查一次，启动 30 秒后首次检查）。
+ */
+export function ensureCertAutoRenewSchedulerStarted(): void {
+  if (globalForIssuance.__hncAutoRenewSchedulerStarted) return;
+  globalForIssuance.__hncAutoRenewSchedulerStarted = true;
+
+  const initialTimer = setTimeout(() => {
+    try {
+      runAutoRenewCheck();
+    } catch {
+      // ignore scheduler error
+    }
+  }, 30_000);
+  initialTimer.unref();
+
+  const intervalTimer = setInterval(() => {
+    try {
+      runAutoRenewCheck();
+    } catch {
+      // ignore scheduler error
+    }
+  }, AUTO_RENEW_CHECK_INTERVAL_MS);
+  intervalTimer.unref();
+}
+
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i += 1) {
+    let c = i;
+    for (let k = 0; k < 8; k += 1) {
+      c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+function crc32(buf: Buffer): number {
+  let crc = 0xffffffff;
+  for (let i = 0; i < buf.length; i += 1) {
+    crc = CRC32_TABLE[(crc ^ buf[i]) & 0xff] ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+/**
+ * 将证书 PEM 与私钥 PEM 打包为无压缩标准 ZIP（零外部依赖），
+ * 方便用户一键下载并直接部署到 Nginx / 其他反向代理。
+ */
+export function buildCertZipBuffer(files: Array<{ name: string; content: string }>): Buffer {
+  const localParts: Buffer[] = [];
+  const centralParts: Buffer[] = [];
+  let offset = 0;
+
+  for (const file of files) {
+    const nameBuf = Buffer.from(file.name, "utf8");
+    const dataBuf = Buffer.from(file.content, "utf8");
+    const checksum = crc32(dataBuf);
+
+    const localHeader = Buffer.alloc(30);
+    localHeader.writeUInt32LE(0x04034b50, 0);
+    localHeader.writeUInt16LE(20, 4);
+    localHeader.writeUInt16LE(0x0800, 6);
+    localHeader.writeUInt16LE(0, 8);
+    localHeader.writeUInt16LE(0, 10);
+    localHeader.writeUInt16LE(0, 12);
+    localHeader.writeUInt32LE(checksum, 14);
+    localHeader.writeUInt32LE(dataBuf.length, 18);
+    localHeader.writeUInt32LE(dataBuf.length, 22);
+    localHeader.writeUInt16LE(nameBuf.length, 26);
+    localHeader.writeUInt16LE(0, 28);
+
+    localParts.push(localHeader, nameBuf, dataBuf);
+
+    const centralHeader = Buffer.alloc(46);
+    centralHeader.writeUInt32LE(0x02014b50, 0);
+    centralHeader.writeUInt16LE(20, 4);
+    centralHeader.writeUInt16LE(20, 6);
+    centralHeader.writeUInt16LE(0x0800, 8);
+    centralHeader.writeUInt16LE(0, 10);
+    centralHeader.writeUInt16LE(0, 12);
+    centralHeader.writeUInt16LE(0, 14);
+    centralHeader.writeUInt32LE(checksum, 16);
+    centralHeader.writeUInt32LE(dataBuf.length, 20);
+    centralHeader.writeUInt32LE(dataBuf.length, 24);
+    centralHeader.writeUInt16LE(nameBuf.length, 28);
+    centralHeader.writeUInt16LE(0, 30);
+    centralHeader.writeUInt16LE(0, 32);
+    centralHeader.writeUInt16LE(0, 34);
+    centralHeader.writeUInt16LE(0, 36);
+    centralHeader.writeUInt32LE(0, 38);
+    centralHeader.writeUInt32LE(offset, 42);
+
+    centralParts.push(centralHeader, nameBuf);
+    offset += localHeader.length + nameBuf.length + dataBuf.length;
+  }
+
+  const centralBuf = Buffer.concat(centralParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(0, 4);
+  eocd.writeUInt16LE(0, 6);
+  eocd.writeUInt16LE(files.length, 8);
+  eocd.writeUInt16LE(files.length, 10);
+  eocd.writeUInt32LE(centralBuf.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  eocd.writeUInt16LE(0, 20);
+
+  return Buffer.concat([...localParts, centralBuf, eocd]);
+}
+
+/** 查询当前是否存在正在执行中的 ACME 证书签发任务 */
+export function hasIssuingCertificates(): boolean {
+  return issuingCertTasks.size > 0;
 }
 
 /**
@@ -436,7 +344,7 @@ export async function startAcmeCertificateIssuance(
     return state;
   }
 
-  const { state: nextState } = await upsertCertificateRecord({
+  const { state: nextState } = upsertCertificateRecord({
     ...certRecord,
     status: "issuing",
     lastError: undefined,
@@ -451,6 +359,136 @@ export async function startAcmeCertificateIssuance(
 
   issuingCertTasks.set(certId, task);
   return nextState;
+}
+
+const PUBLIC_DNS_SERVERS = ["119.29.29.29", "223.5.5.5", "8.8.8.8", "1.1.1.1"];
+
+const DOH_JSON_ENDPOINTS = ["https://doh.pub/dns-query", "https://dns.alidns.com/resolve"];
+
+function stripTxtQuotes(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    return trimmed.slice(1, -1);
+  }
+  return trimmed;
+}
+
+/**
+ * 查找指定 FQDN 对应权威 DNS 服务器的 IPv4 地址列表，避免本地路由器/ISP 递归缓存干扰。
+ */
+async function resolveAuthoritativeNsIps(fqdn: string): Promise<string[]> {
+  const lookupResolver = new Resolver();
+  lookupResolver.setServers(PUBLIC_DNS_SERVERS);
+
+  const labels = fqdn.replace(/\.$/, "").toLowerCase().split(".").filter(Boolean);
+  for (let i = 0; i <= labels.length - 2; i += 1) {
+    const candidate = labels.slice(i).join(".");
+    try {
+      const nsHosts = await lookupResolver.resolveNs(candidate);
+      if (!nsHosts.length) continue;
+
+      const ipLists = await Promise.all(
+        nsHosts.slice(0, 4).map((host) => lookupResolver.resolve4(host).catch(() => [])),
+      );
+      const ips = [...new Set(ipLists.flat().filter(Boolean))];
+      if (ips.length > 0) return ips;
+    } catch {
+      // 继续向上级域名查找 NS
+    }
+  }
+  return [];
+}
+
+async function queryTxtViaResolver(servers: string[], fqdn: string): Promise<string[]> {
+  if (servers.length === 0) return [];
+  const resolver = new Resolver();
+  resolver.setServers(servers);
+  try {
+    const records = await resolver.resolveTxt(fqdn);
+    return records.map((chunks) => chunks.join(""));
+  } catch {
+    return [];
+  }
+}
+
+async function queryTxtViaDoh(fqdn: string): Promise<string[]> {
+  const values: string[] = [];
+  for (const endpoint of DOH_JSON_ENDPOINTS) {
+    try {
+      const url = `${endpoint}?name=${encodeURIComponent(fqdn)}&type=TXT`;
+      const res = await fetch(url, {
+        headers: { Accept: "application/dns-json" },
+        signal: AbortSignal.timeout(5_000),
+      });
+      if (!res.ok) continue;
+      const data = (await res.json()) as {
+        Answer?: Array<{ type?: number; data?: string }>;
+      };
+      for (const ans of data.Answer ?? []) {
+        if (ans.type === 16 && typeof ans.data === "string") {
+          values.push(stripTxtQuotes(ans.data));
+        }
+      }
+      if (values.length > 0) return values;
+    } catch {
+      // 忽略单个 DoH 端点异常，尝试下一个
+    }
+  }
+  return values;
+}
+
+/**
+ * 轮询权威 NS 与公共 DNS/DoH，确认 ACME DNS-01 TXT 记录已实际生效，
+ * 避免固定 sleep 过短或本地 DNS 缓存导致 acme-client 误报 TXT record not found。
+ */
+export async function waitForDnsTxtPropagation(
+  fqdn: string,
+  expectedValue: string,
+  options: { timeoutMs?: number; intervalMs?: number; initialDelayMs?: number } = {},
+): Promise<void> {
+  const timeoutMs = options.timeoutMs ?? 120_000;
+  const intervalMs = options.intervalMs ?? 5_000;
+  const initialDelayMs = options.initialDelayMs ?? 5_000;
+
+  if (initialDelayMs > 0) {
+    await new Promise((resolve) => setTimeout(resolve, initialDelayMs));
+  }
+
+  const authoritativeIps = await resolveAuthoritativeNsIps(fqdn);
+  const deadline = Date.now() + timeoutMs;
+
+  while (Date.now() <= deadline) {
+    // 1. 优先直连权威 NS 校验（绕过本地与公共递归缓存，尤其适配 *.domain + domain 同名多 TXT 场景）
+    if (authoritativeIps.length > 0) {
+      const authValues = await queryTxtViaResolver(authoritativeIps, fqdn);
+      if (authValues.includes(expectedValue)) {
+        // 权威 NS 已生效，额外等待 5s 便于 Let's Encrypt 全球多视角节点同步
+        await new Promise((resolve) => setTimeout(resolve, 5_000));
+        return;
+      }
+    }
+
+    // 2. 公共 DoH 兜底（应对宿主机防火墙/代理拦截 UDP 53 的情况）
+    const dohValues = await queryTxtViaDoh(fqdn);
+    if (dohValues.includes(expectedValue)) {
+      await new Promise((resolve) => setTimeout(resolve, 3_000));
+      return;
+    }
+
+    // 3. 公共递归 DNS 兜底
+    const pubValues = await queryTxtViaResolver(PUBLIC_DNS_SERVERS, fqdn);
+    if (pubValues.includes(expectedValue)) {
+      await new Promise((resolve) => setTimeout(resolve, 3_000));
+      return;
+    }
+
+    if (Date.now() + intervalMs > deadline) break;
+    await new Promise((resolve) => setTimeout(resolve, intervalMs));
+  }
+
+  throw new Error(
+    `DNS TXT 记录未在 ${Math.round(timeoutMs / 1000)} 秒内生效（${fqdn}），请检查 DNS 服务商凭证、域名归属与解析生效状态。`,
+  );
 }
 
 /**
@@ -470,7 +508,16 @@ export async function issueAcmeCertificate(certId: string): Promise<SslCertifica
     throw new Error("请先配置 DNS 服务商凭证（或从 DDNS-Go 导入）后再签发证书。");
   }
 
-  const cleanupCallbacks: Array<() => Promise<void>> = [];
+  // 按单条 challenge（fqdn + keyAuthorization）独立管理清理函数，
+  // 防止 *.example.com 与 example.com 并发校验时，先完成的 challenge 误删另一条仍在校验中的 TXT 记录。
+  const cleanupMap = new Map<string, () => Promise<void>>();
+  const cleanupAllRemaining = async () => {
+    const entries = [...cleanupMap.entries()];
+    cleanupMap.clear();
+    for (const [, fn] of entries) {
+      await fn().catch(() => {});
+    }
+  };
 
   try {
     const accountKey = await acme.crypto.createPrivateKey();
@@ -489,28 +536,40 @@ export async function issueAcmeCertificate(certId: string): Promise<SslCertifica
       email: certRecord.email || undefined,
       termsOfServiceAgreed: true,
       challengePriority: ["dns-01"],
-      skipChallengeVerification: false,
+      // 我们已在 challengeCreateFn 中通过权威 NS / DoH 轮询确认 TXT 记录生效，
+      // 跳过 acme-client 内置的单次本地 DNS 预检，避免本地 DNS 缓存或并发多 TXT 场景误报 TXT record not found。
+      skipChallengeVerification: true,
       challengeCreateFn: async (authz, _challenge, keyAuthorization) => {
         const domain = authz.identifier.value.replace(/^\*\./, "");
         const fqdn = `_acme-challenge.${domain}`;
-        const cleanup = await createTxtRecord(certRecord.dnsCredentials!, fqdn, keyAuthorization);
-        cleanupCallbacks.push(cleanup);
-        // 等待 DNS TXT 记录在全球递归解析器生效
-        await new Promise((resolve) => setTimeout(resolve, 15_000));
+        const cleanupKey = `${fqdn}:${keyAuthorization}`;
+        const cleanup = await createDns01TxtRecord(
+          certRecord.dnsCredentials!,
+          fqdn,
+          keyAuthorization,
+        );
+        cleanupMap.set(cleanupKey, cleanup);
+        await waitForDnsTxtPropagation(fqdn, keyAuthorization);
       },
-      challengeRemoveFn: async () => {
-        while (cleanupCallbacks.length > 0) {
-          const fn = cleanupCallbacks.pop();
-          if (fn) await fn();
+      challengeRemoveFn: async (authz, _challenge, keyAuthorization) => {
+        const domain = authz.identifier.value.replace(/^\*\./, "");
+        const fqdn = `_acme-challenge.${domain}`;
+        const cleanupKey = `${fqdn}:${keyAuthorization}`;
+        const fn = cleanupMap.get(cleanupKey);
+        if (fn) {
+          cleanupMap.delete(cleanupKey);
+          await fn().catch(() => {});
         }
       },
     });
+
+    await cleanupAllRemaining();
 
     const keyPem = keyBuf.toString("utf8");
     writeCertFiles(certRecord.id, certPem, keyPem);
     const meta = parseX509Metadata(certPem);
 
-    const { cert } = await upsertCertificateRecord({
+    const { cert } = upsertCertificateRecord({
       ...certRecord,
       status: "valid",
       issuer: meta.issuer ?? "Let's Encrypt",
@@ -521,12 +580,9 @@ export async function issueAcmeCertificate(certId: string): Promise<SslCertifica
     });
     return cert;
   } catch (err) {
-    while (cleanupCallbacks.length > 0) {
-      const fn = cleanupCallbacks.pop();
-      if (fn) await fn();
-    }
+    await cleanupAllRemaining();
     const message = err instanceof Error ? err.message : "ACME 证书签发失败";
-    await upsertCertificateRecord({
+    upsertCertificateRecord({
       ...certRecord,
       status: "error",
       lastError: message,

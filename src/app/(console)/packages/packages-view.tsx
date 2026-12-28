@@ -25,30 +25,46 @@ import type {
 } from "@/lib/software/types";
 import type { SshHostPublic } from "@/lib/ssh/types";
 
+import { confirmAction } from "../components/console-feedback";
 import { DraggableGlassDialog } from "../components/draggable-glass-dialog";
 import { useTerminalDesktop } from "../terminal-desktop-context";
+import { Fail2banManagerModal } from "./fail2ban-manager-modal";
 
 /**
  * 解析该软件通过后端统一注册机制声明的专属额外操作列表，
  * 同时向后兼容尚未重新刷新的旧缓存（仅含 webPreview 字段）。
  */
 function resolveSoftwareExtraActions(item: SoftwareStatusSnapshot): SoftwareExtraAction[] {
-  if (!item.installed) return [];
-  if (item.extraActions && item.extraActions.length > 0) {
-    return item.extraActions;
+  const base: SoftwareExtraAction[] =
+    item.extraActions && item.extraActions.length > 0
+      ? [...item.extraActions]
+      : item.installed && item.webPreview
+        ? [
+            {
+              id: "web-panel",
+              label: item.webPreview.label || "Web 面板",
+              kind: "web-preview",
+              tone: "primary",
+              preview: item.webPreview,
+            },
+          ]
+        : [];
+
+  if (
+    item.id === "fail2ban" &&
+    item.installed &&
+    !base.some((a) => a.kind === "native-panel" && a.panelId === "fail2ban")
+  ) {
+    base.unshift({
+      id: "fail2ban-panel",
+      label: "打开 Fail2ban 管理面板",
+      kind: "native-panel",
+      panelId: "fail2ban",
+      tone: "primary",
+    });
   }
-  if (item.webPreview) {
-    return [
-      {
-        id: "web-panel",
-        label: item.webPreview.label || "Web 面板",
-        kind: "web-preview",
-        tone: "primary",
-        preview: item.webPreview,
-      },
-    ];
-  }
-  return [];
+
+  return base;
 }
 
 function RefreshIcon({ spinning }: { spinning?: boolean }) {
@@ -120,6 +136,22 @@ function formatInstallMethodLabel(method: SoftwareStatusSnapshot["installMethod"
 function renderServiceBadge(item: SoftwareStatusSnapshot) {
   if (!item.inspected) {
     return <span className="text-xs opacity-45">未获取</span>;
+  }
+
+  if (item.installBroken) {
+    return (
+      <span
+        title={item.installStateDetail}
+        className="inline-flex items-center gap-1.5 rounded-full bg-rose-500/12 px-2.5 py-0.5 text-xs font-medium text-rose-700 dark:text-rose-300"
+      >
+        <span className="size-1.5 rounded-full bg-rose-500" />
+        安装未完成
+      </span>
+    );
+  }
+
+  if (!item.installed) {
+    return <span className="text-xs opacity-45">—</span>;
   }
 
   const { active, enabled, unit } = item.service;
@@ -219,6 +251,7 @@ export function PackagesView() {
   const [activeTab, setActiveTab] = useState<"presets" | "system">("presets");
   const [pkgSearch, setPkgSearch] = useState("");
   const [detailSoftwareId, setDetailSoftwareId] = useState<string | null>(null);
+  const [fail2banPanelOpen, setFail2banPanelOpen] = useState(false);
 
   const [verifying, setVerifying] = useState(false);
   const [refreshingLocal, setRefreshingLocal] = useState(false);
@@ -458,8 +491,18 @@ export function PackagesView() {
   };
 
   /** 执行软件注册的专属额外操作（同域 Web 面板预览或后端任务命令） */
-  const handleRunExtraAction = (item: SoftwareStatusSnapshot, action: SoftwareExtraAction) => {
+  const handleRunExtraAction = async (
+    item: SoftwareStatusSnapshot,
+    action: SoftwareExtraAction,
+  ) => {
     if (!selectedHostId) return;
+    if (action.kind === "native-panel") {
+      if (action.panelId === "fail2ban") {
+        setFail2banPanelOpen(true);
+      }
+      return;
+    }
+
     if (action.kind === "web-preview") {
       openServicePreview({
         title: `${item.name} · ${action.label} · ${activeHostName}`,
@@ -473,7 +516,13 @@ export function PackagesView() {
       return;
     }
 
-    if (action.confirmMessage && !window.confirm(action.confirmMessage)) {
+    if (
+      action.confirmMessage &&
+      !(await confirmAction(action.confirmMessage, {
+        title: action.label,
+        confirmLabel: "继续执行",
+      }))
+    ) {
       return;
     }
 
@@ -612,7 +661,7 @@ export function PackagesView() {
           </span>
           <h3 className="text-base font-medium">尚未添加任何 SSH 主机</h3>
           <p className="max-w-md text-xs leading-relaxed opacity-70">
-            请先前往「SSH 主机管理」添加主机，再回到此处绑定系统管理适配器。
+            请先前往「主机管理」添加主机，再回到此处绑定系统管理适配器。
           </p>
         </GlassCard>
       ) : (
@@ -821,7 +870,7 @@ export function PackagesView() {
 
                   {softwareList.map((item) => {
                     const isSingleRefreshing = refreshingSoftwareId === item.id;
-                    const canControlService = Boolean(item.service.unit);
+                    const canControlService = Boolean(item.installed && item.service.unit);
                     const extraActions = resolveSoftwareExtraActions(item);
 
                     const menuItems: ReactNode[] = [
@@ -871,7 +920,17 @@ export function PackagesView() {
 
                     menuItems.push(<GlassDropdownMenuSeparator key="sep-install" />);
 
-                    if (!item.installed) {
+                    if (item.installBroken) {
+                      menuItems.push(
+                        <GlassDropdownMenuItem
+                          key="repair-install"
+                          disabled={hasRunningTask}
+                          onSelect={() => handleRunSoftwareAction(item, "reinstall", "修复安装")}
+                        >
+                          修复 / 重新安装 {item.name}
+                        </GlassDropdownMenuItem>,
+                      );
+                    } else if (!item.installed) {
                       menuItems.push(
                         <GlassDropdownMenuItem
                           key="install"
@@ -893,7 +952,7 @@ export function PackagesView() {
                         <GlassDropdownMenuItem
                           key="reinstall"
                           disabled={hasRunningTask}
-                          onSelect={() => handleRunSoftwareAction(item, "install", "重新安装")}
+                          onSelect={() => handleRunSoftwareAction(item, "reinstall", "重新安装")}
                         >
                           重新安装
                         </GlassDropdownMenuItem>,
@@ -960,16 +1019,22 @@ export function PackagesView() {
                       }
                     }
 
-                    if (item.installed) {
+                    if (item.installed || item.installBroken) {
                       menuItems.push(
                         <GlassDropdownMenuSeparator key="sep-uninstall" />,
                         <GlassDropdownMenuItem
                           key="uninstall"
                           disabled={hasRunningTask}
                           className="text-rose-600 dark:text-rose-400"
-                          onSelect={() => handleRunSoftwareAction(item, "uninstall", "卸载")}
+                          onSelect={() =>
+                            handleRunSoftwareAction(
+                              item,
+                              "uninstall",
+                              item.installBroken ? "卸载清理" : "卸载",
+                            )
+                          }
                         >
-                          卸载 {item.name}
+                          {item.installBroken ? `卸载清理 ${item.name}` : `卸载 ${item.name}`}
                         </GlassDropdownMenuItem>,
                       );
                     }
@@ -1019,6 +1084,24 @@ export function PackagesView() {
                                 </span>
                               ) : null}
                             </div>
+                          ) : item.installBroken ? (
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span
+                                title={item.installStateDetail ?? "软件包安装或配置未完成"}
+                                className="inline-flex items-center gap-1 rounded-full bg-rose-500/12 px-2 py-0.5 text-[11px] font-medium text-rose-700 dark:text-rose-300"
+                              >
+                                <span className="size-1.5 rounded-full bg-rose-500" />
+                                安装异常
+                              </span>
+                              {item.installedVersion ? (
+                                <span
+                                  className="truncate font-mono text-xs opacity-70"
+                                  title={item.installedVersion}
+                                >
+                                  {item.installedVersion}
+                                </span>
+                              ) : null}
+                            </div>
                           ) : (
                             <span className="inline-flex items-center gap-1 rounded-full bg-slate-900/6 px-2 py-0.5 text-[11px] font-medium opacity-65 dark:bg-white/10">
                               未安装
@@ -1058,7 +1141,17 @@ export function PackagesView() {
 
                         {/* 操作区 */}
                         <div className="flex items-center justify-end gap-1.5">
-                          {item.inspected && !item.installed ? (
+                          {item.inspected && item.installBroken ? (
+                            <GlassButton
+                              size="sm"
+                              material="tinted"
+                              className="bg-rose-600 text-white"
+                              disabled={hasRunningTask}
+                              onClick={() => handleRunSoftwareAction(item, "reinstall", "修复安装")}
+                            >
+                              修复
+                            </GlassButton>
+                          ) : item.inspected && !item.installed ? (
                             <GlassButton
                               size="sm"
                               material="tinted"
@@ -1273,7 +1366,9 @@ export function PackagesView() {
                     ? "尚未探测"
                     : detailSoftware.installed
                       ? "已安装"
-                      : "未安装",
+                      : detailSoftware.installBroken
+                        ? `安装异常${detailSoftware.installStateDetail ? ` (${detailSoftware.installStateDetail})` : ""}`
+                        : "未安装",
                 },
                 {
                   label: "当前版本",
@@ -1379,6 +1474,11 @@ export function PackagesView() {
             })()
           : null}
       </DraggableGlassDialog>
+
+      <Fail2banManagerModal
+        host={fail2banPanelOpen ? (hosts.find((h) => h.id === selectedHostId) ?? null) : null}
+        onClose={() => setFail2banPanelOpen(false)}
+      />
     </div>
   );
 }

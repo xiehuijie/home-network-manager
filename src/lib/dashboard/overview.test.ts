@@ -30,7 +30,7 @@ describe("dashboard / overview aggregator", () => {
   });
 
   it("aggregates nodes, mesh, services, 24h traffic, and transparent proxy cleanly", async () => {
-    await upsertProxyService({
+    upsertProxyService({
       name: "NAS",
       domains: ["nas.home.local"],
       listenPort: 443,
@@ -40,7 +40,7 @@ describe("dashboard / overview aggregator", () => {
       sslEnabled: true,
     });
 
-    await upsertProxySubscription({
+    upsertProxySubscription({
       name: "主力订阅",
       url: "https://example.com/sub.yaml",
     });

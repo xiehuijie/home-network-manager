@@ -7,8 +7,19 @@ import {
   compareVersions,
   isValidAptPackageName,
   parseAptUpgradableList,
+  queryAptPackageStatus,
 } from "./adapters/debian/helpers";
 import { mapUnameToDdnsGoArch, parseDdnsGoVersion } from "./adapters/debian/software/ddns-go";
+import {
+  buildDeployDpanelScript,
+  buildDockerDaemonProxySyncScript,
+  DockerSoftware,
+  DPANEL_CONTAINER_NAME,
+  DPANEL_IMAGE_ALIYUN,
+  DPANEL_IMAGE_DOCKERHUB,
+  extractDockerSemver,
+  parseDockerMappedPort,
+} from "./adapters/debian/software/docker";
 import { mapUnameToMihomoArch, parseMihomoVersion } from "./adapters/debian/software/mihomo";
 import { getSystemAdapter, listSystemAdapterMetas } from "./registry";
 import { HostSoftwareService } from "./service";
@@ -54,7 +65,7 @@ describe("System-level software adapter architecture & backend cache", () => {
     }
   });
 
-  it("registers Debian adapter with nginx, ddns-go, wireguard, fail2ban, and mihomo as sibling presets", () => {
+  it("registers Debian adapter with nginx, ddns-go, wireguard, fail2ban, mihomo, docker, curl, and wget as sibling presets", () => {
     const adapters = listSystemAdapterMetas();
     const debian = adapters.find((a) => a.id === "debian");
     expect(debian).toBeDefined();
@@ -65,12 +76,18 @@ describe("System-level software adapter architecture & backend cache", () => {
       "wireguard",
       "fail2ban",
       "mihomo",
+      "docker",
+      "curl",
+      "wget",
     ]);
 
     const adapterInstance = getSystemAdapter("debian");
     expect(adapterInstance.getSoftware("ddns-go")?.meta.installMethod).toBe("binary");
     expect(adapterInstance.getSoftware("mihomo")?.meta.installMethod).toBe("binary");
+    expect(adapterInstance.getSoftware("docker")?.meta.installMethod).toBe("script");
     expect(adapterInstance.getSoftware("nginx")?.meta.installMethod).toBe("apt");
+    expect(adapterInstance.getSoftware("curl")?.meta.installMethod).toBe("apt");
+    expect(adapterInstance.getSoftware("wget")?.meta.installMethod).toBe("apt");
     expect(adapterInstance.getSystemActions().length).toBeGreaterThanOrEqual(2);
   });
 
@@ -159,6 +176,44 @@ describe("System-level software adapter architecture & backend cache", () => {
           exitCode: 0,
         };
       }
+      if (cmd.includes("dpkg-query -W") && cmd.includes('"curl"')) {
+        return {
+          stdout: "DPKG=install ok installed|\t|8.11.0-1\nCAND=8.11.0-1\n",
+          stderr: "",
+          exitCode: 0,
+        };
+      }
+      if (cmd.includes("dpkg-query -W") && cmd.includes('"wget"')) {
+        return {
+          stdout: "DPKG=install ok installed|\t|1.24.5-2\nCAND=1.25.0-1\n",
+          stderr: "",
+          exitCode: 0,
+        };
+      }
+      if (cmd.includes("command -v curl")) {
+        return {
+          stdout: [
+            "BIN=/usr/bin/curl",
+            "VER_LINE=curl 8.11.0 (x86_64-pc-linux-gnu) libcurl/8.11.0 OpenSSL/3.4.0",
+            "PROTOCOLS=http https socks5",
+            "FEATURES=HTTP2 HTTP3 IPv6 SSL",
+          ].join("\n"),
+          stderr: "",
+          exitCode: 0,
+        };
+      }
+      if (cmd.includes("command -v wget")) {
+        return {
+          stdout: [
+            "BIN=/usr/bin/wget",
+            "CONF=/etc/wgetrc",
+            "VER_LINE=GNU Wget 1.24.5 built on linux-gnu.",
+            "FEATURES=+cares +digest +https +ipv6",
+          ].join("\n"),
+          stderr: "",
+          exitCode: 0,
+        };
+      }
       if (cmd.includes("HAS_WG=")) {
         return {
           stdout:
@@ -182,6 +237,27 @@ describe("System-level software adapter architecture & backend cache", () => {
           exitCode: 0,
         };
       }
+      if (cmd.includes("DOCKER_BIN=")) {
+        return {
+          stdout: [
+            "DOCKER_BIN=/usr/bin/docker",
+            "DOCKER_VER=Docker version 28.1.1, build 4eba377",
+            "COMPOSE_VER=2.35.1",
+            "BUILDX_VER=github.com/docker/buildx v0.22.0",
+            "DPKG=install ok installed|\t|5:28.1.1-1~debian.13~trixie",
+            "CAND=5:28.2.0-1~debian.13~trixie",
+            "APT_UPG=1",
+            "INFO=28.1.1|2|0|1|5|overlay2|systemd|/var/lib/docker",
+            `PANEL_NAME=${DPANEL_CONTAINER_NAME}`,
+            `PANEL_STATE=running|${DPANEL_IMAGE_ALIYUN}`,
+            "PANEL_PORT_RAW=0.0.0.0:8807",
+            "DAEMON_PROXY=http://127.0.0.1:7890",
+            "USER_IN_GROUP=1",
+          ].join("\n"),
+          stderr: "",
+          exitCode: 0,
+        };
+      }
       if (cmd.includes("systemctl list-unit-files")) {
         if (cmd.includes("nginx.service")) {
           return {
@@ -197,6 +273,13 @@ describe("System-level software adapter architecture & backend cache", () => {
             exitCode: 0,
           };
         }
+        if (cmd.includes("docker.service")) {
+          return {
+            stdout: "FOUND=1\nUNIT=docker.service\nACTIVE=active\nENABLED=enabled\n",
+            stderr: "",
+            exitCode: 0,
+          };
+        }
         return { stdout: "FOUND=0\n", stderr: "", exitCode: 0 };
       }
       return { stdout: "", stderr: "", exitCode: 0 };
@@ -205,7 +288,7 @@ describe("System-level software adapter architecture & backend cache", () => {
     const verified = await serviceA.verifyAdapter("host-debian-1", { autoDetect: true }, mockCtx);
     expect(verified.verification.ok).toBe(true);
     expect(verified.state.adapterId).toBe("debian");
-    expect(verified.state.software).toHaveLength(5);
+    expect(verified.state.software).toHaveLength(8);
     expect(verified.state.software.every((s) => s.inspected === false)).toBe(true);
 
     const refreshed = await serviceA.refreshHostSoftware("host-debian-1", {}, mockCtx);
@@ -238,6 +321,37 @@ describe("System-level software adapter architecture & backend cache", () => {
     expect(ddns?.details?.find((d) => d.label === "二进制路径")?.value).toBe(
       "/usr/local/bin/ddns-go",
     );
+
+    const docker = cachedFromB.software.find((s) => s.id === "docker");
+    expect(docker?.installed).toBe(true);
+    expect(docker?.installedVersion).toBe("28.1.1");
+    expect(docker?.latestVersion).toBe("28.2.0");
+    expect(docker?.upgradable).toBe(true);
+    expect(docker?.service.active).toBe("active");
+    expect(docker?.webPreview).toEqual({
+      label: "Docker 管理面板",
+      port: 8807,
+      scheme: "http",
+      path: "/",
+    });
+    expect(docker?.extraActions?.map((a) => a.id)).toContain("web-panel");
+    expect(docker?.extraActions?.map((a) => a.id)).toContain("dpanel-deploy");
+    expect(docker?.details?.find((d) => d.label === "容器数量")?.value).toBe("2 运行中 / 共 3 个");
+
+    const curl = cachedFromB.software.find((s) => s.id === "curl");
+    expect(curl?.installed).toBe(true);
+    expect(curl?.installedVersion).toBe("8.11.0-1");
+    expect(curl?.upgradable).toBe(false);
+    expect(curl?.service.active).toBe("none");
+    expect(curl?.details?.find((d) => d.label === "二进制路径")?.value).toBe("/usr/bin/curl");
+
+    const wget = cachedFromB.software.find((s) => s.id === "wget");
+    expect(wget?.installed).toBe(true);
+    expect(wget?.installedVersion).toBe("1.24.5-2");
+    expect(wget?.latestVersion).toBe("1.25.0-1");
+    expect(wget?.upgradable).toBe(true);
+    expect(wget?.service.active).toBe("none");
+    expect(wget?.details?.find((d) => d.label === "全局配置文件")?.value).toBe("/etc/wgetrc");
 
     expect(cachedFromB.systemUpgradable).toHaveLength(1);
     expect(cachedFromB.systemUpgradable[0].name).toBe("openssl");
@@ -291,5 +405,179 @@ describe("System-level software adapter architecture & backend cache", () => {
     sub?.unsubscribe();
     expect(manager.dismissTask(created.id).ok).toBe(true);
     expect(manager.listTasks()).toHaveLength(0);
+  });
+
+  it("handles Docker version parsing, residual data cleanup action, and symmetric install/uninstall scripts", async () => {
+    expect(extractDockerSemver("Docker version 28.1.1, build 4eba377")).toBe("28.1.1");
+    expect(extractDockerSemver("5:29.1.5-1~debian.13~trixie")).toBe("29.1.5");
+    expect(extractDockerSemver("docker-v29.2.0")).toBe("29.2.0");
+    expect(extractDockerSemver("(none)")).toBeUndefined();
+
+    expect(parseDockerMappedPort("0.0.0.0:8807\n[::]:8807")).toBe(8807);
+    expect(parseDockerMappedPort("[::]:18807")).toBe(18807);
+    expect(parseDockerMappedPort("")).toBeUndefined();
+
+    const docker = new DockerSoftware();
+
+    // 1. 未安装但存在残留数据目录时：不暴露 web-panel，暴露危险操作 docker-purge-data
+    const uninstalledCtx = createMockContext("host-docker-residual", (cmd) => {
+      if (cmd.includes("DOCKER_BIN=")) {
+        return {
+          stdout: [
+            "DOCKER_BIN=",
+            "DPKG=",
+            "CAND=5:28.2.0-1~debian.13~trixie",
+            "RESIDUAL=/var/lib/docker (1.4G)",
+          ].join("\n"),
+          stderr: "",
+          exitCode: 0,
+        };
+      }
+      return { stdout: "FOUND=0\n", stderr: "", exitCode: 0 };
+    });
+
+    const snap = await docker.inspect(uninstalledCtx);
+    expect(snap.installed).toBe(false);
+    expect(snap.latestVersion).toBe("28.2.0");
+    expect(snap.webPreview).toBeUndefined();
+    expect(snap.extraActions).toHaveLength(1);
+    expect(snap.extraActions?.[0]?.id).toBe("docker-purge-data");
+    expect(snap.extraActions?.[0]?.tone).toBe("danger");
+
+    // 2. 代理 drop-in 与 DPanel 双源脚本校验
+    const proxyOnScript = buildDockerDaemonProxySyncScript(
+      { url: "http://127.0.0.1:7890", noProxy: "127.0.0.1,localhost" },
+      { restartIfActive: true },
+    );
+    expect(proxyOnScript).toContain("99-hnc-proxy.conf");
+    expect(proxyOnScript).toContain('Environment="HTTP_PROXY=http://127.0.0.1:7890"');
+    expect(proxyOnScript).toContain("systemctl restart docker.service");
+
+    const proxyOffScript = buildDockerDaemonProxySyncScript(null);
+    expect(proxyOffScript).toContain(
+      "rm -f /etc/systemd/system/docker.service.d/99-hnc-proxy.conf",
+    );
+
+    const dpanelDirectScript = buildDeployDpanelScript({ hasProxy: false });
+    expect(dpanelDirectScript).toContain(`DPANEL_IMG="${DPANEL_IMAGE_ALIYUN}"`);
+    expect(dpanelDirectScript).toContain(`DPANEL_IMG="${DPANEL_IMAGE_DOCKERHUB}"`);
+    expect(dpanelDirectScript).toContain(`--name ${DPANEL_CONTAINER_NAME}`);
+
+    // 3. 安装与卸载脚本对称性校验
+    const streamedCmds: string[] = [];
+    const lifecycleCtx = createMockContext("host-docker-lifecycle", (cmd) => {
+      streamedCmds.push(cmd);
+      return { stdout: "ok\n", stderr: "", exitCode: 0 };
+    });
+
+    await docker.install(lifecycleCtx, () => {});
+    await docker.uninstall(lifecycleCtx, () => {});
+
+    expect(streamedCmds).toHaveLength(2);
+    const [installCmd, uninstallCmd] = streamedCmds;
+
+    expect(installCmd).toContain("get-docker.sh");
+    expect(installCmd).toContain("--mirror Aliyun");
+    expect(installCmd).toContain("mirrors.aliyun.com/docker-ce/linux/");
+    expect(installCmd).toContain("usermod -aG docker");
+    expect(installCmd).toContain("/etc/docker/.hnc-added-users");
+    expect(installCmd).toContain(DPANEL_CONTAINER_NAME);
+
+    expect(uninstallCmd).toContain(`docker rm -f ${DPANEL_CONTAINER_NAME}`);
+    expect(uninstallCmd).toContain("rm -rf /opt/hnc-dpanel");
+    expect(uninstallCmd).toContain("systemctl disable --now docker.socket");
+    expect(uninstallCmd).toContain("apt-get purge -y docker-ce");
+    expect(uninstallCmd).toContain("99-hnc-proxy.conf");
+    expect(uninstallCmd).toContain("gpasswd -d");
+    expect(uninstallCmd).toContain("groupdel docker");
+    expect(uninstallCmd).not.toContain("rm -rf /var/lib/docker");
+  });
+
+  it("installs libnginx-mod-stream alongside nginx on Debian", async () => {
+    const adapter = getSystemAdapter("debian");
+    const nginx = adapter.getSoftware("nginx");
+    expect(nginx).toBeDefined();
+
+    const streamedCmds: string[] = [];
+    const ctx = createMockContext("host-nginx-1", (cmd) => {
+      streamedCmds.push(cmd);
+      return { stdout: "ok\n", stderr: "", exitCode: 0 };
+    });
+
+    await nginx?.install(ctx, () => {});
+    expect(streamedCmds).toHaveLength(1);
+    expect(streamedCmds[0]).toContain("apt-get install -y nginx libnginx-mod-stream");
+    expect(streamedCmds[0]).toContain("/etc/nginx/hnc-stream.conf.hnc-install-bak");
+  });
+
+  it("distinguishes half-configured APT packages as installBroken rather than uninstalled", async () => {
+    const brokenCtx = createMockContext("host-apt-broken", () => ({
+      stdout: "DPKG=install ok half-configured|\t|1.26.3-3+deb13u12\nCAND=1.26.3-3+deb13u12\n",
+      stderr: "",
+      exitCode: 0,
+    }));
+    const brokenProbe = await queryAptPackageStatus(brokenCtx, "nginx");
+    expect(brokenProbe).toEqual({
+      installed: false,
+      installBroken: true,
+      installStateDetail: "install ok half-configured",
+      installedVersion: "1.26.3-3+deb13u12",
+      candidateVersion: "1.26.3-3+deb13u12",
+      upgradable: false,
+    });
+
+    const removedCtx = createMockContext("host-apt-removed", () => ({
+      stdout: "DPKG=deinstall ok config-files|\t|1.26.3-3+deb13u12\nCAND=1.26.3-3+deb13u12\n",
+      stderr: "",
+      exitCode: 0,
+    }));
+    const removedProbe = await queryAptPackageStatus(removedCtx, "nginx");
+    expect(removedProbe).toEqual({
+      installed: false,
+      installBroken: undefined,
+      installStateDetail: undefined,
+      installedVersion: undefined,
+      candidateVersion: "1.26.3-3+deb13u12",
+      upgradable: false,
+    });
+  });
+
+  it("composes reinstall as uninstall followed by install and stops when uninstall fails", async () => {
+    const adapter = getSystemAdapter("debian");
+    const nginx = adapter.getSoftware("nginx");
+    const ddnsGo = adapter.getSoftware("ddns-go");
+    expect(nginx).toBeDefined();
+    expect(ddnsGo).toBeDefined();
+
+    const okCmds: string[] = [];
+    const okCtx = createMockContext("host-reinstall-ok", (cmd) => {
+      okCmds.push(cmd);
+      return { stdout: "ok\n", stderr: "", exitCode: 0 };
+    });
+
+    const okRes = await nginx?.executeAction(okCtx, "reinstall", () => {});
+    expect(okRes?.ok).toBe(true);
+    expect(okCmds).toHaveLength(2);
+    expect(okCmds[0]).toContain("apt-get remove -y nginx libnginx-mod-stream");
+    expect(okCmds[0]).toContain('systemctl stop "nginx.service"');
+    expect(okCmds[1]).toContain("apt-get install -y nginx libnginx-mod-stream");
+
+    const failCmds: string[] = [];
+    const failCtx = createMockContext("host-reinstall-fail", (cmd) => {
+      failCmds.push(cmd);
+      return { stdout: "", stderr: "remove failed\n", exitCode: 100 };
+    });
+
+    const failRes = await nginx?.executeAction(failCtx, "reinstall", () => {});
+    expect(failRes?.ok).toBe(false);
+    expect(failCmds).toHaveLength(1);
+
+    const ddnsCmds: string[] = [];
+    const ddnsCtx = createMockContext("host-ddns-uninstall", (cmd) => {
+      ddnsCmds.push(cmd);
+      return { stdout: "ok\n", stderr: "", exitCode: 0 };
+    });
+    await ddnsGo?.uninstall(ddnsCtx, () => {});
+    expect(ddnsCmds[0]).toContain("command -v ddns-go 2>/dev/null || true");
   });
 });

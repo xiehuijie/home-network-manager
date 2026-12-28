@@ -8,7 +8,7 @@ export async function POST(request: Request) {
   const session = await getApiSession();
   if (session) {
     const keys = resolveBucketKeys(request.headers);
-    appendAuthAudit("logout", { ipKey: keys.ipKey, detail: `scope=${session.scope ?? "full"}` });
+    appendAuthAudit("logout", { ipKey: keys.ipKey });
   }
   await clearServerSessionCookie();
   return NextResponse.json({ ok: true, redirectTo: "/login" });

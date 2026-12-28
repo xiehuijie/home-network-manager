@@ -15,7 +15,17 @@ import {
   buildNginxHttpConfig,
   buildNginxStreamConfig,
 } from "./nginx-builder";
-import { parseDdnsGoYaml } from "./ssl-issuer";
+import {
+  DNS_PROVIDERS,
+  signAliyunAcs3Headers,
+  signBaiduBceHeaders,
+  signHuaweiSdkHeaders,
+  signTencentCloudTc3Headers,
+  signVolcengineV4Headers,
+  splitRootDomain,
+} from "./dns-providers";
+import { buildCertZipBuffer, parseDdnsGoYaml, shouldAutoRenewCertificate } from "./ssl-issuer";
+import { setCertificateAutoRenew, upsertCertificateRecord } from "./store";
 import {
   closeTrafficDb,
   getLogOffset,
@@ -175,11 +185,197 @@ dnsconf:
     });
 
     expect(profiles[2]).toMatchObject({
-      provider: "dnspod",
+      provider: "tencentcloud",
       accessKeyId: "AKID_TENCENT",
       accessKeySecret: "SECRET_TENCENT",
       domains: ["vpn.example.net"],
     });
+  });
+
+  it("recognizes all 9 supported DDNS-Go providers, strips custom params, and ignores unsupported providers", () => {
+    expect(DNS_PROVIDERS.map((p) => p.id)).toEqual([
+      "alidns",
+      "aliesa",
+      "tencentcloud",
+      "dnspod",
+      "cloudflare",
+      "huaweicloud",
+      "baiducloud",
+      "volcengine",
+      "godaddy",
+    ]);
+
+    const fullYaml = `
+dnsconf:
+  - dns: { name: aliesa, id: ak_esa, secret: sk_esa }
+    ipv4: { domains: ["home.example.com?Line=default"] }
+  - dns: { name: dnspod, id: "123456", secret: "dnspod_token" }
+    ipv4: { domains: ["sub:example.cn", "@:root.example.cn", ":apex.example.cn"] }
+  - dns: { name: huaweicloud, id: hw_ak, secret: hw_sk }
+    ipv4: { domains: ["hw.example.com"] }
+  - dns: { name: baiducloud, id: bd_ak, secret: bd_sk }
+    ipv4: { domains: ["bd.example.com"] }
+  - dns: { name: trafficroute, id: volc_ak, secret: volc_sk }
+    ipv4: { domains: ["volc.example.com"] }
+  - dns: { name: godaddy, id: gd_key, secret: gd_secret }
+    ipv4: { domains: ["gd.example.com"] }
+  - dns: { name: porkbun, id: pb_id, secret: pb_sk }
+    ipv4: { domains: ["ignored.example.com"] }
+  - dns: { name: callback, id: cb, secret: cb }
+    ipv4: { domains: ["ignored2.example.com"] }
+`;
+    const profiles = parseDdnsGoYaml(fullYaml);
+    expect(profiles.map((p) => p.provider)).toEqual([
+      "aliesa",
+      "dnspod",
+      "huaweicloud",
+      "baiducloud",
+      "volcengine",
+      "godaddy",
+    ]);
+    expect(profiles[0].domains).toEqual(["home.example.com"]);
+    expect(profiles[1].domains).toEqual(["sub.example.cn", "root.example.cn", "apex.example.cn"]);
+  });
+
+  it("splits root domains and signs TC3, ACS3, Huawei, Baidu BCE, and Volcengine V4 requests", () => {
+    expect(splitRootDomain("_acme-challenge.geek213.cn")).toEqual({
+      rootDomain: "geek213.cn",
+      rr: "_acme-challenge",
+    });
+    expect(splitRootDomain("_acme-challenge.a.example.com")).toEqual({
+      rootDomain: "example.com",
+      rr: "_acme-challenge.a",
+    });
+    expect(splitRootDomain("_acme-challenge.home.example.com.cn")).toEqual({
+      rootDomain: "example.com.cn",
+      rr: "_acme-challenge.home",
+    });
+    expect(splitRootDomain("_acme-challenge.home.demo.eu.org")).toEqual({
+      rootDomain: "demo.eu.org",
+      rr: "_acme-challenge.home",
+    });
+
+    const fixedDate = new Date("2026-12-18T00:00:00Z");
+
+    const tc = signTencentCloudTc3Headers({
+      secretId: "AKID_TEST",
+      secretKey: "SK_TEST",
+      action: "CreateRecord",
+      payload: JSON.stringify({
+        Domain: "geek213.cn",
+        SubDomain: "_acme-challenge",
+        RecordType: "TXT",
+        RecordLine: "默认",
+        Value: "token-val",
+        TTL: 600,
+      }),
+      now: fixedDate,
+    });
+    expect(tc.url).toBe("https://dnspod.tencentcloudapi.com");
+    expect(tc.headers["Content-Type"]).toBe("application/json");
+    expect(tc.headers["X-TC-Action"]).toBe("CreateRecord");
+    expect(tc.headers["X-TC-Version"]).toBe("2021-03-23");
+    expect(tc.headers.Authorization).toMatch(
+      /^TC3-HMAC-SHA256 Credential=AKID_TEST\/2026-12-18\/dnspod\/tc3_request, SignedHeaders=content-type;host;x-tc-action, Signature=[0-9a-f]{64}$/,
+    );
+
+    const esa = signAliyunAcs3Headers({
+      accessKeyId: "ak",
+      accessKeySecret: "sk",
+      host: "esa.cn-hangzhou.aliyuncs.com",
+      method: "GET",
+      action: "ListSites",
+      version: "2024-09-10",
+      queryParams: { SiteName: "example.com" },
+      now: fixedDate,
+    });
+    expect(esa.headers.Authorization).toMatch(/^ACS3-HMAC-SHA256 Credential=ak,/);
+
+    const hw = signHuaweiSdkHeaders({
+      accessKeyId: "hw_ak",
+      accessKeySecret: "hw_sk",
+      method: "GET",
+      host: "dns.myhuaweicloud.com",
+      path: "/v2/zones",
+      queryParams: { name: "example.com" },
+      now: fixedDate,
+    });
+    expect(hw.headers.Authorization).toMatch(/^SDK-HMAC-SHA256 Access=hw_ak,/);
+    expect(hw.headers["X-Sdk-Date"]).toBe("20261218T000000Z");
+
+    const bd = signBaiduBceHeaders({
+      accessKeyId: "bd_ak",
+      accessKeySecret: "bd_sk",
+      method: "POST",
+      host: "bcd.baidubce.com",
+      path: "/v1/domain/resolve/add",
+      now: fixedDate,
+    });
+    expect(bd.headers.Authorization).toMatch(
+      /^bce-auth-v1\/bd_ak\/2026-12-18T00:00:00Z\/1800\/host\/[0-9a-f]{64}$/,
+    );
+
+    const volc = signVolcengineV4Headers({
+      accessKeyId: "volc_ak",
+      accessKeySecret: "volc_sk",
+      method: "GET",
+      action: "ListZones",
+      queryParams: { Key: "example.com" },
+      now: fixedDate,
+    });
+    expect(volc.headers.Authorization).toMatch(
+      /^HMAC-SHA256 Credential=volc_ak\/20261218\/cn-north-1\/DNS\/request,/,
+    );
+  });
+
+  it("evaluates 7-day auto-renewal eligibility and packages certificate ZIP archive", () => {
+    const now = Date.parse("2026-12-18T00:00:00Z");
+    const baseCert = {
+      id: "cert-1",
+      name: "demo",
+      domains: ["*.example.com"],
+      source: "acme" as const,
+      dnsProvider: "tencentcloud" as const,
+      dnsCredentials: {
+        provider: "tencentcloud" as const,
+        accessKeyId: "AKID",
+        accessKeySecret: "SK",
+      },
+      autoRenew: true,
+      status: "valid" as const,
+      createdAt: "2026-10-01T00:00:00Z",
+      updatedAt: "2026-10-01T00:00:00Z",
+    };
+
+    expect(shouldAutoRenewCertificate({ ...baseCert, notAfter: "2026-12-23T00:00:00Z" }, now)).toBe(
+      true,
+    );
+    expect(shouldAutoRenewCertificate({ ...baseCert, notAfter: "2026-12-28T00:00:00Z" }, now)).toBe(
+      false,
+    );
+    expect(
+      shouldAutoRenewCertificate(
+        { ...baseCert, autoRenew: false, notAfter: "2026-12-20T00:00:00Z" },
+        now,
+      ),
+    ).toBe(false);
+    expect(
+      shouldAutoRenewCertificate(
+        { ...baseCert, source: "manual", notAfter: "2026-12-20T00:00:00Z" },
+        now,
+      ),
+    ).toBe(false);
+
+    const zip = buildCertZipBuffer([
+      { name: "fullchain.pem", content: "CERT-DATA" },
+      { name: "privkey.pem", content: "KEY-DATA" },
+    ]);
+    expect(zip.readUInt32LE(0)).toBe(0x04034b50);
+    expect(zip.readUInt32LE(zip.length - 22)).toBe(0x06054b50);
+    expect(zip.toString("utf8")).toContain("fullchain.pem");
+    expect(zip.toString("utf8")).toContain("privkey.pem");
+    expect(zip.toString("utf8")).toContain("CERT-DATA");
+    expect(zip.toString("utf8")).toContain("KEY-DATA");
   });
 });
 
@@ -329,6 +525,17 @@ describe("services / log parsers & SQLite traffic-db", () => {
     const filtered = queryTrafficStats({ rangeHours: 24, search: "upload" });
     expect(filtered.summary.totalRequests).toBe(1);
     expect(filtered.recentHttp[0]?.uri).toBe("/api/upload");
+
+    const { cert } = upsertCertificateRecord({
+      name: "自动续签测试证书",
+      domains: ["example.com"],
+      source: "acme",
+      dnsProvider: "tencentcloud",
+      dnsCredentials: { provider: "tencentcloud", accessKeyId: "ak", accessKeySecret: "sk" },
+    });
+    expect(cert.autoRenew).toBe(true);
+    const disabledState = setCertificateAutoRenew(cert.id, false);
+    expect(disabledState.certificates.find((c) => c.id === cert.id)?.autoRenew).toBe(false);
   });
 });
 
@@ -359,6 +566,47 @@ describe("services / nginx node capability probe parser", () => {
     expect(cap.serviceActive).toBe(true);
     expect(cap.warnings).toHaveLength(0);
     expect(cap.message).toContain("nginx 1.26.3");
+  });
+
+  it("does not misreport --with-stream=dynamic as ready when libnginx-mod-stream is absent", () => {
+    const dynamicMissing = parseNginxCapabilityProbeOutput(
+      [
+        "__NGINX_INSTALLED__=1",
+        "__NGINX_VERSION_LINE__=nginx version: nginx/1.26.3",
+        "__NGINX_V_BEGIN__",
+        "configure arguments: --with-http_ssl_module --with-http_v2_module --with-stream=dynamic",
+        "__NGINX_V_END__",
+        "__NGINX_CONF_EXISTS__=1",
+        "__CONF_D_INCLUDED__=1",
+        "__STREAM_MOD_FILE__=0",
+        "__NGINX_TEST_OK__=1",
+        "__NGINX_ACTIVE__=active",
+      ].join("\n"),
+      "host-1b",
+      "长兴网关",
+    );
+    expect(dynamicMissing.ok).toBe(true);
+    expect(dynamicMissing.hasStreamModule).toBe(false);
+    expect(dynamicMissing.warnings.some((w) => w.includes("libnginx-mod-stream"))).toBe(true);
+
+    const staticBuiltIn = parseNginxCapabilityProbeOutput(
+      [
+        "__NGINX_INSTALLED__=1",
+        "__NGINX_VERSION_LINE__=nginx version: nginx/1.26.3",
+        "__NGINX_V_BEGIN__",
+        "configure arguments: --with-http_ssl_module --with-stream --with-http_v2_module",
+        "__NGINX_V_END__",
+        "__NGINX_CONF_EXISTS__=1",
+        "__CONF_D_INCLUDED__=1",
+        "__STREAM_MOD_FILE__=0",
+        "__NGINX_TEST_OK__=1",
+        "__NGINX_ACTIVE__=active",
+      ].join("\n"),
+      "host-1c",
+      "静态编译节点",
+    );
+    expect(staticBuiltIn.hasStreamModule).toBe(true);
+    expect(staticBuiltIn.warnings).toHaveLength(0);
   });
 
   it("reports missing Nginx or outdated version clearly", () => {

@@ -1,89 +1,95 @@
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vite-plus/test";
 
-import { createJsonStore } from "./json-store";
-import { fArray, fNumber, fOptional, fString, looseObject, object, withFallback } from "./schema";
+import { setupAdminPassword, updateAdminPassword } from "../auth";
+import { computeIpv4NetworkCidr, isValidHostsIp, isValidIpOrCidr, isValidIpv6 } from "../net/ip";
+import { signPreviewAuthCookie, verifyPreviewAuthCookie } from "../preview/proxy-session";
+import { JsonFileStore } from "./json-store";
 
-const docField = looseObject({
-  version: withFallback(fOptional(fNumber({ int: true })), () => 1),
-  name: fString({ trim: true }),
-  tags: fOptional(fArray(fString())),
-});
-
-describe("json-store", () => {
-  let tempDir: string;
-  const originalDataDir = process.env.DATA_DIR;
+describe("JsonFileStore", () => {
+  let tmpDir: string;
+  let prevDataDir: string | undefined;
 
   beforeEach(() => {
-    tempDir = mkdtempSync(join(tmpdir(), "hnc-store-test-"));
-    process.env.DATA_DIR = tempDir;
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "hnc-json-store-test-"));
+    prevDataDir = process.env.DATA_DIR;
+    process.env.DATA_DIR = tmpDir;
   });
 
   afterEach(() => {
-    rmSync(tempDir, { recursive: true, force: true });
-    if (originalDataDir === undefined) {
+    if (prevDataDir === undefined) {
       delete process.env.DATA_DIR;
     } else {
-      process.env.DATA_DIR = originalDataDir;
+      process.env.DATA_DIR = prevDataDir;
     }
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it("round-trips schema-validated documents", async () => {
-    const store = createJsonStore("doc.json", docField);
-    expect(store.read()).toBeNull();
+  it("writes atomically and preserves corrupt files instead of silently wiping", () => {
+    const store = new JsonFileStore<{ count: number }>({
+      filename: "sample.json",
+      createDefault: () => ({ count: 0 }),
+    });
 
-    await store.write({ version: 2, name: "  gateway  ", tags: ["a"] });
-    const loaded = store.read();
-    expect(loaded).toEqual({ version: 2, name: "gateway", tags: ["a"] });
+    store.write({ count: 42 });
+    expect(store.read()).toEqual({ count: 42 });
+
+    // 模拟文件损坏
+    fs.writeFileSync(store.getFilePath(), "{broken json", "utf8");
+    expect(store.read()).toEqual({ count: 0 });
+
+    const files = fs.readdirSync(tmpDir);
+    expect(files.some((f) => f.startsWith("sample.json.corrupt.") && f.endsWith(".bak"))).toBe(
+      true,
+    );
   });
 
-  it("returns null for corrupted json or schema-invalid documents", () => {
-    const store = createJsonStore("bad.json", docField);
-    writeFileSync(join(tempDir, "bad.json"), "{ not json", "utf8");
-    expect(store.read()).toBeNull();
-
-    writeFileSync(join(tempDir, "bad.json"), JSON.stringify({ version: "x" }), "utf8");
-    let failure: string | null = null;
-    expect(store.readSafe((f) => (failure = f.reason))).toBeNull();
-    expect(failure).toBe("schema");
-  });
-
-  it("serializes concurrent mutate calls without losing updates", async () => {
-    const store = createJsonStore("counter.json", object({ count: fNumber({ int: true }) }));
-    await store.write({ count: 0 });
+  it("serializes concurrent async updates without losing mutations", async () => {
+    const store = new JsonFileStore<{ items: number[] }>({
+      filename: "concurrent.json",
+      createDefault: () => ({ items: [] }),
+    });
 
     await Promise.all(
-      Array.from({ length: 20 }, () =>
-        store.mutate((current) => ({ count: (current?.count ?? 0) + 1 })),
+      Array.from({ length: 10 }, (_, idx) =>
+        store.update(async (cur) => {
+          await new Promise((r) => setTimeout(r, 2));
+          return { items: [...cur.items, idx] };
+        }),
       ),
     );
 
-    expect(store.read()).toEqual({ count: 20 });
+    const finalState = store.read();
+    expect(finalState.items).toHaveLength(10);
+    expect(new Set(finalState.items).size).toBe(10);
   });
 
-  it("leaves no stray temp files after writes", async () => {
-    const store = createJsonStore("clean.json", docField);
-    await Promise.all([
-      store.write({ version: 1, name: "a" }),
-      store.write({ version: 2, name: "b" }),
-      store.mutate(() => ({ version: 3, name: "c" })),
-    ]);
-    const files = readdirSync(tempDir);
-    expect(files.filter((f) => f.endsWith(".tmp"))).toEqual([]);
-    expect(files).toContain("clean.json");
+  it("revokes preview auth cookies automatically when admin password changes", async () => {
+    await setupAdminPassword("InitialPass123!");
+    const cookie = signPreviewAuthCookie("pv-a1b2c3d4e5f6");
+    expect(verifyPreviewAuthCookie(cookie, "pv-a1b2c3d4e5f6")).toBe(true);
+
+    await updateAdminPassword("InitialPass123!", "RotatedPass456!");
+    expect(verifyPreviewAuthCookie(cookie, "pv-a1b2c3d4e5f6")).toBe(false);
   });
 });
 
-describe("schema", () => {
-  it("looseObject keeps unknown fields and applies defaults", () => {
-    const parsed = docField.parse({ version: "bad", name: " x ", future: true });
-    expect(parsed).toEqual({ version: 1, name: "x", future: true });
+describe("strict IP/CIDR utilities (ipaddr.js)", () => {
+  it("rejects malformed strings that loose regexes previously accepted", () => {
+    expect(isValidIpOrCidr("999.999.999.999/99")).toBe(false);
+    expect(isValidIpOrCidr("...///:::")).toBe(false);
+    expect(isValidIpOrCidr("192.168.1.1/33")).toBe(false);
+    expect(isValidIpOrCidr("2001:db8::1/129")).toBe(false);
+    expect(isValidIpv6("2001::db8::1")).toBe(false);
   });
 
-  it("object rejects missing required fields", () => {
-    const strict = object({ id: fString({ nonEmpty: true }) });
-    expect(() => strict.parse({})).toThrow(/schema/);
+  it("accepts valid IPv4/IPv6/CIDR and computes network CIDR", () => {
+    expect(isValidIpOrCidr("192.168.10.0/24")).toBe(true);
+    expect(isValidIpOrCidr("2409:8a28:c10:abd1::925")).toBe(true);
+    expect(isValidIpOrCidr("2409:8a28:c10:abd1::/64")).toBe(true);
+    expect(isValidHostsIp("fe80::1%eth0")).toBe(true);
+    expect(computeIpv4NetworkCidr("192.168.10.10/24")).toBe("192.168.10.0/24");
   });
 });

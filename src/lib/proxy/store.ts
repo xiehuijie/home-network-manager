@@ -1,20 +1,12 @@
 import { randomBytes, randomUUID } from "node:crypto";
 
-import { createJsonStore, type JsonStore } from "../storage/json-store";
 import {
-  fArray,
-  fBoolean,
-  fEnum,
-  fNumber,
-  fOptional,
-  fRecord,
-  fSane,
-  fString,
-  looseObject,
-  object,
-  withFallback,
-  type Field,
-} from "../storage/schema";
+  appendDeployHistory,
+  createDeployHistoryEntry,
+  type ConfigFileSnapshot,
+} from "../deploy/history-types";
+import { JsonFileStore } from "../storage/json-store";
+import { DATA_FILES } from "../storage/registry";
 import type {
   ProxyGlobalConfig,
   ProxyNodeCapability,
@@ -35,7 +27,7 @@ export function createDefaultProxyConfig(): ProxyGlobalConfig {
     tunDevice: "Mihomo",
     autoRoute: true,
     autoDetectInterface: true,
-    strictRoute: true,
+    strictRoute: false,
     dnsEnabled: true,
     dnsListenPort: 53,
     dnsEnhancedMode: "fake-ip",
@@ -53,124 +45,6 @@ export function createDefaultProxyConfig(): ProxyGlobalConfig {
   };
 }
 
-const configField: Field<ProxyGlobalConfig> = looseObject({
-  mode: withFallback(
-    fOptional(fEnum(["rule", "global", "direct"] as const)),
-    () => "rule" as const,
-  ),
-  mixedPort: withFallback(fOptional(fNumber({ int: true, min: 1, max: 65535 })), () => 7890),
-  allowLan: withFallback(fOptional(fBoolean()), () => true),
-  ipv6: withFallback(fOptional(fBoolean()), () => false),
-  logLevel: withFallback(
-    fOptional(fEnum(["info", "warning", "error", "debug", "silent"] as const)),
-    () => "info" as const,
-  ),
-  tunEnabled: withFallback(fOptional(fBoolean()), () => true),
-  tunStack: withFallback(
-    fOptional(fEnum(["system", "gvisor", "mixed"] as const)),
-    () => "mixed" as const,
-  ),
-  tunDevice: withFallback(fOptional(fString({ nonEmpty: true })), () => "Mihomo"),
-  autoRoute: withFallback(fOptional(fBoolean()), () => true),
-  autoDetectInterface: withFallback(fOptional(fBoolean()), () => true),
-  strictRoute: withFallback(fOptional(fBoolean()), () => true),
-  dnsEnabled: withFallback(fOptional(fBoolean()), () => true),
-  dnsListenPort: withFallback(fOptional(fNumber({ int: true, min: 1, max: 65535 })), () => 53),
-  dnsEnhancedMode: withFallback(
-    fOptional(fEnum(["fake-ip", "redir-host"] as const)),
-    () => "fake-ip" as const,
-  ),
-  fakeIpRange: withFallback(fOptional(fString({ nonEmpty: true })), () => "198.18.0.1/16"),
-  defaultNameservers: withFallback(
-    fOptional(fArray(fString())),
-    () => createDefaultProxyConfig().defaultNameservers,
-  ),
-  directNameservers: withFallback(
-    fOptional(fArray(fString())),
-    () => createDefaultProxyConfig().directNameservers,
-  ),
-  proxyNameservers: withFallback(
-    fOptional(fArray(fString())),
-    () => createDefaultProxyConfig().proxyNameservers,
-  ),
-  externalControllerBind: withFallback(fOptional(fString({ nonEmpty: true })), () => "0.0.0.0"),
-  externalControllerPort: withFallback(
-    fOptional(fNumber({ int: true, min: 1, max: 65535 })),
-    () => 9090,
-  ),
-  secret: withFallback(fOptional(fString({ nonEmpty: true })), () =>
-    randomBytes(12).toString("hex"),
-  ),
-  uiChoice: withFallback(
-    fOptional(fEnum(["zashboard", "metacubexd"] as const)),
-    () => "zashboard" as const,
-  ),
-  customRulesText: withFallback(fOptional(fString()), () => ""),
-  rawYamlOverrideEnabled: withFallback(fOptional(fBoolean()), () => false),
-  rawYamlOverride: withFallback(fOptional(fString()), () => ""),
-});
-
-const subscriptionField: Field<ProxySubscriptionProvider> = looseObject({
-  id: fString({ nonEmpty: true }),
-  name: fString(),
-  url: fString(),
-  enabled: withFallback(fOptional(fBoolean()), () => true),
-  intervalSeconds: withFallback(fOptional(fNumber({ int: true, min: 300 })), () => 3600),
-  healthCheckUrl: withFallback(
-    fOptional(fString({ nonEmpty: true })),
-    () => "https://www.gstatic.com/generate_204",
-  ),
-  createdAt: fString(),
-  updatedAt: fString(),
-});
-
-const capabilityField: Field<ProxyNodeCapability> = looseObject({
-  hostId: fString(),
-  hostName: fString(),
-  checkedAt: fString(),
-  ok: fBoolean(),
-  mihomoInstalled: fBoolean(),
-  mihomoVersion: fOptional(fString()),
-  tunAvailable: withFallback(fOptional(fBoolean()), () => false),
-  ipForwardEnabled: withFallback(fOptional(fBoolean()), () => false),
-  serviceActive: withFallback(fOptional(fBoolean()), () => false),
-  uiInstalled: withFallback(fOptional(fBoolean()), () => false),
-  controllerReachable: withFallback(fOptional(fBoolean()), () => false),
-  dnsPort53Holder: fOptional(fString()),
-  warnings: withFallback(fSane(fArray(fString())), () => []),
-  message: withFallback(fOptional(fString()), () => ""),
-});
-
-const deployResultField: Field<ProxyNodeDeployResult> = looseObject({
-  hostId: fString(),
-  hostName: fString(),
-  ok: fBoolean(),
-  deployedAt: fString(),
-  log: withFallback(fOptional(fString()), () => ""),
-  error: fOptional(fString()),
-});
-
-const workspaceField: Field<TransparentProxyWorkspaceState> = object({
-  version: withFallback(fOptional(fNumber({ int: true, min: 1 })), () => 1),
-  targetHostIds: withFallback(fOptional(fArray(fString())), () => []),
-  capabilities: withFallback(fOptional(fRecord(capabilityField)), () => ({})),
-  config: withFallback(fOptional(configField), createDefaultProxyConfig),
-  subscriptions: withFallback(fOptional(fArray(subscriptionField)), () => []),
-  lastDeploy: fOptional(
-    object({
-      deployedAt: fString(),
-      overallOk: fBoolean(),
-      results: fArray(deployResultField),
-    }),
-  ),
-  updatedAt: fString(),
-});
-
-const workspaceStore: JsonStore<TransparentProxyWorkspaceState> = createJsonStore(
-  "transparent-proxy.json",
-  workspaceField,
-);
-
 function createDefaultWorkspace(): TransparentProxyWorkspaceState {
   return {
     version: 1,
@@ -182,32 +56,92 @@ function createDefaultWorkspace(): TransparentProxyWorkspaceState {
   };
 }
 
+const proxyStore = new JsonFileStore<TransparentProxyWorkspaceState>({
+  filename: DATA_FILES.transparentProxy,
+  createDefault: createDefaultWorkspace,
+  normalize: (raw) => {
+    const parsed = (
+      raw && typeof raw === "object" ? raw : {}
+    ) as Partial<TransparentProxyWorkspaceState>;
+    const defaults = createDefaultProxyConfig();
+    return {
+      version: typeof parsed.version === "number" ? parsed.version : 1,
+      targetHostIds: Array.isArray(parsed.targetHostIds) ? parsed.targetHostIds : [],
+      capabilities:
+        parsed.capabilities && typeof parsed.capabilities === "object" ? parsed.capabilities : {},
+      config: {
+        ...defaults,
+        ...(parsed.config && typeof parsed.config === "object" ? parsed.config : {}),
+      },
+      subscriptions: Array.isArray(parsed.subscriptions) ? parsed.subscriptions : [],
+      lastDeploy: parsed.lastDeploy,
+      deployHistory: Array.isArray(parsed.deployHistory) ? parsed.deployHistory : [],
+      updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : new Date().toISOString(),
+    };
+  },
+});
+
 export function readTransparentProxyWorkspace(): TransparentProxyWorkspaceState {
-  return workspaceStore.read() ?? createDefaultWorkspace();
+  return proxyStore.read();
 }
 
-function bumpAndWrite(
-  mutator: (
-    state: TransparentProxyWorkspaceState,
-  ) => Omit<TransparentProxyWorkspaceState, "version" | "updatedAt">,
-): Promise<TransparentProxyWorkspaceState> {
-  const now = new Date().toISOString();
-  return workspaceStore.mutate((current) => ({
-    ...mutator(current ?? createDefaultWorkspace()),
-    version: (current?.version ?? 0) + 1,
-    updatedAt: now,
-  }));
+/**
+ * 清理已删除 SSH 主机在透明代理工作区中的残留勾选与能力缓存。
+ */
+export function pruneOrphanedProxyHosts(validHostIds: Set<string>): TransparentProxyWorkspaceState {
+  const state = readTransparentProxyWorkspace();
+  const nextIds = state.targetHostIds.filter((id) => validHostIds.has(id));
+  const nextCapabilities: Record<string, ProxyNodeCapability> = {};
+  let capChanged = false;
+  for (const [hostId, cap] of Object.entries(state.capabilities)) {
+    if (validHostIds.has(hostId)) {
+      nextCapabilities[hostId] = cap;
+    } else {
+      capChanged = true;
+    }
+  }
+  if (nextIds.length === state.targetHostIds.length && !capChanged) {
+    return state;
+  }
+  return writeTransparentProxyWorkspace({
+    ...state,
+    targetHostIds: nextIds,
+    capabilities: nextCapabilities,
+    updatedAt: new Date().toISOString(),
+  });
 }
 
-export function setProxyTargetHosts(hostIds: string[]): Promise<TransparentProxyWorkspaceState> {
+function writeTransparentProxyWorkspace(
+  state: TransparentProxyWorkspaceState,
+): TransparentProxyWorkspaceState {
+  proxyStore.write(state);
+  return state;
+}
+
+export function setProxyTargetHosts(hostIds: string[]): TransparentProxyWorkspaceState {
+  const state = readTransparentProxyWorkspace();
   const deduped = Array.from(new Set(hostIds.map((id) => id.trim()).filter(Boolean)));
-  return bumpAndWrite((state) => ({ ...state, targetHostIds: deduped }));
+  return writeTransparentProxyWorkspace({
+    ...state,
+    version: state.version + 1,
+    targetHostIds: deduped,
+    updatedAt: new Date().toISOString(),
+  });
 }
 
 export function updateProxyGlobalConfig(
   patch: Partial<ProxyGlobalConfig>,
-): Promise<TransparentProxyWorkspaceState> {
-  return bumpAndWrite((state) => ({ ...state, config: { ...state.config, ...patch } }));
+): TransparentProxyWorkspaceState {
+  const state = readTransparentProxyWorkspace();
+  return writeTransparentProxyWorkspace({
+    ...state,
+    version: state.version + 1,
+    config: {
+      ...state.config,
+      ...patch,
+    },
+    updatedAt: new Date().toISOString(),
+  });
 }
 
 export function upsertProxySubscription(input: {
@@ -217,7 +151,9 @@ export function upsertProxySubscription(input: {
   enabled?: boolean;
   intervalSeconds?: number;
   healthCheckUrl?: string;
-}): Promise<TransparentProxyWorkspaceState> {
+}): TransparentProxyWorkspaceState {
+  const state = readTransparentProxyWorkspace();
+  const now = new Date().toISOString();
   const name = input.name.trim();
   const url = input.url.trim();
   if (!name) throw new Error("请填写订阅名称。");
@@ -225,60 +161,88 @@ export function upsertProxySubscription(input: {
     throw new Error("订阅链接必须以 http:// 或 https:// 开头。");
   }
 
-  const now = new Date().toISOString();
-  return bumpAndWrite((state) => {
-    const existingIdx = input.id ? state.subscriptions.findIndex((s) => s.id === input.id) : -1;
-    const record: ProxySubscriptionProvider = {
-      id: existingIdx >= 0 ? state.subscriptions[existingIdx].id : randomUUID(),
-      name,
-      url,
-      enabled: input.enabled ?? true,
-      intervalSeconds: Math.max(300, Math.trunc(input.intervalSeconds ?? 3600)),
-      healthCheckUrl: input.healthCheckUrl?.trim() || "https://www.gstatic.com/generate_204",
-      createdAt: existingIdx >= 0 ? state.subscriptions[existingIdx].createdAt : now,
-      updatedAt: now,
-    };
-    const nextSubs =
-      existingIdx >= 0
-        ? state.subscriptions.map((s, i) => (i === existingIdx ? record : s))
-        : [...state.subscriptions, record];
-    return { ...state, subscriptions: nextSubs };
+  const existingIdx = input.id ? state.subscriptions.findIndex((s) => s.id === input.id) : -1;
+  const record: ProxySubscriptionProvider = {
+    id: existingIdx >= 0 ? state.subscriptions[existingIdx].id : randomUUID(),
+    name,
+    url,
+    enabled: input.enabled ?? true,
+    intervalSeconds: Math.max(300, Math.trunc(input.intervalSeconds ?? 3600)),
+    healthCheckUrl: input.healthCheckUrl?.trim() || "https://www.gstatic.com/generate_204",
+    createdAt: existingIdx >= 0 ? state.subscriptions[existingIdx].createdAt : now,
+    updatedAt: now,
+  };
+
+  const nextSubs =
+    existingIdx >= 0
+      ? state.subscriptions.map((s, i) => (i === existingIdx ? record : s))
+      : [...state.subscriptions, record];
+
+  return writeTransparentProxyWorkspace({
+    ...state,
+    version: state.version + 1,
+    subscriptions: nextSubs,
+    updatedAt: now,
   });
 }
 
-export function deleteProxySubscription(id: string): Promise<TransparentProxyWorkspaceState> {
-  return bumpAndWrite((state) => ({
+export function deleteProxySubscription(id: string): TransparentProxyWorkspaceState {
+  const state = readTransparentProxyWorkspace();
+  return writeTransparentProxyWorkspace({
     ...state,
+    version: state.version + 1,
     subscriptions: state.subscriptions.filter((s) => s.id !== id),
-  }));
+    updatedAt: new Date().toISOString(),
+  });
 }
 
 export function saveProxyNodeCapabilities(
   updates: Record<string, ProxyNodeCapability>,
-): Promise<TransparentProxyWorkspaceState> {
-  return workspaceStore.mutate((current) => {
-    const state = current ?? createDefaultWorkspace();
-    return {
-      ...state,
-      capabilities: { ...state.capabilities, ...updates },
-      updatedAt: new Date().toISOString(),
-    };
+): TransparentProxyWorkspaceState {
+  const state = readTransparentProxyWorkspace();
+  return writeTransparentProxyWorkspace({
+    ...state,
+    capabilities: {
+      ...state.capabilities,
+      ...updates,
+    },
+    updatedAt: new Date().toISOString(),
   });
 }
 
 export function saveProxyDeployResults(
   results: ProxyNodeDeployResult[],
-): Promise<TransparentProxyWorkspaceState> {
-  return workspaceStore.mutate((current) => {
-    const state = current ?? createDefaultWorkspace();
-    return {
-      ...state,
-      lastDeploy: {
-        deployedAt: new Date().toISOString(),
-        overallOk: results.length > 0 && results.every((r) => r.ok),
-        results,
-      },
-      updatedAt: new Date().toISOString(),
-    };
+  files: ConfigFileSnapshot[] = [],
+): TransparentProxyWorkspaceState {
+  const state = readTransparentProxyWorkspace();
+  const deployedAt = new Date().toISOString();
+  const overallOk = results.length > 0 && results.every((r) => r.ok);
+  const okCount = results.filter((r) => r.ok).length;
+  const entry = createDeployHistoryEntry({
+    module: "proxy",
+    deployedAt,
+    overallOk,
+    summary: overallOk
+      ? `成功下发 Mihomo 配置至 ${okCount}/${results.length} 台节点`
+      : `部分失败：成功 ${okCount}/${results.length} 台透明代理节点`,
+    nodeResults: results.map((r) => ({
+      hostId: r.hostId,
+      hostName: r.hostName,
+      ok: r.ok,
+      stdout: r.log,
+      error: r.error,
+    })),
+    files,
+  });
+
+  return writeTransparentProxyWorkspace({
+    ...state,
+    lastDeploy: {
+      deployedAt,
+      overallOk,
+      results,
+    },
+    deployHistory: appendDeployHistory(state.deployHistory, entry),
+    updatedAt: deployedAt,
   });
 }

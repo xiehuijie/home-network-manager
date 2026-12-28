@@ -32,20 +32,6 @@ async function requireFullSession(): Promise<SessionGuard> {
   if (!session) {
     return { response: unauthorized(), session: null };
   }
-  // setup 作用域（尚未改密）不允许动 2FA：先完成强制改密
-  if ((session.scope ?? "full") !== "full") {
-    return {
-      response: NextResponse.json(
-        {
-          ok: false,
-          code: "must_change_password",
-          error: "请先完成管理员密码修改，再管理两步验证。",
-        },
-        { status: 403 },
-      ),
-      session: null,
-    };
-  }
   return { response: null, session };
 }
 
@@ -121,7 +107,7 @@ export async function POST(request: Request) {
       const result = await enableMfa(secret, code, generateRecoveryCodes(RECOVERY_CODE_COUNT));
       appendAuthAudit("mfa.setup", { ipKey: keys.ipKey });
       // enableMfa 轮换 sessionVersion 使其他设备会话失效；为当前浏览器重签完整作用域 Cookie
-      await setServerSessionCookie("full");
+      await setServerSessionCookie();
       return NextResponse.json({ ok: true, recoveryCodes: result.recoveryCodes });
     }
 
@@ -137,7 +123,7 @@ export async function POST(request: Request) {
       }
       await disableMfa({ password, code, recoveryCode });
       appendAuthAudit("mfa.disable", { ipKey: keys.ipKey });
-      await setServerSessionCookie("full");
+      await setServerSessionCookie();
       return NextResponse.json({ ok: true, status: getMfaStatus() });
     }
 

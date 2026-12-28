@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 
 import { buildMeshApiPayload } from "@/lib/mesh/config-builder";
 import {
-  readMeshWorkspace,
+  pruneOrphanedMeshHosts,
   rotateMeshNodeKeys,
   saveMeshGlobalAndNodes,
   syncSelectedMeshNodes,
@@ -14,6 +14,7 @@ import type {
   MeshWorkspaceState,
 } from "@/lib/mesh/types";
 import { getServerSession } from "@/lib/session";
+import { listSshHostRecords } from "@/lib/ssh/store";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -27,7 +28,8 @@ export async function GET() {
   if (!session) {
     return NextResponse.json({ ok: false, error: "未授权访问。" }, { status: 401 });
   }
-  return NextResponse.json(buildWorkspaceResponse(readMeshWorkspace()));
+  const validHostIds = new Set(listSshHostRecords().map((h) => h.id));
+  return NextResponse.json(buildWorkspaceResponse(pruneOrphanedMeshHosts(validHostIds)));
 }
 
 export async function POST(request: Request) {
@@ -48,12 +50,12 @@ export async function POST(request: Request) {
       const hostIds = Array.isArray(body.hostIds)
         ? body.hostIds.filter((x): x is string => typeof x === "string")
         : [];
-      const state = await syncSelectedMeshNodes(hostIds);
+      const state = syncSelectedMeshNodes(hostIds);
       return NextResponse.json(buildWorkspaceResponse(state));
     }
 
     if (body.action === "rotate-node-key" && typeof body.hostId === "string") {
-      const state = await rotateMeshNodeKeys(body.hostId);
+      const state = rotateMeshNodeKeys(body.hostId);
       return NextResponse.json(buildWorkspaceResponse(state));
     }
 
@@ -88,7 +90,7 @@ export async function PUT(request: Request) {
   }
 
   try {
-    const state = await saveMeshGlobalAndNodes({
+    const state = saveMeshGlobalAndNodes({
       global: body.global,
       roaming: body.roaming,
       nodes: body.nodes,

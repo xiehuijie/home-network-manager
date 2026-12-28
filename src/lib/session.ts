@@ -7,7 +7,6 @@ import {
   createSessionToken,
   verifySessionToken,
   type SessionPayload,
-  type SessionScope,
 } from "./auth";
 
 /**
@@ -50,8 +49,8 @@ export async function getApiSession(): Promise<SessionPayload | null> {
   return verifySessionToken(token);
 }
 
-export async function setServerSessionCookie(scope: SessionScope = "full"): Promise<void> {
-  const token = createSessionToken(undefined, scope);
+export async function setServerSessionCookie(): Promise<void> {
+  const token = createSessionToken();
   const cookieStore = await cookies();
   cookieStore.set(AUTH_COOKIE_NAME, token, {
     httpOnly: true,

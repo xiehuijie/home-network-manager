@@ -24,15 +24,16 @@ import {
 } from "./components/service-preview-window";
 import { TaskOutputWindow, type TaskWindowState } from "./components/task-output-window";
 import { AiTerminalWindow } from "./ssh/ai-terminal-window";
+import { FileManagerWindow, type FileManagerWindowState } from "./ssh/file-manager-window";
 import { TerminalWindow, type TerminalWindowState } from "./ssh/terminal-window";
 
 /**
  * 注册到 Dock 栏的统一窗口摘要：
- * 任何类型的桌面浮动窗口（终端、AI 终端、内网服务预览、软件包任务等）都可通过此结构向 Dock 栏注册自身状态。
+ * 任何类型的桌面浮动窗口（终端、AI 终端、文件管理、内网服务预览、软件包任务等）都可通过此结构向 Dock 栏注册自身状态。
  */
 export type DockWindowEntry = {
   id: string;
-  kind: "terminal" | "ai-terminal" | "preview" | "task";
+  kind: "terminal" | "ai-terminal" | "files" | "preview" | "task";
   title: string;
   status: FloatingWindowStatus;
   minimized: boolean;
@@ -87,6 +88,7 @@ export type LaunchPackageTaskInput =
 
 type TerminalDesktopContextValue = {
   windows: TerminalWindowState[];
+  fileWindows: FileManagerWindowState[];
   taskWindows: TaskWindowState[];
   previewWindows: PreviewWindowState[];
   dockWindows: DockWindowEntry[];
@@ -99,13 +101,16 @@ type TerminalDesktopContextValue = {
     options?: { mode?: "terminal" | "ai-terminal" },
   ) => Promise<boolean>;
   openHostAiTerminal: (host: SshHostPublic) => Promise<boolean>;
+  openHostFileManager: (host: SshHostPublic, initialPath?: string) => void;
   openServicePreview: (target: ServicePreviewTarget) => void;
   launchPackageTask: (input: LaunchPackageTaskInput) => void;
   focusWindow: (windowId: string) => void;
   toggleMinimize: (windowId: string) => void;
   toggleMaximize: (windowId: string) => void;
   closeSession: (sessionId: string) => Promise<void>;
+  closeFileWindow: (fileWindowId: string) => void;
   closeTaskWindow: (taskId: string) => void;
+  cancelTaskWindow: (taskId: string) => Promise<void>;
   closePreviewWindow: (previewId: string) => void;
   removeHostSessionsLocally: (hostId: string) => void;
   refreshSessions: () => Promise<void>;
@@ -116,17 +121,17 @@ const TerminalDesktopContext = createContext<TerminalDesktopContextValue | null>
 
 function computeDefaultRect(
   index: number,
-  mode: "terminal" | "ai-terminal" | "preview" = "terminal",
+  mode: "terminal" | "ai-terminal" | "files" | "preview" = "terminal",
 ): Omit<FloatingWindowRect, "zIndex" | "minimized" | "maximized"> {
   const vw = typeof window !== "undefined" ? window.innerWidth : 1280;
   const vh = typeof window !== "undefined" ? window.innerHeight : 800;
   const width =
-    mode === "ai-terminal" || mode === "preview"
-      ? Math.min(1160, Math.max(760, vw - 64))
+    mode === "ai-terminal" || mode === "preview" || mode === "files"
+      ? Math.min(1180, Math.max(780, vw - 64))
       : Math.min(820, Math.max(480, vw - 96));
   const height =
-    mode === "ai-terminal" || mode === "preview"
-      ? Math.min(680, Math.max(440, vh - 136))
+    mode === "ai-terminal" || mode === "preview" || mode === "files"
+      ? Math.min(700, Math.max(460, vh - 136))
       : Math.min(500, Math.max(320, vh - 180));
   const step = (index % 6) * 28;
   const baseX = Math.max(24, Math.floor((vw - width) / 2) - 40 + step);
@@ -141,6 +146,7 @@ function computeDefaultRect(
 
 export function TerminalDesktopProvider({ children }: { children: ReactNode }) {
   const [windows, setWindows] = useState<TerminalWindowState[]>([]);
+  const [fileWindows, setFileWindows] = useState<FileManagerWindowState[]>([]);
   const [taskWindows, setTaskWindows] = useState<TaskWindowState[]>([]);
   const [previewWindows, setPreviewWindows] = useState<PreviewWindowState[]>([]);
   const [focusedId, setFocusedId] = useState<string | null>(null);
@@ -414,6 +420,7 @@ export function TerminalDesktopProvider({ children }: { children: ReactNode }) {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             hostId: host.id,
+            mode,
             cols: mode === "ai-terminal" ? 90 : 120,
             rows: 32,
           }),
@@ -464,6 +471,40 @@ export function TerminalDesktopProvider({ children }: { children: ReactNode }) {
       return openHostTerminal(host, { mode: "ai-terminal" });
     },
     [openHostTerminal],
+  );
+
+  const openHostFileManager = useCallback(
+    (host: SshHostPublic, initialPath?: string) => {
+      zCounterRef.current += 1;
+      const nextZ = zCounterRef.current;
+
+      setFileWindows((prev) => {
+        const existing = prev.find((f) => f.host.id === host.id);
+        if (existing) {
+          setFocusedId(existing.id);
+          return prev.map((f) =>
+            f.id === existing.id ? { ...f, host, minimized: false, zIndex: nextZ } : f,
+          );
+        }
+
+        const id = `files-${host.id}-${Date.now()}`;
+        const rect = computeDefaultRect(windows.length + taskWindows.length + prev.length, "files");
+        setFocusedId(id);
+        return [
+          ...prev,
+          {
+            id,
+            host,
+            initialPath,
+            ...rect,
+            zIndex: nextZ,
+            minimized: false,
+            maximized: false,
+          },
+        ];
+      });
+    },
+    [taskWindows.length, windows.length],
   );
 
   const openServicePreview = useCallback(
@@ -662,6 +703,9 @@ export function TerminalDesktopProvider({ children }: { children: ReactNode }) {
       setPreviewWindows((prev) =>
         prev.map((p) => (p.id === windowId ? { ...p, zIndex: nextZ, minimized: false } : p)),
       );
+      setFileWindows((prev) =>
+        prev.map((f) => (f.id === windowId ? { ...f, zIndex: nextZ, minimized: false } : f)),
+      );
     },
     [clearUnread],
   );
@@ -674,51 +718,85 @@ export function TerminalDesktopProvider({ children }: { children: ReactNode }) {
       setWindows((prev) => prev.map((w) => (w.session.id === windowId ? { ...w, ...patch } : w)));
       setTaskWindows((prev) => prev.map((t) => (t.id === windowId ? { ...t, ...patch } : t)));
       setPreviewWindows((prev) => prev.map((p) => (p.id === windowId ? { ...p, ...patch } : p)));
+      setFileWindows((prev) => prev.map((f) => (f.id === windowId ? { ...f, ...patch } : f)));
     },
     [],
   );
 
   const toggleMinimize = useCallback(
     (windowId: string) => {
-      setWindows((prev) =>
-        prev.map((w) => {
-          if (w.session.id !== windowId) return w;
-          const nextMinimized = !w.minimized;
-          if (!nextMinimized) {
-            zCounterRef.current += 1;
-            setFocusedId(windowId);
-            clearUnread(windowId);
-            return { ...w, minimized: false, zIndex: zCounterRef.current };
-          }
-          return { ...w, minimized: true };
-        }),
-      );
-      setTaskWindows((prev) =>
-        prev.map((t) => {
-          if (t.id !== windowId) return t;
-          const nextMinimized = !t.minimized;
-          if (!nextMinimized) {
-            zCounterRef.current += 1;
-            setFocusedId(windowId);
-            return { ...t, minimized: false, zIndex: zCounterRef.current };
-          }
-          return { ...t, minimized: true };
-        }),
-      );
-      setPreviewWindows((prev) =>
-        prev.map((p) => {
-          if (p.id !== windowId) return p;
-          const nextMinimized = !p.minimized;
-          if (!nextMinimized) {
-            zCounterRef.current += 1;
-            setFocusedId(windowId);
-            return { ...p, minimized: false, zIndex: zCounterRef.current };
-          }
-          return { ...p, minimized: true };
-        }),
-      );
+      let restoring = false;
+      let nextZ = zCounterRef.current;
+
+      const targetTerm = windows.find((w) => w.session.id === windowId);
+      const targetTask = taskWindows.find((t) => t.id === windowId);
+      const targetPreview = previewWindows.find((p) => p.id === windowId);
+      const targetFile = fileWindows.find((f) => f.id === windowId);
+
+      if (
+        targetTerm?.minimized ||
+        targetTask?.minimized ||
+        targetPreview?.minimized ||
+        targetFile?.minimized
+      ) {
+        restoring = true;
+        zCounterRef.current += 1;
+        nextZ = zCounterRef.current;
+      }
+
+      if (targetTerm) {
+        setWindows((prev) =>
+          prev.map((w) =>
+            w.session.id === windowId
+              ? restoring
+                ? { ...w, minimized: false, zIndex: nextZ }
+                : { ...w, minimized: true }
+              : w,
+          ),
+        );
+      }
+      if (targetTask) {
+        setTaskWindows((prev) =>
+          prev.map((t) =>
+            t.id === windowId
+              ? restoring
+                ? { ...t, minimized: false, zIndex: nextZ }
+                : { ...t, minimized: true }
+              : t,
+          ),
+        );
+      }
+      if (targetPreview) {
+        setPreviewWindows((prev) =>
+          prev.map((p) =>
+            p.id === windowId
+              ? restoring
+                ? { ...p, minimized: false, zIndex: nextZ }
+                : { ...p, minimized: true }
+              : p,
+          ),
+        );
+      }
+      if (targetFile) {
+        setFileWindows((prev) =>
+          prev.map((f) =>
+            f.id === windowId
+              ? restoring
+                ? { ...f, minimized: false, zIndex: nextZ }
+                : { ...f, minimized: true }
+              : f,
+          ),
+        );
+      }
+
+      if (restoring) {
+        setFocusedId(windowId);
+        if (targetTerm) {
+          clearUnread(windowId);
+        }
+      }
     },
-    [clearUnread],
+    [windows, taskWindows, previewWindows, fileWindows, clearUnread],
   );
 
   const toggleMaximize = useCallback((windowId: string) => {
@@ -740,6 +818,11 @@ export function TerminalDesktopProvider({ children }: { children: ReactNode }) {
     setPreviewWindows((prev) =>
       prev.map((p) =>
         p.id === windowId ? { ...p, maximized: !p.maximized, minimized: false, zIndex: nextZ } : p,
+      ),
+    );
+    setFileWindows((prev) =>
+      prev.map((f) =>
+        f.id === windowId ? { ...f, maximized: !f.maximized, minimized: false, zIndex: nextZ } : f,
       ),
     );
   }, []);
@@ -765,13 +848,27 @@ export function TerminalDesktopProvider({ children }: { children: ReactNode }) {
     [closeTaskStream],
   );
 
+  const cancelTaskWindow = useCallback(async (taskId: string) => {
+    try {
+      await fetch(`/api/software/tasks/${taskId}/cancel`, { method: "POST" });
+    } catch {
+      // ignore
+    }
+  }, []);
+
   const closePreviewWindow = useCallback((previewId: string) => {
     setPreviewWindows((prev) => prev.filter((p) => p.id !== previewId));
     setFocusedId((curr) => (curr === previewId ? null : curr));
   }, []);
 
+  const closeFileWindow = useCallback((fileWindowId: string) => {
+    setFileWindows((prev) => prev.filter((f) => f.id !== fileWindowId));
+    setFocusedId((curr) => (curr === fileWindowId ? null : curr));
+  }, []);
+
   const removeHostSessionsLocally = useCallback((hostId: string) => {
     setWindows((prev) => prev.filter((w) => w.session.hostId !== hostId));
+    setFileWindows((prev) => prev.filter((f) => f.host.id !== hostId));
   }, []);
 
   const handleStatusChange = useCallback(
@@ -830,40 +927,87 @@ export function TerminalDesktopProvider({ children }: { children: ReactNode }) {
       hasUnreadOutput: false,
     }));
 
-    return [...termEntries, ...previewEntries, ...taskEntries];
-  }, [windows, previewWindows, taskWindows, focusedId, unreadIds]);
+    const fileEntries: DockWindowEntry[] = fileWindows.map((f) => ({
+      id: f.id,
+      kind: "files",
+      title: `文件 · ${f.host.name}`,
+      status: "ready",
+      minimized: f.minimized,
+      focused: !f.minimized && focusedId === f.id,
+      hasUnreadOutput: false,
+    }));
+
+    return [...termEntries, ...fileEntries, ...previewEntries, ...taskEntries];
+  }, [windows, fileWindows, previewWindows, taskWindows, focusedId, unreadIds]);
 
   const portalTarget = typeof document !== "undefined" ? document.body : null;
 
+  const contextValue = useMemo(
+    () => ({
+      windows,
+      fileWindows,
+      taskWindows,
+      previewWindows,
+      dockWindows,
+      focusedId,
+      openingHostId,
+      lastError,
+      clearError,
+      openHostTerminal,
+      openHostAiTerminal,
+      openHostFileManager,
+      openServicePreview,
+      launchPackageTask,
+      focusWindow,
+      toggleMinimize,
+      toggleMaximize,
+      closeSession,
+      closeFileWindow,
+      closeTaskWindow,
+      cancelTaskWindow,
+      closePreviewWindow,
+      removeHostSessionsLocally,
+      refreshSessions,
+      registerHosts,
+    }),
+    [
+      windows,
+      fileWindows,
+      taskWindows,
+      previewWindows,
+      dockWindows,
+      focusedId,
+      openingHostId,
+      lastError,
+      clearError,
+      openHostTerminal,
+      openHostAiTerminal,
+      openHostFileManager,
+      openServicePreview,
+      launchPackageTask,
+      focusWindow,
+      toggleMinimize,
+      toggleMaximize,
+      closeSession,
+      closeFileWindow,
+      closeTaskWindow,
+      cancelTaskWindow,
+      closePreviewWindow,
+      removeHostSessionsLocally,
+      refreshSessions,
+      registerHosts,
+    ],
+  );
+
   return (
-    <TerminalDesktopContext.Provider
-      value={{
-        windows,
-        taskWindows,
-        previewWindows,
-        dockWindows,
-        focusedId,
-        openingHostId,
-        lastError,
-        clearError,
-        openHostTerminal,
-        openHostAiTerminal,
-        openServicePreview,
-        launchPackageTask,
-        focusWindow,
-        toggleMinimize,
-        toggleMaximize,
-        closeSession,
-        closeTaskWindow,
-        closePreviewWindow,
-        removeHostSessionsLocally,
-        refreshSessions,
-        registerHosts,
-      }}
-    >
+    <TerminalDesktopContext.Provider value={contextValue}>
       {children}
 
-      {portalTarget && (windows.length > 0 || taskWindows.length > 0 || previewWindows.length > 0)
+      {portalTarget &&
+      (windows.length > 0 ||
+        fileWindows.length > 0 ||
+        taskWindows.length > 0 ||
+        previewWindows.length > 0)
         ? createPortal(
             <>
               {windows.map((win) => {
@@ -903,6 +1047,19 @@ export function TerminalDesktopProvider({ children }: { children: ReactNode }) {
                 );
               })}
 
+              {fileWindows.map((fileWin) => (
+                <FileManagerWindow
+                  key={fileWin.id}
+                  win={fileWin}
+                  isFocused={focusedId === fileWin.id}
+                  onFocus={focusWindow}
+                  onUpdateRect={updateRect}
+                  onToggleMinimize={toggleMinimize}
+                  onToggleMaximize={toggleMaximize}
+                  onClose={closeFileWindow}
+                />
+              ))}
+
               {previewWindows.map((preview) => (
                 <ServicePreviewWindow
                   key={preview.id}
@@ -925,6 +1082,7 @@ export function TerminalDesktopProvider({ children }: { children: ReactNode }) {
                   onUpdateRect={updateRect}
                   onToggleMinimize={toggleMinimize}
                   onToggleMaximize={toggleMaximize}
+                  onCancel={(id) => void cancelTaskWindow(id)}
                   onClose={closeTaskWindow}
                 />
               ))}

@@ -1,23 +1,17 @@
 import { randomUUID } from "node:crypto";
 
-import { getSshHostRecord } from "../ssh/store";
-import { createJsonStore, type JsonStore } from "../storage/json-store";
 import {
-  fArray,
-  fBoolean,
-  fEnum,
-  fNumber,
-  fOptional,
-  fRecord,
-  fSane,
-  fString,
-  looseObject,
-  object,
-  withFallback,
-  type Field,
-} from "../storage/schema";
+  appendDeployHistory,
+  createDeployHistoryEntry,
+  type ConfigFileSnapshot,
+} from "../deploy/history-types";
+import { getSshHostRecord } from "../ssh/store";
+import { JsonFileStore } from "../storage/json-store";
+import { DATA_FILES } from "../storage/registry";
+
 import { stripCidrMask, usesDedicatedRoamingInterface } from "./config-builder";
 import { generateWireGuardKeyPair, generateWireGuardPresharedKey } from "./crypto";
+import { parseMeshEndpoint, tryParseMeshEndpoint } from "./endpoint";
 import type {
   MeshClientConfig,
   MeshClientRouteMode,
@@ -52,153 +46,6 @@ const DEFAULT_ROAMING_CONFIG: MeshRoamingConfig = {
   defaultDns: "223.5.5.5",
 };
 
-const globalConfigField: Field<MeshGlobalConfig> = looseObject({
-  interfaceName: withFallback(fOptional(fString({ nonEmpty: true })), () => "wg0"),
-  meshCidr: withFallback(fOptional(fString({ nonEmpty: true })), () => "10.10.0.0/24"),
-  listenPort: withFallback(fOptional(fNumber({ int: true, min: 1, max: 65535 })), () => 51820),
-  mtu: withFallback(fOptional(fNumber({ int: true, min: 576, max: 9000 })), () => 1380),
-  persistentKeepalive: withFallback(fOptional(fNumber({ int: true, min: 0 })), () => 25),
-  preserveSourceIp: withFallback(fOptional(fBoolean()), () => true),
-  mssClamping: withFallback(fOptional(fBoolean()), () => true),
-});
-
-const roamingConfigField: Field<MeshRoamingConfig> = looseObject({
-  enabled: withFallback(fOptional(fBoolean()), () => true),
-  interfaceName: withFallback(fOptional(fString({ nonEmpty: true })), () => "wg-roam"),
-  roamingCidr: withFallback(fOptional(fString({ nonEmpty: true })), () => "10.20.0.0/24"),
-  hubAddress: withFallback(fOptional(fString({ nonEmpty: true })), () => "10.20.0.1"),
-  listenPort: withFallback(fOptional(fNumber({ int: true, min: 1, max: 65535 })), () => 51821),
-  endpoint: withFallback(fOptional(fString()), () => ""),
-  mtu: withFallback(fOptional(fNumber({ int: true, min: 576, max: 9000 })), () => 1380),
-  persistentKeepalive: withFallback(fOptional(fNumber({ int: true, min: 0 })), () => 25),
-  defaultDns: withFallback(fOptional(fString()), () => "223.5.5.5"),
-});
-
-const nodeConfigField: Field<MeshNodeConfig> = looseObject({
-  hostId: fString({ nonEmpty: true }),
-  name: withFallback(fOptional(fString()), () => ""),
-  isHub: withFallback(fOptional(fBoolean()), () => false),
-  endpoint: withFallback(fOptional(fString()), () => ""),
-  listenPort: fOptional(fNumber({ int: true, min: 1, max: 65535 })),
-  remoteInterface: withFallback(fOptional(fString()), () => "eth0"),
-  wgAddress: fString(),
-  lanCidr: withFallback(fOptional(fString()), () => ""),
-  routerGateway: withFallback(fOptional(fString()), () => ""),
-  staticAddress: withFallback(fOptional(fString()), () => ""),
-  dnsPrimary: withFallback(fOptional(fString()), () => "223.5.5.5"),
-  dnsSecondary: withFallback(fOptional(fString()), () => "119.29.29.29"),
-  privateKey: fString({ nonEmpty: true }),
-  publicKey: fString({ nonEmpty: true }),
-});
-
-const clientConfigField: Field<MeshClientConfig> = looseObject({
-  id: fString({ nonEmpty: true }),
-  name: fString(),
-  enabled: withFallback(fOptional(fBoolean()), () => true),
-  wgAddress: fString(),
-  dns: withFallback(fOptional(fString()), () => "223.5.5.5"),
-  routeMode: withFallback(fOptional(fEnum(["lan", "all"] as const)), () => "lan" as const),
-  customAllowedIps: fOptional(fString()),
-  privateKey: fString({ nonEmpty: true }),
-  publicKey: fString({ nonEmpty: true }),
-  presharedKey: fOptional(fString()),
-  createdAt: fString(),
-  updatedAt: fString(),
-});
-
-const capabilityField: Field<MeshNodeCapability> = looseObject({
-  hostId: fString(),
-  ok: fBoolean(),
-  checkedAt: fString(),
-  sshReachable: withFallback(fOptional(fBoolean()), () => false),
-  canElevate: withFallback(fOptional(fBoolean()), () => false),
-  wgInstalled: withFallback(fOptional(fBoolean()), () => false),
-  wgVersion: fOptional(fString()),
-  wgQuickInstalled: withFallback(fOptional(fBoolean()), () => false),
-  kernelModuleReady: withFallback(fOptional(fBoolean()), () => false),
-  ipForwardEnabled: withFallback(fOptional(fBoolean()), () => false),
-  currentWgActive: withFallback(fOptional(fBoolean()), () => false),
-  detectedInterface: fOptional(fString()),
-  detectedStaticAddress: fOptional(fString()),
-  detectedGateway: fOptional(fString()),
-  detectedLanCidr: fOptional(fString()),
-  detectedDns: fSane(fArray(fString())),
-  message: withFallback(fOptional(fString()), () => ""),
-  error: fOptional(fString()),
-});
-
-const deployResultField: Field<MeshNodeDeployResult> = looseObject({
-  hostId: fString(),
-  nodeName: fString(),
-  ok: fBoolean(),
-  deployedAt: fString(),
-  log: withFallback(fOptional(fString()), () => ""),
-  error: fOptional(fString()),
-});
-
-const pingCheckField: Field<MeshConnectivityReport["pings"][number]> = looseObject({
-  fromHostId: fString(),
-  fromName: fString(),
-  toHostId: fString(),
-  toName: fString(),
-  targetType: withFallback(fOptional(fEnum(["tunnel", "lan"] as const)), () => "tunnel" as const),
-  targetIp: fString(),
-  ok: fBoolean(),
-  latencyMs: fOptional(fNumber({ min: 0 })),
-  packetLoss: fOptional(fString()),
-  error: fOptional(fString()),
-});
-
-const runtimePeerField: Field<MeshConnectivityReport["nodes"][number]["peers"][number]> =
-  looseObject({
-    publicKey: fString(),
-    label: fOptional(fString()),
-    endpoint: fOptional(fString()),
-    latestHandshakeSec: fOptional(fNumber({ min: 0 })),
-    rxBytes: withFallback(fOptional(fNumber({ min: 0 })), () => 0),
-    txBytes: withFallback(fOptional(fNumber({ min: 0 })), () => 0),
-  });
-
-const runtimeStatusField: Field<MeshConnectivityReport["nodes"][number]> = looseObject({
-  hostId: fString(),
-  nodeName: fString(),
-  interfaceName: fString(),
-  active: withFallback(fOptional(fBoolean()), () => false),
-  listenPort: fOptional(fNumber({ int: true, min: 1, max: 65535 })),
-  peers: withFallback(fOptional(fArray(runtimePeerField)), () => []),
-  error: fOptional(fString()),
-});
-
-const connectivityReportField: Field<MeshConnectivityReport> = looseObject({
-  testedAt: fString(),
-  overallOk: fBoolean(),
-  pings: withFallback(fOptional(fArray(pingCheckField)), () => []),
-  nodes: withFallback(fOptional(fArray(runtimeStatusField)), () => []),
-});
-
-const workspaceField: Field<MeshWorkspaceState> = object({
-  version: withFallback(fOptional(fNumber({ int: true, min: 1 })), () => 1),
-  global: withFallback(fOptional(globalConfigField), () => ({ ...DEFAULT_GLOBAL_CONFIG })),
-  roaming: withFallback(fOptional(roamingConfigField), () => ({ ...DEFAULT_ROAMING_CONFIG })),
-  nodes: withFallback(fOptional(fArray(nodeConfigField)), () => []),
-  clients: withFallback(fOptional(fArray(clientConfigField)), () => []),
-  capabilities: withFallback(fOptional(fRecord(capabilityField)), () => ({})),
-  lastDeploy: fOptional(
-    object({
-      deployedAt: fString(),
-      overallOk: fBoolean(),
-      results: fArray(deployResultField),
-    }),
-  ),
-  lastTest: fOptional(connectivityReportField),
-  updatedAt: fString(),
-});
-
-const meshStore: JsonStore<MeshWorkspaceState> = createJsonStore(
-  "wireguard-mesh.json",
-  workspaceField,
-);
-
 function createDefaultWorkspace(): MeshWorkspaceState {
   return {
     version: 1,
@@ -211,8 +58,60 @@ function createDefaultWorkspace(): MeshWorkspaceState {
   };
 }
 
+const meshStore = new JsonFileStore<MeshWorkspaceState>({
+  filename: DATA_FILES.wireguardMesh,
+  createDefault: createDefaultWorkspace,
+  normalize: (raw) => {
+    const parsed = (raw && typeof raw === "object" ? raw : {}) as Partial<MeshWorkspaceState>;
+    return {
+      version: typeof parsed.version === "number" ? parsed.version : 1,
+      global: { ...DEFAULT_GLOBAL_CONFIG, ...parsed.global },
+      roaming: { ...DEFAULT_ROAMING_CONFIG, ...parsed.roaming },
+      nodes: Array.isArray(parsed.nodes) ? parsed.nodes : [],
+      clients: Array.isArray(parsed.clients) ? parsed.clients : [],
+      capabilities:
+        parsed.capabilities && typeof parsed.capabilities === "object" ? parsed.capabilities : {},
+      lastDeploy: parsed.lastDeploy,
+      deployHistory: Array.isArray(parsed.deployHistory) ? parsed.deployHistory : [],
+      lastTest: parsed.lastTest,
+      updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : new Date().toISOString(),
+    };
+  },
+});
+
 export function readMeshWorkspace(): MeshWorkspaceState {
-  return meshStore.read() ?? createDefaultWorkspace();
+  return meshStore.read();
+}
+
+/**
+ * 清理已被删除的 SSH 主机在组网工作区中的残留节点与能力缓存，避免出现无法取消勾选的幽灵主机。
+ */
+export function pruneOrphanedMeshHosts(validHostIds: Set<string>): MeshWorkspaceState {
+  const state = readMeshWorkspace();
+  const nextNodes = state.nodes.filter((n) => validHostIds.has(n.hostId));
+  const nextCapabilities: Record<string, MeshNodeCapability> = {};
+  let capChanged = false;
+  for (const [hostId, cap] of Object.entries(state.capabilities)) {
+    if (validHostIds.has(hostId)) {
+      nextCapabilities[hostId] = cap;
+    } else {
+      capChanged = true;
+    }
+  }
+  if (nextNodes.length === state.nodes.length && !capChanged) {
+    return state;
+  }
+  return writeMeshWorkspace({
+    ...state,
+    nodes: nextNodes,
+    capabilities: nextCapabilities,
+    updatedAt: new Date().toISOString(),
+  });
+}
+
+function writeMeshWorkspace(state: MeshWorkspaceState): MeshWorkspaceState {
+  meshStore.write(state);
+  return state;
 }
 
 /** 根据 Mesh 网段自动分配下一个未占用的隧道 IP（节点从 .1 起，客户端从 .101 起） */
@@ -236,59 +135,61 @@ export function allocateNextMeshIp(
 }
 
 /** 选定一组 SSH 主机加入组网（保留已有节点配置，为新节点自动生成密钥与初始地址） */
-export function syncSelectedMeshNodes(hostIds: string[]): Promise<MeshWorkspaceState> {
+export function syncSelectedMeshNodes(hostIds: string[]): MeshWorkspaceState {
+  const state = readMeshWorkspace();
   const uniqueIds = [...new Set(hostIds.map((id) => id.trim()).filter(Boolean))];
-  return meshStore.mutate((current) => {
-    const state = current ?? createDefaultWorkspace();
-    const existingMap = new Map(state.nodes.map((n) => [n.hostId, n]));
-    const usedIps = [
-      ...state.nodes.map((n) => n.wgAddress),
-      ...state.clients.map((c) => c.wgAddress),
-    ];
+  const existingMap = new Map(state.nodes.map((n) => [n.hostId, n]));
+  const usedIps = [
+    ...state.nodes.map((n) => n.wgAddress),
+    ...state.clients.map((c) => c.wgAddress),
+  ];
 
-    const nextNodes: MeshNodeConfig[] = [];
-    for (const hostId of uniqueIds) {
-      const existing = existingMap.get(hostId);
-      if (existing) {
-        nextNodes.push(existing);
-        continue;
-      }
-
-      const hostRecord = getSshHostRecord(hostId);
-      const keyPair = generateWireGuardKeyPair();
-      const wgAddress = allocateNextMeshIp(state.global.meshCidr, usedIps, 1);
-      usedIps.push(wgAddress);
-
-      const cap = state.capabilities[hostId];
-      nextNodes.push({
-        hostId,
-        name: hostRecord?.name ?? hostId,
-        isHub: false,
-        endpoint: hostRecord?.host ?? "",
-        remoteInterface: cap?.detectedInterface ?? "eth0",
-        wgAddress,
-        lanCidr: cap?.detectedLanCidr ?? "",
-        routerGateway: cap?.detectedGateway ?? "",
-        staticAddress: cap?.detectedStaticAddress ?? "",
-        dnsPrimary: cap?.detectedDns?.[0] ?? "223.5.5.5",
-        dnsSecondary: cap?.detectedDns?.[1] ?? "119.29.29.29",
-        privateKey: keyPair.privateKey,
-        publicKey: keyPair.publicKey,
-      });
+  const nextNodes: MeshNodeConfig[] = [];
+  for (const hostId of uniqueIds) {
+    const existing = existingMap.get(hostId);
+    if (existing) {
+      nextNodes.push(existing);
+      continue;
     }
 
-    // 确保至少有一个 Hub（若当前无 Hub 且有节点，则默认第一个为 Hub）
-    if (nextNodes.length > 0 && !nextNodes.some((n) => n.isHub)) {
-      nextNodes[0] = { ...nextNodes[0], isHub: true };
-    }
+    const hostRecord = getSshHostRecord(hostId);
+    const keyPair = generateWireGuardKeyPair();
+    const wgAddress = allocateNextMeshIp(state.global.meshCidr, usedIps, 1);
+    usedIps.push(wgAddress);
 
-    return {
-      ...state,
-      version: state.version + 1,
-      nodes: nextNodes,
-      updatedAt: new Date().toISOString(),
-    };
-  });
+    const cap = state.capabilities[hostId];
+    const rawHostEndpoint = hostRecord?.host ?? "";
+    const parsedHostEp = tryParseMeshEndpoint(rawHostEndpoint);
+    nextNodes.push({
+      hostId,
+      name: hostRecord?.name ?? hostId,
+      isHub: false,
+      endpoint: parsedHostEp.ok && parsedHostEp.value ? parsedHostEp.value.host : rawHostEndpoint,
+      parsedEndpoint: parsedHostEp.ok ? (parsedHostEp.value ?? undefined) : undefined,
+      remoteInterface: cap?.detectedInterface ?? "eth0",
+      wgAddress,
+      lanCidr: cap?.detectedLanCidr ?? "",
+      routerGateway: cap?.detectedGateway ?? "",
+      staticAddress: cap?.detectedStaticAddress ?? "",
+      dnsPrimary: cap?.detectedDns?.[0] ?? "223.5.5.5",
+      dnsSecondary: cap?.detectedDns?.[1] ?? "119.29.29.29",
+      privateKey: keyPair.privateKey,
+      publicKey: keyPair.publicKey,
+    });
+  }
+
+  // 确保至少有一个 Hub（若当前无 Hub 且有节点，则默认第一个为 Hub）
+  if (nextNodes.length > 0 && !nextNodes.some((n) => n.isHub)) {
+    nextNodes[0] = { ...nextNodes[0], isHub: true };
+  }
+
+  const next: MeshWorkspaceState = {
+    ...state,
+    version: state.version + 1,
+    nodes: nextNodes,
+    updatedAt: new Date().toISOString(),
+  };
+  return writeMeshWorkspace(next);
 }
 
 /** 保存全局参数、漫游配置与所有节点配置 */
@@ -296,101 +197,131 @@ export function saveMeshGlobalAndNodes(input: {
   global?: Partial<MeshGlobalConfig>;
   roaming?: Partial<MeshRoamingConfig>;
   nodes?: MeshNodeConfig[];
-}): Promise<MeshWorkspaceState> {
-  return meshStore.mutate((current) => {
-    const state = current ?? createDefaultWorkspace();
+}): MeshWorkspaceState {
+  const state = readMeshWorkspace();
+  const nextGlobal: MeshGlobalConfig = {
+    ...state.global,
+    ...input.global,
+    interfaceName: (input.global?.interfaceName ?? state.global.interfaceName).trim() || "wg0",
+    meshCidr: (input.global?.meshCidr ?? state.global.meshCidr).trim() || "10.10.0.0/24",
+    listenPort: Number(input.global?.listenPort ?? state.global.listenPort) || 51820,
+    mtu: Number(input.global?.mtu ?? state.global.mtu) || 1380,
+    persistentKeepalive: Number(
+      input.global?.persistentKeepalive ?? state.global.persistentKeepalive,
+    ),
+  };
 
-    const nextGlobal: MeshGlobalConfig = {
-      ...state.global,
-      ...input.global,
-      interfaceName: (input.global?.interfaceName ?? state.global.interfaceName).trim() || "wg0",
-      meshCidr: (input.global?.meshCidr ?? state.global.meshCidr).trim() || "10.10.0.0/24",
-      listenPort: Number(input.global?.listenPort ?? state.global.listenPort) || 51820,
-      mtu: Number(input.global?.mtu ?? state.global.mtu) || 1380,
-      persistentKeepalive: Number(
-        input.global?.persistentKeepalive ?? state.global.persistentKeepalive,
-      ),
-    };
-
-    const nextRoaming: MeshRoamingConfig = {
-      ...state.roaming,
-      ...input.roaming,
-      interfaceName:
-        (input.roaming?.interfaceName ?? state.roaming.interfaceName).trim() || "wg-roam",
-      roamingCidr:
-        (input.roaming?.roamingCidr ?? state.roaming.roamingCidr).trim() || "10.20.0.0/24",
-      hubAddress:
-        stripCidrMask(input.roaming?.hubAddress ?? state.roaming.hubAddress) || "10.20.0.1",
-      listenPort: Number(input.roaming?.listenPort ?? state.roaming.listenPort) || 51821,
-      endpoint: (input.roaming?.endpoint ?? state.roaming.endpoint).trim(),
-      mtu: Number(input.roaming?.mtu ?? state.roaming.mtu) || 1380,
-      persistentKeepalive: Number(
-        input.roaming?.persistentKeepalive ?? state.roaming.persistentKeepalive,
-      ),
-      defaultDns: (input.roaming?.defaultDns ?? state.roaming.defaultDns).trim(),
-    };
-
-    let nextNodes = state.nodes;
-    if (Array.isArray(input.nodes)) {
-      const existingMap = new Map(state.nodes.map((n) => [n.hostId, n]));
-      nextNodes = input.nodes.map((incoming) => {
-        const existing = existingMap.get(incoming.hostId);
-        const keys =
-          incoming.privateKey && incoming.publicKey
-            ? { privateKey: incoming.privateKey, publicKey: incoming.publicKey }
-            : existing
-              ? { privateKey: existing.privateKey, publicKey: existing.publicKey }
-              : generateWireGuardKeyPair();
-        return {
-          ...incoming,
-          privateKey: keys.privateKey,
-          publicKey: keys.publicKey,
-        };
-      });
-
-      // 确保只有一个漫游 Hub
-      const hubIndex = nextNodes.findIndex((n) => n.isHub);
-      if (nextNodes.length > 0) {
-        const activeHubIdx = hubIndex >= 0 ? hubIndex : 0;
-        nextNodes = nextNodes.map((n, idx) => ({ ...n, isHub: idx === activeHubIdx }));
-      }
+  const rawRoamingEndpoint = (input.roaming?.endpoint ?? state.roaming.endpoint).trim();
+  let parsedRoamingEndpoint = state.roaming.parsedEndpoint;
+  if (rawRoamingEndpoint) {
+    try {
+      parsedRoamingEndpoint = parseMeshEndpoint(rawRoamingEndpoint) ?? undefined;
+    } catch (err) {
+      throw new Error(
+        `漫游入口公网地址（Endpoint）格式无效：${err instanceof Error ? err.message : String(err)}`,
+      );
     }
+  } else {
+    parsedRoamingEndpoint = undefined;
+  }
 
-    return {
-      ...state,
-      version: state.version + 1,
-      global: nextGlobal,
-      roaming: nextRoaming,
-      nodes: nextNodes,
-      updatedAt: new Date().toISOString(),
-    };
-  });
+  const nextRoaming: MeshRoamingConfig = {
+    ...state.roaming,
+    ...input.roaming,
+    interfaceName:
+      (input.roaming?.interfaceName ?? state.roaming.interfaceName).trim() || "wg-roam",
+    roamingCidr: (input.roaming?.roamingCidr ?? state.roaming.roamingCidr).trim() || "10.20.0.0/24",
+    hubAddress: stripCidrMask(input.roaming?.hubAddress ?? state.roaming.hubAddress) || "10.20.0.1",
+    listenPort:
+      parsedRoamingEndpoint?.port ??
+      (Number(input.roaming?.listenPort ?? state.roaming.listenPort) || 51821),
+    endpoint: parsedRoamingEndpoint?.host ?? "",
+    parsedEndpoint: parsedRoamingEndpoint,
+    mtu: Number(input.roaming?.mtu ?? state.roaming.mtu) || 1380,
+    persistentKeepalive: Number(
+      input.roaming?.persistentKeepalive ?? state.roaming.persistentKeepalive,
+    ),
+    defaultDns: (input.roaming?.defaultDns ?? state.roaming.defaultDns).trim(),
+  };
+
+  let nextNodes = state.nodes;
+  if (Array.isArray(input.nodes)) {
+    const existingMap = new Map(state.nodes.map((n) => [n.hostId, n]));
+    nextNodes = input.nodes.map((incoming) => {
+      const existing = existingMap.get(incoming.hostId);
+      const keys =
+        incoming.privateKey && incoming.publicKey
+          ? { privateKey: incoming.privateKey, publicKey: incoming.publicKey }
+          : existing
+            ? { privateKey: existing.privateKey, publicKey: existing.publicKey }
+            : generateWireGuardKeyPair();
+
+      const rawNodeEndpoint = (incoming.endpoint ?? "").trim();
+      let parsedNodeEndpoint: MeshNodeConfig["parsedEndpoint"];
+      if (rawNodeEndpoint) {
+        try {
+          parsedNodeEndpoint = parseMeshEndpoint(rawNodeEndpoint) ?? undefined;
+        } catch (err) {
+          throw new Error(
+            `节点「${incoming.name || incoming.hostId}」的公网接入地址（Endpoint）格式无效：${
+              err instanceof Error ? err.message : String(err)
+            }`,
+          );
+        }
+      }
+
+      return {
+        ...incoming,
+        endpoint: parsedNodeEndpoint?.host ?? "",
+        parsedEndpoint: parsedNodeEndpoint,
+        listenPort: parsedNodeEndpoint?.port ?? incoming.listenPort,
+        privateKey: keys.privateKey,
+        publicKey: keys.publicKey,
+      };
+    });
+
+    // 确保只有一个漫游 Hub
+    const hubIndex = nextNodes.findIndex((n) => n.isHub);
+    if (nextNodes.length > 0) {
+      const activeHubIdx = hubIndex >= 0 ? hubIndex : 0;
+      nextNodes = nextNodes.map((n, idx) => ({ ...n, isHub: idx === activeHubIdx }));
+    }
+  }
+
+  const next: MeshWorkspaceState = {
+    ...state,
+    version: state.version + 1,
+    global: nextGlobal,
+    roaming: nextRoaming,
+    nodes: nextNodes,
+    updatedAt: new Date().toISOString(),
+  };
+  return writeMeshWorkspace(next);
 }
 
 /** 轮换指定节点的 WireGuard 密钥对 */
-export function rotateMeshNodeKeys(hostId: string): Promise<MeshWorkspaceState> {
-  return meshStore.mutate((current) => {
-    const state = current ?? createDefaultWorkspace();
-    const target = state.nodes.find((n) => n.hostId === hostId);
-    if (!target) {
-      throw new Error("未找到指定的组网节点。");
-    }
-    const keyPair = generateWireGuardKeyPair();
-    return {
-      ...state,
-      version: state.version + 1,
-      nodes: state.nodes.map((n) =>
-        n.hostId === hostId
-          ? { ...n, privateKey: keyPair.privateKey, publicKey: keyPair.publicKey }
-          : n,
-      ),
-      updatedAt: new Date().toISOString(),
-    };
-  });
+export function rotateMeshNodeKeys(hostId: string): MeshWorkspaceState {
+  const state = readMeshWorkspace();
+  const target = state.nodes.find((n) => n.hostId === hostId);
+  if (!target) {
+    throw new Error("未找到指定的组网节点。");
+  }
+  const keyPair = generateWireGuardKeyPair();
+  const next: MeshWorkspaceState = {
+    ...state,
+    version: state.version + 1,
+    nodes: state.nodes.map((n) =>
+      n.hostId === hostId
+        ? { ...n, privateKey: keyPair.privateKey, publicKey: keyPair.publicKey }
+        : n,
+    ),
+    updatedAt: new Date().toISOString(),
+  };
+  return writeMeshWorkspace(next);
 }
 
 /** 创建或更新漫游客户端 */
-export async function upsertMeshClient(input: {
+export function upsertMeshClient(input: {
   id?: string;
   name: string;
   enabled?: boolean;
@@ -400,148 +331,157 @@ export async function upsertMeshClient(input: {
   customAllowedIps?: string;
   usePresharedKey?: boolean;
   rotateKeys?: boolean;
-}): Promise<{ state: MeshWorkspaceState; client: MeshClientConfig }> {
+}): { state: MeshWorkspaceState; client: MeshClientConfig } {
+  const state = readMeshWorkspace();
   const name = input.name.trim();
   if (!name) {
     throw new Error("请输入漫游客户端名称。");
   }
 
   const now = new Date().toISOString();
-  let createdClient: MeshClientConfig | null = null;
-  const nextState = await meshStore.mutate((current) => {
-    const state = current ?? createDefaultWorkspace();
-    const existing = input.id ? state.clients.find((c) => c.id === input.id) : undefined;
-    const dedicatedRoaming = usesDedicatedRoamingInterface(state.global, state.roaming);
-    const usedIps = [
-      ...state.nodes.map((n) => n.wgAddress),
-      state.roaming.hubAddress,
-      ...state.clients.filter((c) => c.id !== existing?.id).map((c) => c.wgAddress),
-    ];
+  const existing = input.id ? state.clients.find((c) => c.id === input.id) : undefined;
+  const dedicatedRoaming = usesDedicatedRoamingInterface(state.global, state.roaming);
+  const usedIps = [
+    ...state.nodes.map((n) => n.wgAddress),
+    state.roaming.hubAddress,
+    ...state.clients.filter((c) => c.id !== existing?.id).map((c) => c.wgAddress),
+  ];
 
-    const wgAddress =
-      input.wgAddress?.trim() ||
-      existing?.wgAddress ||
-      allocateNextMeshIp(
-        dedicatedRoaming ? state.roaming.roamingCidr : state.global.meshCidr,
-        usedIps,
-        dedicatedRoaming ? 2 : 101,
-      );
+  const wgAddress =
+    input.wgAddress?.trim() ||
+    existing?.wgAddress ||
+    allocateNextMeshIp(
+      dedicatedRoaming ? state.roaming.roamingCidr : state.global.meshCidr,
+      usedIps,
+      dedicatedRoaming ? 2 : 101,
+    );
 
-    const keyPair =
-      !existing || input.rotateKeys
-        ? generateWireGuardKeyPair()
-        : { privateKey: existing.privateKey, publicKey: existing.publicKey };
+  const keyPair =
+    !existing || input.rotateKeys
+      ? generateWireGuardKeyPair()
+      : { privateKey: existing.privateKey, publicKey: existing.publicKey };
 
-    const presharedKey =
-      input.usePresharedKey === false
-        ? undefined
-        : input.usePresharedKey === true
-          ? existing?.presharedKey && !input.rotateKeys
-            ? existing.presharedKey
-            : generateWireGuardPresharedKey()
-          : existing?.presharedKey;
+  const presharedKey =
+    input.usePresharedKey === false
+      ? undefined
+      : input.usePresharedKey === true
+        ? existing?.presharedKey && !input.rotateKeys
+          ? existing.presharedKey
+          : generateWireGuardPresharedKey()
+        : existing?.presharedKey;
 
-    const client: MeshClientConfig = {
-      id: existing?.id ?? randomUUID(),
-      name,
-      enabled: input.enabled ?? existing?.enabled ?? true,
-      wgAddress: stripCidrMask(wgAddress),
-      dns: input.dns?.trim() ?? existing?.dns ?? "223.5.5.5",
-      routeMode: input.routeMode ?? existing?.routeMode ?? "lan",
-      customAllowedIps: input.customAllowedIps?.trim() || undefined,
-      privateKey: keyPair.privateKey,
-      publicKey: keyPair.publicKey,
-      presharedKey,
-      createdAt: existing?.createdAt ?? now,
-      updatedAt: now,
-    };
+  const client: MeshClientConfig = {
+    id: existing?.id ?? randomUUID(),
+    name,
+    enabled: input.enabled ?? existing?.enabled ?? true,
+    wgAddress: stripCidrMask(wgAddress),
+    dns: input.dns?.trim() ?? existing?.dns ?? "223.5.5.5",
+    routeMode: input.routeMode ?? existing?.routeMode ?? "lan",
+    customAllowedIps: input.customAllowedIps?.trim() || undefined,
+    privateKey: keyPair.privateKey,
+    publicKey: keyPair.publicKey,
+    presharedKey,
+    createdAt: existing?.createdAt ?? now,
+    updatedAt: now,
+  };
 
-    const nextClients = existing
-      ? state.clients.map((c) => (c.id === existing.id ? client : c))
-      : [...state.clients, client];
+  const nextClients = existing
+    ? state.clients.map((c) => (c.id === existing.id ? client : c))
+    : [...state.clients, client];
 
-    createdClient = client;
-    return {
-      ...state,
-      version: state.version + 1,
-      clients: nextClients,
-      updatedAt: now,
-    };
+  const next = writeMeshWorkspace({
+    ...state,
+    version: state.version + 1,
+    clients: nextClients,
+    updatedAt: now,
   });
 
-  return { state: nextState, client: createdClient! };
+  return { state: next, client };
 }
 
-export function deleteMeshClient(clientId: string): Promise<MeshWorkspaceState> {
-  return meshStore.mutate((current) => {
-    const state = current ?? createDefaultWorkspace();
-    return {
-      ...state,
-      version: state.version + 1,
-      clients: state.clients.filter((c) => c.id !== clientId),
-      updatedAt: new Date().toISOString(),
-    };
+export function deleteMeshClient(clientId: string): MeshWorkspaceState {
+  const state = readMeshWorkspace();
+  const next = writeMeshWorkspace({
+    ...state,
+    version: state.version + 1,
+    clients: state.clients.filter((c) => c.id !== clientId),
+    updatedAt: new Date().toISOString(),
   });
+  return next;
 }
 
 export function saveMeshCapabilities(
   results: Record<string, MeshNodeCapability>,
-): Promise<MeshWorkspaceState> {
-  return meshStore.mutate((current) => {
-    const state = current ?? createDefaultWorkspace();
-    // 若节点某些网络字段为空且刚刚探测出了值，自动辅助填充
-    const nextNodes = state.nodes.map((node) => {
-      const cap = results[node.hostId];
-      if (!cap || !cap.ok) return node;
-      return {
-        ...node,
-        remoteInterface:
-          !node.remoteInterface || node.remoteInterface === "eth0"
-            ? (cap.detectedInterface ?? node.remoteInterface)
-            : node.remoteInterface,
-        staticAddress: node.staticAddress || cap.detectedStaticAddress || "",
-        routerGateway: node.routerGateway || cap.detectedGateway || "",
-        lanCidr: node.lanCidr || cap.detectedLanCidr || "",
-        dnsPrimary: node.dnsPrimary || cap.detectedDns?.[0] || "223.5.5.5",
-        dnsSecondary: node.dnsSecondary || cap.detectedDns?.[1] || "119.29.29.29",
-      };
-    });
-
+): MeshWorkspaceState {
+  const state = readMeshWorkspace();
+  // 若节点某些网络字段为空且刚刚探测出了值，自动辅助填充
+  const nextNodes = state.nodes.map((node) => {
+    const cap = results[node.hostId];
+    if (!cap || !cap.ok) return node;
     return {
-      ...state,
-      nodes: nextNodes,
-      capabilities: { ...state.capabilities, ...results },
-      updatedAt: new Date().toISOString(),
+      ...node,
+      remoteInterface:
+        !node.remoteInterface || node.remoteInterface === "eth0"
+          ? (cap.detectedInterface ?? node.remoteInterface)
+          : node.remoteInterface,
+      staticAddress: node.staticAddress || cap.detectedStaticAddress || "",
+      routerGateway: node.routerGateway || cap.detectedGateway || "",
+      lanCidr: node.lanCidr || cap.detectedLanCidr || "",
+      dnsPrimary: node.dnsPrimary || cap.detectedDns?.[0] || "223.5.5.5",
+      dnsSecondary: node.dnsSecondary || cap.detectedDns?.[1] || "119.29.29.29",
     };
+  });
+
+  return writeMeshWorkspace({
+    ...state,
+    nodes: nextNodes,
+    capabilities: { ...state.capabilities, ...results },
+    updatedAt: new Date().toISOString(),
   });
 }
 
 export function saveMeshDeployResults(
   results: MeshNodeDeployResult[],
-): Promise<MeshWorkspaceState> {
-  return meshStore.mutate((current) => {
-    const state = current ?? createDefaultWorkspace();
-    return {
-      ...state,
-      lastDeploy: {
-        deployedAt: new Date().toISOString(),
-        overallOk: results.length > 0 && results.every((r) => r.ok),
-        results,
-      },
-      updatedAt: new Date().toISOString(),
-    };
+  files: ConfigFileSnapshot[] = [],
+): MeshWorkspaceState {
+  const state = readMeshWorkspace();
+  const deployedAt = new Date().toISOString();
+  const overallOk = results.length > 0 && results.every((r) => r.ok);
+  const okCount = results.filter((r) => r.ok).length;
+  const entry = createDeployHistoryEntry({
+    module: "mesh",
+    deployedAt,
+    overallOk,
+    summary: overallOk
+      ? `成功下发 WireGuard 配置至 ${okCount}/${results.length} 台节点`
+      : `部分失败：成功 ${okCount}/${results.length} 台组网节点`,
+    nodeResults: results.map((r) => ({
+      hostId: r.hostId,
+      hostName: r.nodeName,
+      ok: r.ok,
+      stdout: r.log,
+      error: r.error,
+    })),
+    files,
+  });
+
+  return writeMeshWorkspace({
+    ...state,
+    lastDeploy: {
+      deployedAt,
+      overallOk,
+      results,
+    },
+    deployHistory: appendDeployHistory(state.deployHistory, entry),
+    updatedAt: deployedAt,
   });
 }
 
-export function saveMeshConnectivityReport(
-  report: MeshConnectivityReport,
-): Promise<MeshWorkspaceState> {
-  return meshStore.mutate((current) => {
-    const state = current ?? createDefaultWorkspace();
-    return {
-      ...state,
-      lastTest: report,
-      updatedAt: new Date().toISOString(),
-    };
+export function saveMeshConnectivityReport(report: MeshConnectivityReport): MeshWorkspaceState {
+  const state = readMeshWorkspace();
+  return writeMeshWorkspace({
+    ...state,
+    lastTest: report,
+    updatedAt: new Date().toISOString(),
   });
 }

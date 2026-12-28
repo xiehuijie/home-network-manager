@@ -86,6 +86,15 @@ jobs:
             type=raw,value=latest,enable={{is_default_branch}}
             type=sha,prefix=sha-
 
+      - name: Collect build metadata
+        id: build_meta
+        run: |
+          echo "commit_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "branch=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          echo "commit_time=$(git log -1 --format=%cI)" >> "$GITHUB_OUTPUT"
+          echo "commit_message=$(git log -1 --format=%s | tr '\n' ' ')" >> "$GITHUB_OUTPUT"
+          echo "build_time=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+
       - name: Build and push Docker image (linux/amd64)
         uses: docker/build-push-action@v6
         with:
@@ -94,6 +103,14 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            BUILD_COMMIT_SHA=${{ steps.build_meta.outputs.commit_sha }}
+            BUILD_BRANCH=${{ steps.build_meta.outputs.branch }}
+            BUILD_COMMIT_TIME=${{ steps.build_meta.outputs.commit_time }}
+            BUILD_COMMIT_MESSAGE=${{ steps.build_meta.outputs.commit_message }}
+            BUILD_TIME=${{ steps.build_meta.outputs.build_time }}
+            BUILD_DIRTY=false
+            BUILD_TARGET=github-actions-docker
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
@@ -112,9 +129,6 @@ jobs:
           mkdir -p "$DEPLOY_DIR/data"
           cp docker-compose.yml "$DEPLOY_DIR/docker-compose.yml"
           cp .env.example "$DEPLOY_DIR/.env.example"
-          if [ ! -f "$DEPLOY_DIR/.env" ]; then
-            echo "⚠️ 未检测到 $DEPLOY_DIR/.env，请先参考 .env.example 创建并配置 INITIAL_ADMIN_PASSWORD。"
-          fi
 
       - name: Log in to GHCR on home server
         run: |

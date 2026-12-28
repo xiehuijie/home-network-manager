@@ -2,7 +2,7 @@ import { appendFile, mkdir, rename, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 
 // 注：刻意用相对路径而非 "@/lib/auth" —— 本仓库 vite-plus/test 运行器不解析 tsconfig paths 别名。
-import { getDataDir } from "../auth";
+import { getDataDir } from "../storage/data-dir";
 
 /**
  * 认证审计日志（安全加固计划 Step 4）。
@@ -21,7 +21,8 @@ export type AuthAuditEvent =
   | "login.success"
   | "login.fail"
   | "login.blocked"
-  | "login.weak_rejected"
+  | "setup.success"
+  | "setup.fail"
   | "mfa.required"
   | "mfa.success"
   | "mfa.fail"

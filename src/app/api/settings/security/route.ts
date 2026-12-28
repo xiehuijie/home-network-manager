@@ -38,7 +38,7 @@ export async function POST(request: Request) {
     return unauthorized();
   }
 
-  // setup 作用域同样放行：首登强制改密流程正是通过本端点完成的
+  // setup 作用域已随强制改密流程下线：本端点只接受完整会话
   const keys = resolveBucketKeys(request.headers);
   const limiter = getRateLimiter();
   const ipBucketKey = keys.ipKey ?? keys.sharedKey;
@@ -99,7 +99,7 @@ export async function POST(request: Request) {
   try {
     const status = await updateAdminPassword(currentPassword, newPassword);
     // 密码更新后立即刷新当前浏览器的会话 Cookie（改密会轮换 sessionVersion 使其他设备旧会话全部失效）
-    await setServerSessionCookie("full");
+    await setServerSessionCookie();
     appendAuthAudit("password.change", { ipKey: keys.ipKey });
     return NextResponse.json({ ok: true, status, redirectTo: "/dashboard" });
   } catch (error) {

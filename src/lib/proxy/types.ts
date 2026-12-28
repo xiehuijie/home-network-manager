@@ -1,8 +1,10 @@
+import type { DeployHistoryEntry } from "../deploy/history-types";
+
 export type ProxyRunMode = "rule" | "global" | "direct";
 export type ProxyTunStack = "system" | "gvisor" | "mixed";
 export type ProxyDnsEnhancedMode = "fake-ip" | "redir-host";
 export type ProxyLogLevel = "info" | "warning" | "error" | "debug" | "silent";
-export type ProxyUiChoice = "zashboard" | "metacubexd";
+export type ProxyUiChoice = "zashboard";
 
 export type ProxySubscriptionProvider = {
   id: string;
@@ -95,5 +97,7 @@ export type TransparentProxyWorkspaceState = {
     overallOk: boolean;
     results: ProxyNodeDeployResult[];
   };
+  /** 历次透明代理配置下发归档记录 */
+  deployHistory?: DeployHistoryEntry[];
   updatedAt: string;
 };

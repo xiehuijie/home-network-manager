@@ -1,10 +1,10 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vite-plus/test";
 
 // vite-plus/test 不解析 tsconfig paths 别名，这里改用相对路径（见报告偏差说明）
-import { createSessionToken, verifySessionToken } from "../auth";
+import { createSessionToken, setupAdminPassword, verifySessionToken } from "../auth";
 import {
   MFA_CHALLENGE_TTL_SECONDS,
   validateMfaChallenge,
@@ -15,15 +15,14 @@ import {
 
 describe("mfa challenge tokens", () => {
   const originalDataDir = process.env.DATA_DIR;
-  const originalInitial = process.env.INITIAL_ADMIN_PASSWORD;
-  const originalLegacy = process.env.ADMIN_PASSWORD;
+  const originalSecret = process.env.AUTH_SECRET;
   let tempDir: string;
 
-  beforeEach(() => {
+  beforeEach(async () => {
     tempDir = mkdtempSync(join(tmpdir(), "hnc-mfa-challenge-test-"));
     process.env.DATA_DIR = tempDir;
-    process.env.INITIAL_ADMIN_PASSWORD = "test-master-password-2026";
-    delete process.env.ADMIN_PASSWORD;
+    delete process.env.AUTH_SECRET;
+    await setupAdminPassword("test-master-password-2026");
     resetMfaChallenges();
   });
 
@@ -34,15 +33,10 @@ describe("mfa challenge tokens", () => {
     } else {
       process.env.DATA_DIR = originalDataDir;
     }
-    if (originalInitial === undefined) {
-      delete process.env.INITIAL_ADMIN_PASSWORD;
+    if (originalSecret === undefined) {
+      delete process.env.AUTH_SECRET;
     } else {
-      process.env.INITIAL_ADMIN_PASSWORD = originalInitial;
-    }
-    if (originalLegacy === undefined) {
-      delete process.env.ADMIN_PASSWORD;
-    } else {
-      process.env.ADMIN_PASSWORD = originalLegacy;
+      process.env.AUTH_SECRET = originalSecret;
     }
     rmSync(tempDir, { recursive: true, force: true });
   });
@@ -141,8 +135,8 @@ describe("mfa challenge tokens", () => {
   });
 
   it("returns null when no signing key can be derived", () => {
-    delete process.env.INITIAL_ADMIN_PASSWORD;
-    delete process.env.ADMIN_PASSWORD;
+    // 会话密钥只在存在 auth.json 时可派生：删除记录即等价于「尚未配置管理员密码」
+    unlinkSync(join(tempDir, "auth.json"));
     expect(issueMfaChallenge("/dashboard")).toBeNull();
     expect(validateMfaChallenge("whatever.sig")).toEqual({ ok: false, reason: "invalid" });
   });

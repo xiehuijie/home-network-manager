@@ -9,6 +9,7 @@ import {
 import { usePathname, useRouter } from "next/navigation";
 import { Fragment, useEffect, useState, type ReactNode } from "react";
 
+import { ConsoleFeedbackHost } from "./components/console-feedback";
 import { RouteProgressBar } from "./route-progress-bar";
 import {
   TerminalDesktopProvider,
@@ -207,6 +208,26 @@ function WindowDockIcon({ entry }: { entry: DockWindowEntry }) {
           <path d="M5 17.5 7 19.5 5 21.5" />
           <path d="M9.5 21.5h5" />
         </svg>
+      ) : entry.kind === "files" ? (
+        /* 远端主机文件管理窗口图标 */
+        <svg
+          aria-hidden="true"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth={isFocused ? 2.1 : 1.75}
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          className={`size-4.5 transition-opacity ${
+            entry.minimized
+              ? "text-amber-600/70 dark:text-amber-400/70"
+              : isFocused
+                ? "text-amber-600 dark:text-amber-400"
+                : "text-amber-600/85 dark:text-amber-300/90"
+          }`}
+        >
+          <path d="M3 6.5A2.5 2.5 0 0 1 5.5 4h3.6a2 2 0 0 1 1.4.58l1.2 1.24a2 2 0 0 0 1.4.58h5.4A2.5 2.5 0 0 1 21 8.9v8.6a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 17.5v-11Z" />
+        </svg>
       ) : entry.kind === "preview" ? (
         /* 内网服务 Web 转发预览窗口图标 */
         <svg
@@ -396,7 +417,7 @@ function ConsoleNavigationInner({ children }: { children: ReactNode }) {
               <p className="text-sm font-semibold tracking-tight">Home Network Console</p>
               <p className="text-[11px] opacity-60">
                 {isSsh
-                  ? "SSH 主机管理 · 日志审计 · 多路终端"
+                  ? "主机管理 · 系统配置 · 多路终端 · 日志审计"
                   : isPackages
                     ? "主机软件与服务管理 · 系统级适配器"
                     : isMesh
@@ -446,7 +467,7 @@ function ConsoleNavigationInner({ children }: { children: ReactNode }) {
               <GlassButtonGroupSeparator />
 
               <GlassButtonGroupItem
-                reveal="SSH 主机管理"
+                reveal="主机管理"
                 aria-current={isSsh ? "page" : undefined}
                 className={
                   isSsh
@@ -576,6 +597,7 @@ export function ConsoleNavigation({ children }: { children: ReactNode }) {
   return (
     <TerminalDesktopProvider>
       <ConsoleNavigationInner>{children}</ConsoleNavigationInner>
+      <ConsoleFeedbackHost />
     </TerminalDesktopProvider>
   );
 }

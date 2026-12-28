@@ -25,7 +25,7 @@ export class WireGuardSoftware extends DebianAptSoftware {
   readonly aptPackage = "wireguard-tools";
 
   protected override get aptPackages(): string[] {
-    return ["wireguard", "wireguard-tools"];
+    return ["wireguard", "wireguard-tools", "iptables"];
   }
 
   readonly meta: SoftwareMetadata = {
@@ -172,6 +172,46 @@ export class WireGuardSoftware extends DebianAptSoftware {
       service: { unit, active, enabled },
       details,
     };
+  }
+
+  override async uninstall(
+    ctx: HostExecutionContext,
+    onChunk: (chunk: string) => void,
+    signal?: AbortSignal,
+  ): Promise<StreamActionResult> {
+    onChunk(
+      "$ 停止并禁用全部 WireGuard 隧道服务、清理残留网卡与配置，然后卸载 wireguard / wireguard-tools\n",
+    );
+    const script = [
+      'export PATH="/usr/local/sbin:/usr/sbin:/sbin:$PATH"',
+      "if command -v systemctl >/dev/null 2>&1; then",
+      "  UNITS=$(LC_ALL=C systemctl list-units \"wg-quick@*.service\" --all --no-legend 2>/dev/null | awk '{print $1}'; LC_ALL=C systemctl list-unit-files \"wg-quick@*.service\" --no-legend 2>/dev/null | awk '{print $1}')",
+      '  for u in $(printf "%s\n" "$UNITS" | sort -u); do',
+      '    if [ -n "$u" ] && [ "$u" != "wg-quick@.service" ]; then',
+      '      echo "[wireguard] 停止并禁用服务: $u"',
+      '      systemctl disable --now "$u" 2>/dev/null || true',
+      "    fi",
+      "  done",
+      "fi",
+      "IFACES=$(ip -o link show type wireguard 2>/dev/null | awk -F\": \" '{print $2}' | cut -d@ -f1)",
+      "for iface in $IFACES; do",
+      '  if [ -n "$iface" ]; then',
+      '    echo "[wireguard] 清理残留隧道接口: $iface"',
+      '    wg-quick down "$iface" 2>/dev/null || true',
+      '    ip link delete dev "$iface" 2>/dev/null || true',
+      "  fi",
+      "done",
+      "if [ -d /etc/wireguard ]; then",
+      '  echo "[wireguard] 清理配置目录: /etc/wireguard/*.conf"',
+      "  rm -f /etc/wireguard/*.conf",
+      "fi",
+      "rm -f /etc/sysctl.d/99-home-network-mesh.conf",
+      "systemctl daemon-reload 2>/dev/null || true",
+      // 仅卸载 wireguard / wireguard-tools，保留 iptables 以免影响 Fail2ban / Mihomo 等其他服务
+      "DEBIAN_FRONTEND=noninteractive apt-get purge -y wireguard wireguard-tools",
+      "DEBIAN_FRONTEND=noninteractive apt-get autoremove -y || true",
+    ].join("\n");
+    return ctx.streamCommand(runAsRootScript(script), onChunk, signal);
   }
 
   override getExtraActions(probe: SoftwareStatusProbeResult): SoftwareExtraAction[] {

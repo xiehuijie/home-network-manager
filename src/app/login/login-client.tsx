@@ -9,6 +9,12 @@ const LoginForm = dynamic(() => import("./login-form").then((mod) => mod.LoginFo
   ),
 });
 
-export function LoginClient({ nextPath }: { nextPath: string }) {
-  return <LoginForm nextPath={nextPath} />;
+export function LoginClient({
+  nextPath,
+  passwordConfigured,
+}: {
+  nextPath: string;
+  passwordConfigured: boolean;
+}) {
+  return <LoginForm nextPath={nextPath} passwordConfigured={passwordConfigured} />;
 }

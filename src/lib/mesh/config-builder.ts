@@ -1,4 +1,5 @@
 import { getDeployJobState } from "../deploy/deploy-job-manager";
+import { formatWireGuardEndpoint } from "./endpoint";
 import type {
   MeshClientConfig,
   MeshGlobalConfig,
@@ -150,8 +151,12 @@ export function buildNodeWireGuardConfig(
     lines.push("[Peer]");
     lines.push(`PublicKey = ${peer.publicKey}`);
     lines.push(`AllowedIPs = ${dedupeCidrs(peerAllowed).join(", ")}`);
-    if (peer.endpoint.trim()) {
-      lines.push(`Endpoint = ${peer.endpoint.trim()}:${peerPort}`);
+    const formattedPeerEndpoint = formatWireGuardEndpoint(
+      peer.parsedEndpoint ?? peer.endpoint,
+      peerPort,
+    );
+    if (formattedPeerEndpoint) {
+      lines.push(`Endpoint = ${formattedPeerEndpoint}`);
     }
     if (global.persistentKeepalive > 0) {
       lines.push(`PersistentKeepalive = ${global.persistentKeepalive}`);
@@ -275,12 +280,15 @@ export function buildClientWireGuardConfig(
   }
 
   const dedicated = usesDedicatedRoamingInterface(global, roaming);
-  const endpointHost = roaming.endpoint.trim() || hubNode.endpoint.trim();
-  if (!endpointHost) {
+  const endpointInput = roaming.endpoint.trim()
+    ? (roaming.parsedEndpoint ?? roaming.endpoint.trim())
+    : (hubNode.parsedEndpoint ?? hubNode.endpoint.trim());
+  const hubPort = dedicated ? roaming.listenPort : hubNode.listenPort || global.listenPort;
+  const formattedEndpoint = formatWireGuardEndpoint(endpointInput, hubPort);
+  if (!formattedEndpoint) {
     throw new Error(`漫游 Hub 节点「${hubNode.name}」及漫游配置均未填写公网接入地址（Endpoint）。`);
   }
 
-  const hubPort = dedicated ? roaming.listenPort : hubNode.listenPort || global.listenPort;
   const mtu = roaming.mtu || global.mtu;
   const keepalive = roaming.persistentKeepalive ?? global.persistentKeepalive;
 
@@ -311,7 +319,7 @@ export function buildClientWireGuardConfig(
     "[Peer]",
     `PublicKey = ${hubNode.publicKey}`,
     ...(client.presharedKey?.trim() ? [`PresharedKey = ${client.presharedKey.trim()}`] : []),
-    `Endpoint = ${endpointHost}:${hubPort}`,
+    `Endpoint = ${formattedEndpoint}`,
     `AllowedIPs = ${allowedIps.join(", ")}`,
     ...(keepalive > 0 ? [`PersistentKeepalive = ${keepalive}`] : []),
   ];

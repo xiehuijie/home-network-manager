@@ -1,5 +1,11 @@
-import { runAsRootScript } from "../software/adapters/debian/helpers";
-import { sshHostMonitor } from "../ssh/monitor";
+import {
+  type ConfigDiffPlan,
+  type PlannedFileWrite,
+  inspectHostConfigDiff,
+  summarizeConfigDiffPlan,
+} from "../deploy/config-diff";
+import { deployToHosts } from "../deploy/host-deployer";
+import { sshExecutor } from "../ssh/executor";
 import { getSshHostRecord } from "../ssh/store";
 
 import {
@@ -114,6 +120,84 @@ export function parseStreamJsonLogLine(
 }
 
 /**
+ * 预览服务管理（Nginx 反代 / Stream 转发 / SSL 证书）下发前的文件差分。
+ */
+export async function previewServicesDeployDiff(hostIds?: string[]): Promise<ConfigDiffPlan> {
+  const state = readServicesWorkspace();
+  const targets = hostIds && hostIds.length > 0 ? hostIds : state.targetHostIds;
+
+  if (targets.length === 0) {
+    throw new Error("请先勾选至少一台目标 Nginx 节点主机。");
+  }
+
+  const validCertIds = new Set(
+    state.certificates.filter((c) => hasCertFiles(c.id)).map((c) => c.id),
+  );
+  const httpConf = buildNginxHttpConfig(state.proxies, validCertIds);
+  const streamConf = buildNginxStreamConfig(state.streams);
+  const hasActiveStreams = state.streams.some((s) => s.enabled);
+
+  const planned: PlannedFileWrite[] = [
+    {
+      path: NGINX_HTTP_CONF_PATH,
+      content: httpConf,
+      description: `Nginx HTTP 反向代理配置（${state.proxies.length} 条规则）`,
+    },
+    {
+      path: NGINX_STREAM_CONF_PATH,
+      content: streamConf,
+      description: `Nginx Stream TCP/UDP 转发配置（${state.streams.length} 条规则）`,
+    },
+  ];
+
+  if (hasActiveStreams) {
+    planned.push({
+      path: "/etc/nginx/nginx.conf",
+      content: `include ${NGINX_STREAM_CONF_PATH};\n`,
+      description: "Nginx 主配置（若尚未引入 Stream 配置则自动追加 include）",
+      appendIfMissing: `include ${NGINX_STREAM_CONF_PATH};`,
+    });
+  }
+
+  for (const cert of state.certificates) {
+    const files = readCertFiles(cert.id);
+    if (!files) continue;
+    const label = cert.domains.join(", ") || cert.id;
+    planned.push(
+      {
+        path: `${NGINX_CERT_DIR}/${cert.id}/fullchain.pem`,
+        content: files.certPem,
+        description: `SSL 证书链 (${label})`,
+      },
+      {
+        path: `${NGINX_CERT_DIR}/${cert.id}/privkey.pem`,
+        content: files.keyPem,
+        description: `SSL 私钥 (${label})`,
+        sensitive: true,
+      },
+    );
+  }
+
+  const hosts = await Promise.all(
+    targets.map((hostId) => {
+      const hostName = getSshHostRecord(hostId)?.name ?? hostId;
+      return inspectHostConfigDiff(hostId, hostName, planned, {
+        category: "services",
+        kind: "task",
+        reason: `预览 Nginx 服务配置差分 (${hostName})`,
+        metadata: { action: "差分比对" },
+      });
+    }),
+  );
+
+  return summarizeConfigDiffPlan(
+    "services",
+    `服务管理 Nginx 配置差分预览（${targets.length} 台节点）`,
+    hosts,
+  );
+}
+
+/**
  * 将全局统一的 Nginx 反向代理配置、Stream 端口转发配置及全部已签发 SSL 证书
  * 一键并发推送到所有勾选的节点主机，校验 `nginx -t` 并平滑重载生效。
  */
@@ -163,74 +247,84 @@ export async function deployServicesToGateways(
     ...certUploadLines,
     "mkdir -p /etc/nginx/conf.d /var/log/nginx",
     `printf '%s' '${httpB64}' | base64 -d > ${NGINX_HTTP_CONF_PATH}`,
-    `printf '%s' '${streamB64}' | base64 -d > ${NGINX_STREAM_CONF_PATH}`,
     ...(hasActiveStreams
       ? [
+          "HAS_STREAM=0",
+          "if nginx -V 2>&1 | grep -Eq '(^|[[:space:]])--with-stream([[:space:]]|$)'; then",
+          "  HAS_STREAM=1",
+          "elif ls /etc/nginx/modules-enabled/*stream*.conf >/dev/null 2>&1 || grep -Eq '^[[:space:]]*load_module[[:space:]]+.*ngx_stream_module\\.so' /etc/nginx/nginx.conf 2>/dev/null; then",
+          "  HAS_STREAM=1",
+          "fi",
+          'if [ "$HAS_STREAM" != "1" ]; then',
+          '  echo "[services] 检测到节点缺少 Nginx stream 模块，正在自动安装 libnginx-mod-stream ..."',
+          `  if [ -f ${NGINX_STREAM_CONF_PATH} ]; then printf '# Pending libnginx-mod-stream installation\\n' > ${NGINX_STREAM_CONF_PATH}; fi`,
+          "  if command -v apt-get >/dev/null 2>&1; then",
+          "    DEBIAN_FRONTEND=noninteractive apt-get update -qq",
+          "    DEBIAN_FRONTEND=noninteractive apt-get install -y libnginx-mod-stream",
+          "  else",
+          '    echo "[ERROR] 目标节点缺少 Nginx stream 模块且无法自动安装，请手动安装 ngx_stream_module（如 libnginx-mod-stream）。" >&2',
+          "    exit 1",
+          "  fi",
+          "fi",
+          "if ! nginx -V 2>&1 | grep -Eq '(^|[[:space:]])--with-stream([[:space:]]|$)'; then",
+          "  if ! grep -Eq 'include[[:space:]]+/etc/nginx/modules-enabled/' /etc/nginx/nginx.conf 2>/dev/null && ! grep -Eq '^[[:space:]]*load_module[[:space:]]+.*ngx_stream_module\\.so' /etc/nginx/nginx.conf 2>/dev/null; then",
+          "    STREAM_SO=$(ls /usr/lib/nginx/modules/ngx_stream_module.so /usr/lib64/nginx/modules/ngx_stream_module.so 2>/dev/null | head -n1 || true)",
+          '    if [ -n "$STREAM_SO" ]; then',
+          "      TMP_CONF=$(mktemp)",
+          '      printf \'load_module %s;\\n\' "$STREAM_SO" > "$TMP_CONF"',
+          '      cat /etc/nginx/nginx.conf >> "$TMP_CONF"',
+          '      mv "$TMP_CONF" /etc/nginx/nginx.conf',
+          "    fi",
+          "  fi",
+          "fi",
+          `printf '%s' '${streamB64}' | base64 -d > ${NGINX_STREAM_CONF_PATH}`,
           `if ! grep -Fq "include ${NGINX_STREAM_CONF_PATH};" /etc/nginx/nginx.conf; then`,
           `  printf '\\ninclude ${NGINX_STREAM_CONF_PATH};\\n' >> /etc/nginx/nginx.conf`,
           "fi",
         ]
-      : []),
+      : [`printf '%s' '${streamB64}' | base64 -d > ${NGINX_STREAM_CONF_PATH}`]),
     "nginx -t",
     "if systemctl is-active --quiet nginx.service 2>/dev/null; then systemctl reload nginx.service; else systemctl enable --now nginx.service || nginx; fi",
     'echo "[OK] Nginx 配置已校验并重载生效"',
   ].join("\n");
 
-  const results: ServiceNodeDeployResult[] = await Promise.all(
-    targets.map(async (hostId) => {
-      const deployedAt = new Date().toISOString();
+  const results: ServiceNodeDeployResult[] = await deployToHosts(
+    targets.map((hostId) => {
       const hostName = getSshHostRecord(hostId)?.name ?? hostId;
-      onLog?.(`\n=== [${hostName}] 开始推送 Nginx 配置与证书 ===\n`);
-      try {
-        let collected = "";
-        const res = onLog
-          ? await sshHostMonitor.runCommandStreamOnHost(
-              hostId,
-              runAsRootScript(rootScript),
-              (chunk) => {
-                collected += chunk;
-                onLog(chunk);
-              },
-            )
-          : await sshHostMonitor.runCommandOnHost(hostId, runAsRootScript(rootScript));
-        const ok = res.code === 0;
-        const log = onLog
-          ? collected.trim()
-          : [(res as { stdout?: string }).stdout ?? "", (res as { stderr?: string }).stderr ?? ""]
-              .filter(Boolean)
-              .join("\n")
-              .trim();
-        if (ok) {
-          onLog?.(`\x1b[32m[OK] ${hostName} Nginx 重载生效\x1b[0m\n`);
-        } else {
-          onLog?.(`\x1b[31m[FAIL] ${hostName} 退出码 ${res.code ?? "unknown"}\x1b[0m\n`);
-        }
-        return {
-          hostId,
-          hostName,
-          ok,
-          deployedAt,
-          log,
-          error: ok ? undefined : `命令返回退出码 ${res.code ?? "unknown"}`,
-        };
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : "下发 Nginx 配置失败";
-        onLog?.(`\x1b[31m[FAIL] ${hostName}: ${msg}\x1b[0m\n`);
-        return {
-          hostId,
-          hostName,
-          ok: false,
-          deployedAt,
-          log: "",
-          error: msg,
-        };
-      }
+      return {
+        hostId,
+        hostName,
+        script: rootScript,
+        banner: `=== [${hostName}] 开始推送 Nginx 配置与证书 ===`,
+        meta: {
+          category: "services" as const,
+          kind: "task" as const,
+          reason: `下发 Nginx 反代与转发网关配置 (${hostName})`,
+          metadata: { action: "配置下发" },
+        },
+      };
     }),
+    { onLog },
   );
 
   const okCount = results.filter((r) => r.ok).length;
   onLog?.(`\n[services] 下发汇总：成功 ${okCount}/${results.length} 台节点。\n`);
-  return await saveServiceDeployResults(results);
+  return saveServiceDeployResults(results, [
+    {
+      id: "hnc-services.conf",
+      label: "HTTP 反向代理配置",
+      path: NGINX_HTTP_CONF_PATH,
+      language: "nginx",
+      content: httpConf,
+    },
+    {
+      id: "hnc-stream.conf",
+      label: "TCP/UDP 端口转发配置",
+      path: NGINX_STREAM_CONF_PATH,
+      language: "nginx",
+      content: streamConf,
+    },
+  ]);
 }
 
 async function fetchIncrementalLogLines(
@@ -258,7 +352,15 @@ async function fetchIncrementalLogLines(
     "fi",
   ].join("\n");
 
-  const res = await sshHostMonitor.runCommandOnHost(hostId, runAsRootScript(script));
+  const res = await sshExecutor.exec(hostId, script, {
+    asRoot: true,
+    meta: {
+      category: "services",
+      kind: "task",
+      reason: `采集 Nginx 网关流量访问日志 (${logKind})`,
+      metadata: { action: "流量采集", target: logKind },
+    },
+  });
   if (res.stdout.includes("__NO_FILE__")) {
     return [];
   }
@@ -326,7 +428,7 @@ export async function collectTrafficLogsFromGateways(): Promise<ServiceLogCollec
     insertedStream,
     errors,
   };
-  await saveLogCollectSummary(summary);
+  saveLogCollectSummary(summary);
   return summary;
 }
 
@@ -375,7 +477,8 @@ export function parseNginxCapabilityProbeOutput(
   const hasSslModule = configureText.includes("--with-http_ssl_module");
   const hasHttp2Module = configureText.includes("--with-http_v2_module");
   const hasDynamicStream = readField("STREAM_MOD_FILE") === "1";
-  const hasStreamModule = configureText.includes("--with-stream") || hasDynamicStream;
+  const hasStaticStream = /(?:^|\s)--with-stream(?:\s|$)/.test(configureText);
+  const hasStreamModule = hasStaticStream || hasDynamicStream;
 
   const nginxConfExists = readField("NGINX_CONF_EXISTS") === "1";
   const confDIncluded = readField("CONF_D_INCLUDED") === "1";
@@ -473,7 +576,7 @@ export async function verifyNginxNodes(
     '  echo "__NGINX_V_END__"',
     '  if [ -f /etc/nginx/nginx.conf ]; then echo "__NGINX_CONF_EXISTS__=1"; else echo "__NGINX_CONF_EXISTS__=0"; fi',
     '  if grep -Eq "include[[:space:]]+/etc/nginx/conf\\.d/" /etc/nginx/nginx.conf 2>/dev/null; then echo "__CONF_D_INCLUDED__=1"; else echo "__CONF_D_INCLUDED__=0"; fi',
-    '  if ls /etc/nginx/modules-enabled/*stream*.conf >/dev/null 2>&1 || ls /usr/lib/nginx/modules/ngx_stream_module.so >/dev/null 2>&1; then echo "__STREAM_MOD_FILE__=1"; else echo "__STREAM_MOD_FILE__=0"; fi',
+    '  if ls /etc/nginx/modules-enabled/*stream*.conf >/dev/null 2>&1 || grep -Eq "^[[:space:]]*load_module[[:space:]]+.*ngx_stream_module\\.so" /etc/nginx/nginx.conf 2>/dev/null; then echo "__STREAM_MOD_FILE__=1"; else echo "__STREAM_MOD_FILE__=0"; fi',
     '  if nginx -t >/dev/null 2>&1; then echo "__NGINX_TEST_OK__=1"; else echo "__NGINX_TEST_OK__=0"; fi',
     '  ACTIVE=$(systemctl is-active nginx 2>/dev/null || echo "inactive")',
     '  echo "__NGINX_ACTIVE__=$ACTIVE"',
@@ -486,7 +589,15 @@ export async function verifyNginxNodes(
     targetIds.map(async (hostId): Promise<[string, NginxHostCapability]> => {
       const hostName = getSshHostRecord(hostId)?.name ?? hostId;
       try {
-        const res = await sshHostMonitor.runCommandOnHost(hostId, runAsRootScript(probeScript));
+        const res = await sshExecutor.exec(hostId, probeScript, {
+          asRoot: true,
+          meta: {
+            category: "services",
+            kind: "task",
+            reason: "校验 Nginx 服务节点版本与模块能力",
+            metadata: { action: "环境校验" },
+          },
+        });
         return [hostId, parseNginxCapabilityProbeOutput(res.stdout, hostId, hostName)];
       } catch (err) {
         const msg = err instanceof Error ? err.message : "SSH 连接或检测失败";
@@ -515,6 +626,6 @@ export async function verifyNginxNodes(
   );
 
   const capabilities = Object.fromEntries(entries);
-  const nextState = await saveNginxNodeCapabilities(capabilities);
+  const nextState = saveNginxNodeCapabilities(capabilities);
   return { state: nextState, capabilities };
 }

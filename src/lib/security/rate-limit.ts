@@ -58,7 +58,9 @@ export const LIMITS: Record<LimiterBucket, LimitSpec> = {
   securityShared: { max: 20, windowMs: 900_000, cooldownMs: 900_000 },
   mfaChallenge: { max: 5, windowMs: 600_000, cooldownMs: 600_000 },
   mfaShared: { max: 30, windowMs: 600_000, cooldownMs: 600_000 },
-  previewIp: { max: 120, windowMs: 60_000, cooldownMs: 300_000 },
+  // 预览端口被代理的应用自身就会产生静态资源与轮询突发，阈值取「明显高于正常使用、
+  // 远低于凭据爆破需要」的量级，避免把 Grafana 一类面板误伤成 429。
+  previewIp: { max: 300, windowMs: 60_000, cooldownMs: 60_000 },
 };
 
 /** 全局登录桶的固定键名。 */

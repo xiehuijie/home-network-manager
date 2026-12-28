@@ -1,3 +1,5 @@
+import type { DeployHistoryEntry } from "../deploy/history-types";
+
 export type ProxyServiceConfig = {
   id: string;
   name: string;
@@ -48,13 +50,34 @@ export type StreamForwardConfig = {
   updatedAt: string;
 };
 
-export type DnsProviderId = "alidns" | "dnspod" | "cloudflare";
+/**
+ * 支持的 9 个 DNS 服务商（对齐 DDNS-Go 配置命名）：
+ * - alidns: 阿里云
+ * - aliesa: 阿里云 ESA
+ * - tencentcloud: 腾讯云
+ * - dnspod: DnsPod
+ * - cloudflare: Cloudflare
+ * - huaweicloud: 华为云
+ * - baiducloud: 百度云
+ * - volcengine: 火山引擎 (TrafficRoute)
+ * - godaddy: GoDaddy
+ */
+export type DnsProviderId =
+  | "alidns"
+  | "aliesa"
+  | "tencentcloud"
+  | "dnspod"
+  | "cloudflare"
+  | "huaweicloud"
+  | "baiducloud"
+  | "volcengine"
+  | "godaddy";
 
 export type DnsProviderCredentials = {
   provider: DnsProviderId;
-  /** 阿里云 AccessKey ID / 腾讯云 SecretId */
+  /** AccessKey ID / SecretId / DNSPod ID / GoDaddy Key */
   accessKeyId?: string;
-  /** 阿里云 AccessKey Secret / 腾讯云 SecretKey */
+  /** AccessKey Secret / SecretKey / DNSPod Token / GoDaddy Secret */
   accessKeySecret?: string;
   /** Cloudflare API Token */
   apiToken?: string;
@@ -68,6 +91,8 @@ export type SslCertificateRecord = {
   email?: string;
   dnsProvider?: DnsProviderId;
   dnsCredentials?: DnsProviderCredentials;
+  /** 是否开启到期前 7 日自动续签（仅 ACME 证书有效，默认 true） */
+  autoRenew?: boolean;
   status: "valid" | "pending" | "issuing" | "error";
   issuer?: string;
   notBefore?: string;
@@ -78,7 +103,7 @@ export type SslCertificateRecord = {
   updatedAt: string;
 };
 
-export type SslCertificatePublic = Omit<SslCertificateRecord, "dnsCredentials"> & {
+export type SslCertificatePublic = SslCertificateRecord & {
   hasCertFiles: boolean;
   hasDnsCredentials: boolean;
 };
@@ -132,6 +157,8 @@ export type ServicesWorkspaceState = {
     overallOk: boolean;
     results: ServiceNodeDeployResult[];
   };
+  /** 历次 Nginx 配置下发归档记录 */
+  deployHistory?: DeployHistoryEntry[];
   lastCollect?: ServiceLogCollectSummary;
   updatedAt: string;
 };
@@ -172,17 +199,32 @@ export type StreamAccessLogEntry = {
   upstreamAddr: string;
 };
 
+export type TrafficStatusGroupFilter = "all" | "2xx" | "3xx" | "4xx" | "5xx";
+export type TrafficSortBy = "ts" | "latency" | "bytes";
+export type TrafficSortDir = "asc" | "desc";
+
 export type TrafficStatsQuery = {
   serviceId?: string;
   hostId?: string;
   rangeHours?: number;
   kind?: "http" | "stream";
   search?: string;
+  statusGroup?: TrafficStatusGroupFilter;
+  sortBy?: TrafficSortBy;
+  sortDir?: TrafficSortDir;
+  page?: number;
+  pageSize?: number;
   limit?: number;
 };
 
 export type TrafficStatsResponse = {
   rangeHours: number;
+  pagination: {
+    page: number;
+    pageSize: number;
+    totalHttp: number;
+    totalStream: number;
+  };
   summary: {
     totalRequests: number;
     errorRequests: number;
@@ -196,6 +238,7 @@ export type TrafficStatsResponse = {
     requests: number;
     errors: number;
     bytes: number;
+    avgLatencyMs: number;
   }>;
   statusBreakdown: Array<{ group: string; count: number }>;
   topServices: Array<{

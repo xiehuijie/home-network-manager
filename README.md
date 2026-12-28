@@ -20,24 +20,11 @@
    vp install
    ```
 
-2. **配置环境变量**
+2. **（可选）配置本地环境变量**
 
-   将根目录下的 [`.env.example`](./.env.example) 复制为 `.env.local`，并设定你的初始管理员密码：
+   管理员密码已改为首次访问 `/login` 时在页面中直接初始化设置并持久化至 `DATA_DIR/auth.json`，**无需通过环境变量配置密码**。如需自定义 `AUTH_SECRET`、`AUTH_COOKIE_SECURE` 或端口等可选项，可复制 [`.env.example`](./.env.example) 为 `.env.local` 按需调整。
 
-   ```bash
-   cp .env.example .env.local
-   ```
-
-   编辑 `.env.local`：
-
-   ```dotenv
-   INITIAL_ADMIN_PASSWORD=your-strong-admin-password
-   ```
-
-   > 变量名为 `INITIAL_ADMIN_PASSWORD`（旧变量名 `ADMIN_PASSWORD` 仅作向后兼容读取，不建议新部署使用）。
-   > 初始密码不得命中常见弱口令清单（如 `change-me-in-production`），否则登录会被直接拒绝；
-   > 受信内网调试可临时设置 `ALLOW_WEAK_INITIAL_PASSWORD=true` 放行。
-   > `.gitignore` 已忽略除 `.env.example` 以外的所有 `.env*` 文件，本地密码不会被提交到 Git 仓库。
+   > `.gitignore` 已忽略除 `.env.example` 以外的所有 `.env*` 文件，本地配置不会被提交到 Git 仓库。
 
 3. **启动开发服务器**
 
@@ -45,20 +32,20 @@
    vp run dev
    ```
 
-   浏览器访问 `http://localhost:3000`，未登录状态下会自动拦截并跳转至 `/login`，输入 `INITIAL_ADMIN_PASSWORD` 解锁后即可进入 `/dashboard`（首次使用初始密码登录会被强制引导修改管理员密码）。
+   浏览器访问 `http://localhost:3000`，未登录状态下会自动跳转至 `/login`：首次启动时输入并确认密码点击「配置密码并登录」即可完成初始化；之后每次访问直接输入密码登录。
 
 ---
 
 ## 环境变量说明
 
-所有鉴权相关变量均为**纯服务端运行时变量**（无 `NEXT_PUBLIC_` 前缀），不会在构建阶段被内联进前端产物，确保同一份构建镜像可在不同部署环境中动态注入密码：
+所有环境变量均为**可选项**且仅在服务端运行时读取（无 `NEXT_PUBLIC_` 前缀）：
 
-| 变量名                   |   必填   |  默认值  | 说明                                                                                                                                                                                                                                               |
-| :----------------------- | :------: | :------: | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `INITIAL_ADMIN_PASSWORD` |  **是**  |    无    | 初始管理员登录密码（旧名 `ADMIN_PASSWORD` 仍兼容读取）。仅知晓该密码的用户可登入系统；命中弱口令清单会被登录拒绝，使用初始密码登录后会被强制要求先修改密码。                                                                                       |
-| `AUTH_SECRET`            | 强烈建议 | 自动派生 | 额外的会话 HMAC 签名密钥盐值。不设置时签名密钥仅由管理员口令派生，弱口令下存在 Cookie 伪造风险。                                                                                                                                                   |
-| `AUTH_COOKIE_SECURE`     |    否    | `false`  | 是否为会话 Cookie 开启 `Secure` 属性。局域网 HTTP IP 直连时保持 `false`；若部署在 HTTPS 反向代理后建议设为 `true`。                                                                                                                                |
-| 其余安全开关             |    否    |  见模板  | `ALLOW_WEAK_INITIAL_PASSWORD` / `ALLOW_FORCED_CHANGE_SKIP` / `CLIENT_IP_TRUST_RULES` / `LOGIN_RATE_LIMIT_ENABLED` / `CSRF_PROTECTION_ENABLED` / `SECURITY_HEADERS_HSTS` / `AUDIT_LOG_MAX_BYTES` 等，详见 [`.env.example`](./.env.example) 内注释。 |
+| 变量名               | 必填 |  默认值  | 说明                                                                                                                |
+| :------------------- | :--: | :------: | :------------------------------------------------------------------------------------------------------------------ |
+| `AUTH_SECRET`        |  否  | 自动派生 | 额外的会话 HMAC 签名密钥盐值。修改后所有已签发的旧会话会自动失效。                                                  |
+| `AUTH_COOKIE_SECURE` |  否  | `false`  | 是否为会话 Cookie 开启 `Secure` 属性。局域网 HTTP IP 直连时保持 `false`；若部署在 HTTPS 反向代理后建议设为 `true`。 |
+| `DATA_DIR`           |  否  | `./data` | 服务端持久化数据目录（保存 `auth.json`、SSH 主机、组网、代理、证书与流量库等数据）。                                |
+| `PREVIEW_PROXY_PORT` |  否  |  `3001`  | 公网 HTTPS 部署时内网泛域名预览代理监听端口。                                                                       |
 
 ---
 
@@ -69,47 +56,23 @@
    - 未登录访问任意业务页面（如 `/`、`/dashboard` 等）一律重定向至 `/login`（并携带安全的回跳参数 `next`）。
    - 未登录访问受保护的 `/api/*` 接口直接返回 `401 Unauthorized`。
    - 已登录状态下访问 `/login` 或 `/` 自动跳转至 `/dashboard`。
-2. **服务端二次校验 (`src/lib/session.ts`)**：
-   - 在受保护的 Server Component / Server Function 中通过 `requireServerSession()` 进行服务端二次校验，配合 Next.js 16 `cacheComponents` 的 `<Suspense>` 动态边界实现流式鉴权保护。
+2. **首次初始化与密码管理 (`src/lib/auth.ts`)**：
+   - 密码使用 `scrypt` 加盐哈希持久化存储于 `DATA_DIR/auth.json`，支持在「系统设置 → 账号与安全」中修改密码；若忘记密码，删除 `auth.json` 即可在登录页重新初始化。
 3. **无状态 HMAC 会话 (`src/lib/auth.ts`)**：
    - 采用 `crypto.timingSafeEqual` 常量时间比对管理员密码，防止计时攻击。
-   - 登录成功后通过 `HttpOnly`、`SameSite=Lax` Cookie 写入 HMAC-SHA256 签名的会话令牌（默认有效期 7 天），无需额外数据库即可开箱部署。
+   - 登录成功后通过 `HttpOnly`、`SameSite=Lax` Cookie 写入 HMAC-SHA256 签名的会话令牌（默认有效期 7 天）。
 
 ---
 
-## 部署与 CI/CD 环境变量注入指南
+## Docker 容器部署
 
-由于 `INITIAL_ADMIN_PASSWORD` 在服务端**请求运行时**动态读取（而非 `next build` 编译期写死），你可以通过以下任意方式注入密码：
-
-### 1. Docker 容器部署
-
-构建好的镜像在启动容器时通过 `-e` 或 `docker-compose.yml` 传入运行时环境变量即可：
+使用仓库根目录的 `docker-compose.yml` 即可直接拉取并启动容器（持久化目录挂载至 `/app/data`）：
 
 ```bash
-docker run -d \
-  -p 3000:3000 \
-  -e INITIAL_ADMIN_PASSWORD="your-production-password" \
-  home-network-configuration:latest
+docker compose up -d
 ```
 
-### 2. GitHub Actions CI/CD 一键部署
-
-在 GitHub 仓库的 **Settings → Secrets and variables → Actions → Secrets** 中新增 Repository Secret：
-
-- Name: `INITIAL_ADMIN_PASSWORD`
-- Secret: `<你的管理员初始密码>`
-
-在 GitHub Actions 工作流（`.github/workflows/deploy.yml`）中引用该 Secret 注入到目标云服务或容器运行环境：
-
-```yaml
-# 示例：在部署步骤中将 GitHub Secret 传递给云平台或远程容器
-- name: Deploy Application
-  env:
-    INITIAL_ADMIN_PASSWORD: ${{ secrets.INITIAL_ADMIN_PASSWORD }}
-  run: |
-    # 例如传入 docker run / docker compose / 云平台 CLI 环境变量
-    echo "Injecting INITIAL_ADMIN_PASSWORD at runtime..."
-```
+启动后访问 `http://<服务器IP>:3000` 即可在登录页设置管理员密码并进入控制台。
 
 ---
 
@@ -118,9 +81,8 @@ docker run -d \
 - **登录限流与 429**：口令尝试按 IP / 共享主机 / 全局三层桶计数，触发后返回 `429` 并携带 `Retry-After`
   秒数，登录页会显示剩余等待时间。阈值是代码内常量（详见 `.env.example` 注释），
   `LOGIN_RATE_LIMIT_ENABLED=false` 可整体旁路（仅受信内网可接受）。
-- **首登强制改密**：只要仍在用环境变量初始密码，登录后只签发受限的 `setup` 作用域会话，
-  除改密页与登出以外的所有页面/API 均被引导或拒绝；改密完成后自动升级为完整会话。
-  默认弱初始口令（如模板里的 `change-me-in-production`）会在哈希比对之前被直接拒绝。
+- **弱口令拒绝**：首次初始化与后续改密都会校验长度上限、最短 8 位，并对照常见弱口令清单
+  （如 `change-me-in-production`、`admin123` 之类）直接拒绝，命中即返回 `400` 而不落盘。
 - **两步验证（TOTP）**：系统设置 → 账号与安全 中扫码启用，启用时一次性展示 10 个恢复码，
   请立即妥善保存。**丢失手机**时按序自救：① 登录页第二因素处输入恢复码；
   ② 恢复码也耗尽时，在服务器数据目录创建 `MFA_DISABLED` 文件临时跳过 2FA（处理完立即删除）。

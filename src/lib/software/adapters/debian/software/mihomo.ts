@@ -1,3 +1,5 @@
+import { fetchGitHubLatestReleaseVersion, resolveGitHubUrl } from "../../../../github/access";
+
 import { ManagedSoftware, type SoftwareStatusProbeResult } from "../../../base";
 import type {
   HostExecutionContext,
@@ -16,12 +18,8 @@ import {
 } from "../helpers";
 
 const MIHOMO_REPO = "MetaCubeX/mihomo";
-const GITHUB_LATEST_API = `https://api.github.com/repos/${MIHOMO_REPO}/releases/latest`;
 const ZASHBOARD_LATEST_ZIP =
   "https://github.com/Zephyruso/zashboard/releases/latest/download/dist.zip";
-const LATEST_CACHE_TTL_MS = 10 * 60 * 1000;
-
-let cachedLatest: { version: string; fetchedAt: number } | null = null;
 
 /** 从 `mihomo -v` 输出中解析版本号（如 `Mihomo Meta v1.19.2 linux amd64`） */
 export function parseMihomoVersion(raw: string): string | undefined {
@@ -37,35 +35,6 @@ export function mapUnameToMihomoArch(unameM: string): string | null {
   if (m.startsWith("armv7")) return "armv7";
   if (m === "i386" || m === "i686") return "386";
   return null;
-}
-
-async function fetchLatestFromServer(): Promise<string | undefined> {
-  if (cachedLatest && Date.now() - cachedLatest.fetchedAt < LATEST_CACHE_TTL_MS) {
-    return cachedLatest.version;
-  }
-
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 5000);
-    const res = await fetch(GITHUB_LATEST_API, {
-      headers: {
-        Accept: "application/vnd.github+json",
-        "User-Agent": "home-network-console",
-      },
-      signal: controller.signal,
-    });
-    clearTimeout(timer);
-    if (!res.ok) return undefined;
-    const data = (await res.json()) as { tag_name?: string };
-    const ver = normalizeVersion(data.tag_name);
-    if (ver) {
-      cachedLatest = { version: ver, fetchedAt: Date.now() };
-      return ver;
-    }
-  } catch {
-    // 服务端网络无法直连 GitHub 时由远端主机兜底探测
-  }
-  return undefined;
 }
 
 /**
@@ -86,16 +55,7 @@ export class MihomoSoftware extends ManagedSoftware {
   };
 
   async getLatestVersion(ctx: HostExecutionContext): Promise<string | undefined> {
-    const fromServer = await fetchLatestFromServer();
-    if (fromServer) return fromServer;
-
-    const cmd = `curl -fsSL --max-time 6 "${GITHUB_LATEST_API}" 2>/dev/null | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/\\1/p' | head -n1`;
-    const res = await ctx.runCommand(cmd);
-    const ver = normalizeVersion(res.stdout);
-    if (ver) {
-      cachedLatest = { version: ver, fetchedAt: Date.now() };
-    }
-    return ver;
+    return fetchGitHubLatestReleaseVersion(MIHOMO_REPO, { ctx });
   }
 
   async getStatus(ctx: HostExecutionContext): Promise<SoftwareStatusProbeResult> {
@@ -242,7 +202,8 @@ export class MihomoSoftware extends ManagedSoftware {
       throw new Error(`暂不支持该主机 CPU 架构: ${archRes.stdout.trim() || "unknown"}`);
     }
 
-    const url = `https://github.com/${MIHOMO_REPO}/releases/download/v${latestVersion}/mihomo-linux-${arch}-v${latestVersion}.gz`;
+    const rawUrl = `https://github.com/${MIHOMO_REPO}/releases/download/v${latestVersion}/mihomo-linux-${arch}-v${latestVersion}.gz`;
+    const url = resolveGitHubUrl(rawUrl);
     onChunk(`[mihomo] 目标版本: v${latestVersion} (${arch})\n[mihomo] 下载地址: ${url}\n`);
     return { version: latestVersion, arch, url };
   }
@@ -253,6 +214,7 @@ export class MihomoSoftware extends ManagedSoftware {
     signal?: AbortSignal,
   ): Promise<StreamActionResult> {
     const { url } = await this.resolveTargetRelease(ctx, onChunk);
+    const zashboardUrl = resolveGitHubUrl(ZASHBOARD_LATEST_ZIP);
     const script = [
       "set -eu",
       "TMP_DIR=$(mktemp -d)",
@@ -264,12 +226,7 @@ export class MihomoSoftware extends ManagedSoftware {
       "systemctl stop mihomo.service 2>/dev/null || true",
       'install -m 0755 "$TMP_DIR/mihomo" /usr/local/bin/mihomo',
       "/usr/local/bin/mihomo -v",
-      'echo "[ui] 下载 Zashboard 可视化面板..."',
-      "if ! command -v unzip >/dev/null 2>&1; then apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq unzip >/dev/null 2>&1 || true; fi",
-      `curl -fSL --retry 2 "${ZASHBOARD_LATEST_ZIP}" -o "$TMP_DIR/ui.zip"`,
-      'unzip -qo "$TMP_DIR/ui.zip" -d "$TMP_DIR/ui-dist"',
-      "rm -rf /etc/mihomo/ui && mkdir -p /etc/mihomo/ui",
-      'if [ -d "$TMP_DIR/ui-dist/dist" ]; then cp -a "$TMP_DIR/ui-dist/dist/." /etc/mihomo/ui/; else cp -a "$TMP_DIR/ui-dist/." /etc/mihomo/ui/; fi',
+      // 先写入并启用 systemd 服务单元，避免后续面板下载异常导致服务单元缺失
       "cat > /etc/systemd/system/mihomo.service <<'EOF'",
       "[Unit]",
       "Description=Mihomo (Clash Meta) Transparent Proxy Service",
@@ -292,6 +249,15 @@ export class MihomoSoftware extends ManagedSoftware {
       "EOF",
       "systemctl daemon-reload",
       "systemctl enable mihomo.service",
+      `echo "[ui] 下载 Zashboard 可视化面板 (${zashboardUrl})..."`,
+      "if ! command -v unzip >/dev/null 2>&1; then apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq unzip >/dev/null 2>&1 || true; fi",
+      `if command -v unzip >/dev/null 2>&1 && curl -fSL --retry 2 "${zashboardUrl}" -o "$TMP_DIR/ui.zip"; then`,
+      '  unzip -qo "$TMP_DIR/ui.zip" -d "$TMP_DIR/ui-dist"',
+      "  rm -rf /etc/mihomo/ui && mkdir -p /etc/mihomo/ui",
+      '  if [ -d "$TMP_DIR/ui-dist/dist" ]; then cp -a "$TMP_DIR/ui-dist/dist/." /etc/mihomo/ui/; else cp -a "$TMP_DIR/ui-dist/." /etc/mihomo/ui/; fi',
+      "else",
+      '  echo "[ui] 警告: Zashboard 面板下载失败，可在下发透明代理配置或升级时自动补齐" >&2',
+      "fi",
       "if [ -f /etc/mihomo/config.yaml ]; then systemctl restart mihomo.service || true; fi",
       'echo "[done] Mihomo 核心、可视化面板与 systemd 服务已安装完成"',
     ].join("\n");
@@ -305,6 +271,7 @@ export class MihomoSoftware extends ManagedSoftware {
     signal?: AbortSignal,
   ): Promise<StreamActionResult> {
     const { url } = await this.resolveTargetRelease(ctx, onChunk);
+    const zashboardUrl = resolveGitHubUrl(ZASHBOARD_LATEST_ZIP);
     const script = [
       "set -eu",
       "TMP_DIR=$(mktemp -d)",
@@ -316,8 +283,8 @@ export class MihomoSoftware extends ManagedSoftware {
       "if systemctl is-active --quiet mihomo.service 2>/dev/null; then WAS_ACTIVE=1; systemctl stop mihomo.service; fi",
       'install -m 0755 "$TMP_DIR/mihomo" /usr/local/bin/mihomo',
       "/usr/local/bin/mihomo -v",
-      'echo "[ui] 更新 Zashboard 可视化面板..."',
-      `if command -v unzip >/dev/null 2>&1 && curl -fSL --retry 2 "${ZASHBOARD_LATEST_ZIP}" -o "$TMP_DIR/ui.zip"; then`,
+      `echo "[ui] 更新 Zashboard 可视化面板 (${zashboardUrl})..."`,
+      `if command -v unzip >/dev/null 2>&1 && curl -fSL --retry 2 "${zashboardUrl}" -o "$TMP_DIR/ui.zip"; then`,
       '  unzip -qo "$TMP_DIR/ui.zip" -d "$TMP_DIR/ui-dist"',
       "  rm -rf /etc/mihomo/ui && mkdir -p /etc/mihomo/ui",
       '  if [ -d "$TMP_DIR/ui-dist/dist" ]; then cp -a "$TMP_DIR/ui-dist/dist/." /etc/mihomo/ui/; else cp -a "$TMP_DIR/ui-dist/." /etc/mihomo/ui/; fi',

@@ -36,6 +36,8 @@ export abstract class DebianAptSoftware extends ManagedSoftware {
 
     return {
       installed: aptStatus.installed,
+      installBroken: aptStatus.installBroken,
+      installStateDetail: aptStatus.installStateDetail,
       installedVersion: aptStatus.installedVersion,
       latestVersion: aptStatus.candidateVersion,
       upgradable: aptStatus.upgradable,
@@ -71,8 +73,14 @@ export abstract class DebianAptSoftware extends ManagedSoftware {
     signal?: AbortSignal,
   ): Promise<StreamActionResult> {
     const pkgs = this.aptPackages.join(" ");
+    const unit = this.meta.serviceName?.trim();
     onChunk(`$ apt-get remove -y ${pkgs}\n`);
-    const script = `DEBIAN_FRONTEND=noninteractive apt-get remove -y ${pkgs}`;
-    return ctx.streamCommand(runAsRootScript(script), onChunk, signal);
+    const lines = [
+      "set -eu",
+      ...(unit ? [`systemctl stop "${unit}" 2>/dev/null || true`] : []),
+      `DEBIAN_FRONTEND=noninteractive apt-get remove -y ${pkgs}`,
+      ...(unit ? ["systemctl daemon-reload 2>/dev/null || true"] : []),
+    ];
+    return ctx.streamCommand(runAsRootScript(lines.join("\n")), onChunk, signal);
   }
 }

@@ -25,7 +25,7 @@ describe("AI settings & SSH log audit", () => {
   });
 
   it("persists AI assistant profiles and sets default profile", async () => {
-    const { settings, profile } = await upsertAiProfile({
+    const { settings, profile } = upsertAiProfile({
       name: "DeepSeek Main",
       provider: "deepseek",
       apiKey: "sk-test-123",

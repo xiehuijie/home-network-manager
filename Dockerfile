@@ -14,7 +14,6 @@ RUN npm install -g pnpm@12.28.0
 
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY packages/liquid-glass/package.json ./packages/liquid-glass/package.json
-COPY packages/aceternity-ui/package.json ./packages/aceternity-ui/package.json
 COPY packages/magic-ui/package.json ./packages/magic-ui/package.json
 
 RUN --mount=type=cache,id=pnpm-store,target=/pnpm/store \
@@ -25,8 +24,23 @@ RUN --mount=type=cache,id=pnpm-store,target=/pnpm/store \
 # ==============================================================================
 FROM deps AS builder
 
+ARG BUILD_COMMIT_SHA=""
+ARG BUILD_BRANCH=""
+ARG BUILD_COMMIT_TIME=""
+ARG BUILD_COMMIT_MESSAGE=""
+ARG BUILD_TIME=""
+ARG BUILD_DIRTY="false"
+ARG BUILD_TARGET="docker"
+
 ENV NEXT_TELEMETRY_DISABLED=1
 ENV NODE_ENV=production
+ENV BUILD_COMMIT_SHA=$BUILD_COMMIT_SHA
+ENV BUILD_BRANCH=$BUILD_BRANCH
+ENV BUILD_COMMIT_TIME=$BUILD_COMMIT_TIME
+ENV BUILD_COMMIT_MESSAGE=$BUILD_COMMIT_MESSAGE
+ENV BUILD_TIME=$BUILD_TIME
+ENV BUILD_DIRTY=$BUILD_DIRTY
+ENV BUILD_TARGET=$BUILD_TARGET
 
 COPY . .
 

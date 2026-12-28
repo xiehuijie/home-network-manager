@@ -12,7 +12,9 @@ import type { SshHostPublic } from "@/lib/ssh/types";
 type SshLogAuditPanelProps = {
   hosts: SshHostPublic[];
   selectedHostId: string;
-  onSelectHostId: (id: string) => void;
+  onSelectHostId?: (id: string) => void;
+  /** 当在单台主机的弹窗或主机配置中嵌入时隐藏主机切换下拉框 */
+  hideHostSelector?: boolean;
 };
 
 type LogTab = "accepted" | "rejected";
@@ -32,7 +34,12 @@ function formatLogTime(ts: string): string {
   });
 }
 
-export function SshLogAuditPanel({ hosts, selectedHostId, onSelectHostId }: SshLogAuditPanelProps) {
+export function SshLogAuditPanel({
+  hosts,
+  selectedHostId,
+  onSelectHostId,
+  hideHostSelector = false,
+}: SshLogAuditPanelProps) {
   const [tab, setTab] = useState<LogTab>("accepted");
   const [report, setReport] = useState<SshLogAuditReport | null>(null);
   const [loading, setLoading] = useState(false);
@@ -117,19 +124,21 @@ export function SshLogAuditPanel({ hosts, selectedHostId, onSelectHostId }: SshL
       {/* 控制栏：选择目标主机 + 刷新 */}
       <GlassCard className="flex flex-wrap items-end justify-between gap-4 p-4">
         <div className="flex flex-wrap items-end gap-3">
-          <GlassSelect
-            label="审计目标主机"
-            placeholder="选择主机"
-            className="w-60"
-            value={activeHostId}
-            options={hostOptions}
-            onValueChange={(val) => {
-              if (val) onSelectHostId(val);
-            }}
-          />
+          {!hideHostSelector && onSelectHostId ? (
+            <GlassSelect
+              label="审计目标主机"
+              placeholder="选择主机"
+              className="w-60"
+              value={activeHostId}
+              options={hostOptions}
+              onValueChange={(val) => {
+                if (val) onSelectHostId(val);
+              }}
+            />
+          ) : null}
 
           {report ? (
-            <span className="pb-2 font-mono text-[11px] opacity-60">数据源：{report.source}</span>
+            <span className="pb-1.5 font-mono text-[11px] opacity-60">数据源：{report.source}</span>
           ) : null}
         </div>
 

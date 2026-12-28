@@ -80,6 +80,8 @@ type TaskSubscriber = (event: TaskEvent) => void;
 
 type InternalTask = SoftwareTaskInfo & {
   subscribers: Set<TaskSubscriber>;
+  abortController: AbortController;
+  cancelled?: boolean;
 };
 
 const TASK_MANAGER_VERSION = 3;
@@ -93,7 +95,11 @@ const FINISHED_TASK_TTL_MS = 2 * 60 * 60 * 1000;
  */
 export class SoftwareTaskManager {
   readonly version = TASK_MANAGER_VERSION;
-  private readonly tasks = new Map<string, InternalTask>();
+  private readonly tasks: Map<string, InternalTask>;
+
+  constructor(tasks?: Map<string, InternalTask>) {
+    this.tasks = tasks ?? new Map();
+  }
 
   private pruneExpired(): void {
     const now = Date.now();
@@ -233,6 +239,7 @@ export class SoftwareTaskManager {
       createdAt: new Date(now).toISOString(),
       startedAt: now,
       subscribers: new Set(),
+      abortController: new AbortController(),
     };
 
     this.tasks.set(id, task);
@@ -263,6 +270,7 @@ export class SoftwareTaskManager {
             input.softwareId,
             input.action,
             onChunk,
+            task.abortController.signal,
           );
         } else if (input.kind === "software-extra") {
           result = await hostSoftwareService.streamSoftwareExtraAction(
@@ -270,28 +278,35 @@ export class SoftwareTaskManager {
             input.softwareId,
             input.extraActionId,
             onChunk,
+            task.abortController.signal,
           );
         } else if (input.kind === "system-pkg") {
           result = await hostSoftwareService.streamSystemPackageUpgrade(
             input.hostId,
             input.packageName,
             onChunk,
+            task.abortController.signal,
           );
         } else if (input.kind === "system") {
           result = await hostSoftwareService.streamSystemAction(
             input.hostId,
             input.actionId,
             onChunk,
+            task.abortController.signal,
           );
         } else {
           result = { ok: false, exitCode: 1 };
         }
 
-        this.finishTask(task, result);
+        if (task.status === "running") {
+          this.finishTask(task, result);
+        }
       } catch (err) {
-        const message = err instanceof Error ? err.message : "任务执行失败";
-        this.appendOutput(task, `\n[ERROR] ${message}\n`);
-        this.finishTask(task, { ok: false, exitCode: 1 });
+        if (task.status === "running") {
+          const message = err instanceof Error ? err.message : "任务执行失败";
+          this.appendOutput(task, `\n[ERROR] ${message}\n`);
+          this.finishTask(task, { ok: false, exitCode: task.cancelled ? 130 : 1 });
+        }
       }
     })();
 
@@ -317,6 +332,28 @@ export class SoftwareTaskManager {
   }
 
   /**
+   * 强制终止正在运行的后台任务：触发 AbortSignal 中断底层 SSH 通道，并在会话日志中记录「已终止」。
+   */
+  cancelTask(taskId: string): { ok: boolean; error?: string; task?: SoftwareTaskInfo } {
+    const task = this.tasks.get(taskId);
+    if (!task) {
+      return { ok: false, error: "未找到指定的任务。" };
+    }
+    if (task.status !== "running") {
+      return { ok: false, error: "该任务已结束，无需终止。", task: this.toPublicInfo(task) };
+    }
+    task.cancelled = true;
+    this.appendOutput(task, "\n[已终止] 正在强制中断远端 SSH 任务通道...\n");
+    try {
+      task.abortController.abort();
+    } catch {
+      // ignore
+    }
+    this.finishTask(task, { ok: false, exitCode: 130 });
+    return { ok: true, task: this.toPublicInfo(task) };
+  }
+
+  /**
    * 关闭并移除已结束的任务；运行中的任务不会在后台被强行抹除。
    */
   dismissTask(taskId: string): { ok: boolean; error?: string } {
@@ -330,17 +367,34 @@ export class SoftwareTaskManager {
     this.tasks.delete(taskId);
     return { ok: true };
   }
+
+  hasRunningTasks(): boolean {
+    for (const task of this.tasks.values()) {
+      if (task.status === "running") {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  clearFinishedTasks(): void {
+    for (const [id, task] of Array.from(this.tasks.entries())) {
+      if (task.status !== "running") {
+        this.tasks.delete(id);
+      }
+    }
+  }
 }
 
 const globalForTasks = globalThis as unknown as {
-  __hncSoftwareTaskManager?: SoftwareTaskManager;
+  __hncSoftwareTasksMap?: Map<string, InternalTask>;
 };
 
-if (
-  !globalForTasks.__hncSoftwareTaskManager ||
-  globalForTasks.__hncSoftwareTaskManager.version !== TASK_MANAGER_VERSION
-) {
-  globalForTasks.__hncSoftwareTaskManager = new SoftwareTaskManager();
-}
+const sharedTasksMap =
+  globalForTasks.__hncSoftwareTasksMap ?? (globalForTasks.__hncSoftwareTasksMap = new Map());
 
-export const softwareTaskManager = globalForTasks.__hncSoftwareTaskManager;
+/**
+ * 仅将任务状态 Map 存在 globalThis，管理器实例随模块热更新自动重建，
+ * 避免开发态 HMR 时旧实例闭包继续调用旧版软件适配器或配置下发逻辑。
+ */
+export const softwareTaskManager = new SoftwareTaskManager(sharedTasksMap);

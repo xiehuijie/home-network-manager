@@ -26,7 +26,7 @@ export async function POST(request: Request) {
     const protocol: StreamProtocol =
       body.protocol === "udp" || body.protocol === "both" ? body.protocol : "tcp";
 
-    const { state, stream } = await upsertStreamForward({
+    const { state, stream } = upsertStreamForward({
       id: typeof body.id === "string" ? body.id : undefined,
       name: typeof body.name === "string" ? body.name : "",
       enabled: typeof body.enabled === "boolean" ? body.enabled : undefined,
@@ -57,6 +57,6 @@ export async function DELETE(request: Request) {
     return NextResponse.json({ ok: false, error: "缺少转发规则 ID。" }, { status: 400 });
   }
 
-  const state = await deleteStreamForward(id);
+  const state = deleteStreamForward(id);
   return NextResponse.json(buildServicesApiPayload(state));
 }

@@ -1,53 +1,24 @@
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vite-plus/test";
+import { describe, expect, it } from "vite-plus/test";
 
 import {
-  __resetPreviewSecretCacheForTests,
   consumePreviewTicket,
   createSubdomainPreviewSession,
   deletePreviewSession,
   detectPreviewAccessContext,
   extractTokenFromHost,
   getPreviewSession,
+  PREVIEW_AUTH_COOKIE_TTL_MS,
   PREVIEW_TICKET_QUERY_KEY,
   resolveDirectLanPreviewUrl,
+  shouldRefreshPreviewAuthCookie,
   signPreviewAuthCookie,
   verifyPreviewAuthCookie,
 } from "./proxy-session";
 import {
+  isCrossOriginPreviewMutation,
   normalizeUpstreamLocation,
   normalizeUpstreamSetCookie,
-  resolveUpstreamProtectionMode,
-  stripCookieDomainAttribute,
 } from "./wildcard-proxy-server";
-
-const originalEnv = {
-  DATA_DIR: process.env.DATA_DIR,
-  AUTH_SECRET: process.env.AUTH_SECRET,
-  INITIAL_ADMIN_PASSWORD: process.env.INITIAL_ADMIN_PASSWORD,
-  ADMIN_PASSWORD: process.env.ADMIN_PASSWORD,
-};
-let tempDir: string;
-
-beforeEach(() => {
-  tempDir = mkdtempSync(join(tmpdir(), "hnc-preview-test-"));
-  process.env.DATA_DIR = tempDir;
-  process.env.AUTH_SECRET = "unit-test-preview-secret";
-  delete process.env.INITIAL_ADMIN_PASSWORD;
-  delete process.env.ADMIN_PASSWORD;
-  __resetPreviewSecretCacheForTests();
-});
-
-afterEach(() => {
-  for (const [key, value] of Object.entries(originalEnv)) {
-    if (value === undefined) delete process.env[key];
-    else process.env[key] = value;
-  }
-  rmSync(tempDir, { recursive: true, force: true });
-  __resetPreviewSecretCacheForTests();
-});
 
 describe("preview / access mode auto-detection", () => {
   it("HTTPS + 域名访问自动识别为泛域名子域隧道模式", () => {
@@ -96,7 +67,7 @@ describe("preview / subdomain session, ticket & cookie auth", () => {
       parentDomain: "home-net.geek213.cn",
     });
 
-    expect(created.session.token).toMatch(/^pv-[a-f0-9]{24}$/);
+    expect(created.session.token).toMatch(/^pv-[a-f0-9]{12}$/);
     expect(created.subdomainHost).toBe(`${created.session.token}.home-net.geek213.cn`);
     expect(created.previewUrl).toContain(
       `https://${created.subdomainHost}/?${PREVIEW_TICKET_QUERY_KEY}=`,
@@ -119,13 +90,21 @@ describe("preview / subdomain session, ticket & cookie auth", () => {
     expect(consumePreviewTicket(reused.ticket, reused.session.token)).toBe(true);
     expect(consumePreviewTicket(reused.ticket, reused.session.token)).toBe(false);
 
-    // 子域 Cookie HMAC 签名与防跨子域盗用校验
+    // 子域 Cookie HMAC 签名、防跨子域盗用与滑动续期校验
     const now = Date.now();
     const cookieVal = signPreviewAuthCookie(created.session.token, now);
     expect(verifyPreviewAuthCookie(cookieVal, created.session.token, now + 1000)).toBe(true);
     expect(verifyPreviewAuthCookie(cookieVal, "pv-ffffffffffff", now + 1000)).toBe(false);
+    expect(shouldRefreshPreviewAuthCookie(cookieVal, now + 1000)).toBe(false);
     expect(
-      verifyPreviewAuthCookie(cookieVal, created.session.token, now + 9 * 60 * 60 * 1000),
+      shouldRefreshPreviewAuthCookie(cookieVal, now + Math.floor(PREVIEW_AUTH_COOKIE_TTL_MS * 0.6)),
+    ).toBe(true);
+    expect(
+      verifyPreviewAuthCookie(
+        cookieVal,
+        created.session.token,
+        now + PREVIEW_AUTH_COOKIE_TTL_MS + 1000,
+      ),
     ).toBe(false);
 
     // Host 提取 token
@@ -171,22 +150,48 @@ describe("preview / wildcard proxy header normalizers", () => {
     });
     expect(loc).toBe("/login?next=/");
   });
+});
 
-  it("Sec-Fetch-Dest 分流：iframe 重写、顶层透传、PREVIEW_STRICT_COOKIES 逃生舱", () => {
-    expect(resolveUpstreamProtectionMode("iframe", undefined)).toBe("rewrite");
-    expect(resolveUpstreamProtectionMode("IFRAME", "")).toBe("rewrite");
-    expect(resolveUpstreamProtectionMode("document", undefined)).toBe("passthrough");
-    expect(resolveUpstreamProtectionMode(undefined, undefined)).toBe("passthrough");
-    expect(resolveUpstreamProtectionMode("iframe", "true")).toBe("passthrough");
-    expect(resolveUpstreamProtectionMode("iframe", "1")).toBe("passthrough");
-    expect(resolveUpstreamProtectionMode("iframe", "false")).toBe("rewrite");
+describe("preview / 跨源写操作守卫", () => {
+  it("同源预览应用的写操作放行", () => {
+    expect(
+      isCrossOriginPreviewMutation("POST", "pv-a1b2c3.geek213.cn", "https://pv-a1b2c3.geek213.cn"),
+    ).toBe(false);
+  });
 
-    // 顶层访问：保留上游 SameSite/Secure，仅无条件剥离 Domain=
-    const passthrough = stripCookieDomainAttribute(
-      "sid=abc; Path=/; Domain=127.0.0.1; HttpOnly; SameSite=Lax",
-    );
-    expect(passthrough).not.toMatch(/Domain=/i);
-    expect(passthrough).toContain("SameSite=Lax");
-    expect(passthrough).not.toContain("Secure");
+  it("其他站点发起的写操作判定为跨源", () => {
+    expect(
+      isCrossOriginPreviewMutation("POST", "pv-a1b2c3.geek213.cn", "https://evil.example.com"),
+    ).toBe(true);
+    expect(
+      isCrossOriginPreviewMutation(
+        "DELETE",
+        "pv-a1b2c3.geek213.cn:3001",
+        "https://evil.example.com",
+      ),
+    ).toBe(true);
+  });
+
+  it("只比主机名不比端口，避免同子域不同端口误判", () => {
+    expect(
+      isCrossOriginPreviewMutation(
+        "PUT",
+        "pv-a1b2c3.geek213.cn:3001",
+        "https://pv-a1b2c3.geek213.cn",
+      ),
+    ).toBe(false);
+  });
+
+  it("安全方法与无 Origin 的顶层导航不强判", () => {
+    expect(
+      isCrossOriginPreviewMutation("GET", "pv-a1b2c3.geek213.cn", "https://evil.example.com"),
+    ).toBe(false);
+    expect(isCrossOriginPreviewMutation("POST", "pv-a1b2c3.geek213.cn", undefined)).toBe(false);
+    expect(isCrossOriginPreviewMutation("POST", "pv-a1b2c3.geek213.cn", "")).toBe(false);
+  });
+
+  it("IPv6 字面量子域同样可比对", () => {
+    expect(isCrossOriginPreviewMutation("POST", "[::1]:3001", "http://[::1]:3001")).toBe(false);
+    expect(isCrossOriginPreviewMutation("POST", "[::1]:3001", "http://[::2]:3001")).toBe(true);
   });
 });

@@ -1,14 +1,15 @@
 "use client";
 
-import { GlassButton, GlassCard, GlassTabs } from "@home-network/liquid-glass";
+import { GlassButton, GlassCard } from "@home-network/liquid-glass";
 import { useCallback, useEffect, useState } from "react";
 
 import type { SshHostPublic, SshHostRuntimeStatus } from "@/lib/ssh/types";
 
 import { useTerminalDesktop } from "../terminal-desktop-context";
 import { HostCard } from "./host-card";
+import { HostConfigModal, type HostConfigSection } from "./host-config-modal";
 import { HostFormModal } from "./host-form-modal";
-import { SshLogAuditPanel } from "./ssh-log-audit-panel";
+import { HostProxyModal } from "./host-proxy-modal";
 
 function SpinnerIcon({ spinning }: { spinning: boolean }) {
   return (
@@ -38,8 +39,11 @@ export function SshManager() {
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [modalOpen, setModalOpen] = useState(false);
   const [editingHost, setEditingHost] = useState<SshHostPublic | null>(null);
-  const [viewTab, setViewTab] = useState<"hosts" | "logs">("hosts");
-  const [auditHostId, setAuditHostId] = useState<string>("");
+  const [proxyHost, setProxyHost] = useState<SshHostPublic | null>(null);
+  const [configTarget, setConfigTarget] = useState<{
+    host: SshHostPublic;
+    section: HostConfigSection;
+  } | null>(null);
 
   const {
     openingHostId,
@@ -47,6 +51,7 @@ export function SshManager() {
     clearError,
     openHostTerminal,
     openHostAiTerminal,
+    openHostFileManager,
     removeHostSessionsLocally,
     refreshSessions,
     registerHosts,
@@ -85,7 +90,6 @@ export function SshManager() {
 
       if (hostsData?.ok && Array.isArray(hostsData.hosts)) {
         setHosts(hostsData.hosts);
-        registerHosts(hostsData.hosts);
       }
       if (statusData?.ok && statusData.statuses) {
         setStatuses(statusData.statuses);
@@ -93,11 +97,17 @@ export function SshManager() {
     } finally {
       setLoading(false);
     }
-  }, [registerHosts]);
+  }, []);
 
   useEffect(() => {
     void fetchHosts();
   }, [fetchHosts]);
+
+  useEffect(() => {
+    if (!loading) {
+      registerHosts(hosts);
+    }
+  }, [hosts, loading, registerHosts]);
 
   // 每 10 秒自动同步一次后台保活采集器的最新状态，同时刷新相对时间展示
   useEffect(() => {
@@ -178,11 +188,7 @@ export function SshManager() {
   function handleHostSaved(saved: SshHostPublic) {
     setHosts((prev) => {
       const exists = prev.some((item) => item.id === saved.id);
-      const next = exists
-        ? prev.map((item) => (item.id === saved.id ? saved : item))
-        : [saved, ...prev];
-      registerHosts(next);
-      return next;
+      return exists ? prev.map((item) => (item.id === saved.id ? saved : item)) : [saved, ...prev];
     });
     setModalOpen(false);
     setEditingHost(null);
@@ -191,11 +197,7 @@ export function SshManager() {
   }
 
   function handleHostDeleted(hostId: string) {
-    setHosts((prev) => {
-      const next = prev.filter((item) => item.id !== hostId);
-      registerHosts(next);
-      return next;
-    });
+    setHosts((prev) => prev.filter((item) => item.id !== hostId));
     setStatuses((prev) => {
       const next = { ...prev };
       delete next[hostId];
@@ -227,49 +229,35 @@ export function SshManager() {
 
   return (
     <div className="flex flex-col gap-6">
-      <div className="flex flex-col gap-4">
+      <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
-          <h1 className="text-xl font-semibold tracking-tight">SSH 主机管理</h1>
+          <h1 className="text-xl font-semibold tracking-tight">主机管理</h1>
           <p className="text-xs opacity-65">
-            后台自动保活每台主机的 SSH 状态连接、审计登录与拦截日志，并随时打开多路悬浮终端。
+            实时监控每台纳管主机摘要，在「更多」菜单中管理主机名、SSH
+            策略、任务管理器、网络/路由、时区与 Hosts。
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <GlassTabs
-            aria-label="SSH 管理视图切换"
+        <div className="flex flex-wrap items-center gap-2.5">
+          <GlassButton
             size="sm"
-            value={viewTab}
-            onValueChange={(v) => setViewTab(v as "hosts" | "logs")}
-            options={[
-              { value: "hosts", label: "主机列表" },
-              { value: "logs", label: "SSH 日志审计" },
-            ]}
-          />
-
-          <div className="flex flex-wrap items-center gap-2.5">
-            {viewTab === "hosts" ? (
-              <GlassButton
-                size="sm"
-                disabled={isGlobalRefreshing}
-                onClick={() => void handleRefreshAll()}
-              >
-                <SpinnerIcon spinning={isGlobalRefreshing} />
-                {isGlobalRefreshing ? "刷新中…" : "刷新全部"}
-              </GlassButton>
-            ) : null}
-            <GlassButton
-              size="sm"
-              material="tinted"
-              className="bg-sky-600 text-white"
-              onClick={() => {
-                setEditingHost(null);
-                setModalOpen(true);
-              }}
-            >
-              + 添加主机
-            </GlassButton>
-          </div>
+            disabled={isGlobalRefreshing}
+            onClick={() => void handleRefreshAll()}
+          >
+            <SpinnerIcon spinning={isGlobalRefreshing} />
+            {isGlobalRefreshing ? "刷新中…" : "刷新全部"}
+          </GlassButton>
+          <GlassButton
+            size="sm"
+            material="tinted"
+            className="bg-sky-600 text-white"
+            onClick={() => {
+              setEditingHost(null);
+              setModalOpen(true);
+            }}
+          >
+            + 添加主机
+          </GlassButton>
         </div>
       </div>
 
@@ -285,23 +273,15 @@ export function SshManager() {
         </div>
       ) : null}
 
-      {viewTab === "logs" ? (
-        <SshLogAuditPanel
-          hosts={hosts}
-          selectedHostId={auditHostId || hosts[0]?.id || ""}
-          onSelectHostId={setAuditHostId}
-        />
-      ) : loading ? (
+      {loading ? (
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
           <div className="h-44 animate-pulse rounded-[28px] bg-white/50 dark:bg-white/10" />
           <div className="h-44 animate-pulse rounded-[28px] bg-white/50 dark:bg-white/10" />
         </div>
       ) : hosts.length === 0 ? (
         <GlassCard className="flex flex-col items-center justify-center gap-3 p-10 text-center">
-          <span className="font-mono text-xs tracking-widest uppercase opacity-50">
-            No SSH Hosts
-          </span>
-          <h3 className="text-base font-medium">尚未添加任何 SSH 主机</h3>
+          <span className="font-mono text-xs tracking-widest uppercase opacity-50">No Hosts</span>
+          <h3 className="text-base font-medium">尚未添加任何主机</h3>
           <p className="max-w-md text-xs leading-relaxed opacity-70">
             添加你的路由器、软路由、NAS 或服务器节点，可在弹窗内直接测试连接并保存可信指纹。
           </p>
@@ -329,9 +309,11 @@ export function SshManager() {
               refreshing={refreshingIds.has(host.id)}
               openingTerminal={openingHostId === host.id}
               onRefresh={(id) => void refreshSingleHost(id)}
-              onViewLogs={(id) => {
-                setAuditHostId(id);
-                setViewTab("logs");
+              onOpenConfig={(target, section = "hostname") => {
+                setConfigTarget({ host: target, section });
+              }}
+              onEditProxy={(target) => {
+                setProxyHost(target);
               }}
               onEdit={(target) => {
                 setEditingHost(target);
@@ -340,10 +322,28 @@ export function SshManager() {
               onDeleted={handleHostDeleted}
               onOpenTerminal={(target) => void handleOpenTerminal(target)}
               onOpenAiTerminal={(target) => void handleOpenAiTerminal(target)}
+              onOpenFiles={(target) => openHostFileManager(target)}
             />
           ))}
         </div>
       )}
+
+      <HostConfigModal
+        host={configTarget?.host ?? null}
+        initialSection={configTarget?.section ?? "hostname"}
+        onClose={() => setConfigTarget(null)}
+        onHostUpdated={(updated) => {
+          setHosts((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
+          setConfigTarget((prev) => (prev ? { ...prev, host: updated } : null));
+        }}
+        onEditConnection={(target) => {
+          setEditingHost(target);
+          setModalOpen(true);
+        }}
+        onEditProxy={(target) => {
+          setProxyHost(target);
+        }}
+      />
 
       <HostFormModal
         open={modalOpen}
@@ -352,6 +352,14 @@ export function SshManager() {
           setModalOpen(false);
         }}
         onSaved={handleHostSaved}
+      />
+
+      <HostProxyModal
+        host={proxyHost}
+        onClose={() => setProxyHost(null)}
+        onSaved={(updated) => {
+          setHosts((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
+        }}
       />
     </div>
   );

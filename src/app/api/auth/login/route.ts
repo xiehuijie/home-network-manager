@@ -1,12 +1,12 @@
 import { NextResponse } from "next/server";
 
 import {
+  AuthError,
   getMfaStatus,
   isAdminPasswordConfigured,
-  isForcedPasswordChangeRequired,
   isMfaBypassActive,
-  isWeakInitialPasswordGateActive,
   sanitizeRedirectPath,
+  setupAdminPassword,
   verifyAdminPassword,
 } from "@/lib/auth";
 import { resolveBucketKeys } from "@/lib/net/client-ip";
@@ -43,45 +43,74 @@ export async function POST(request: Request) {
     );
   }
 
-  if (!isAdminPasswordConfigured()) {
-    return NextResponse.json(
-      {
-        ok: false,
-        error: "服务端未配置初始管理员密码环境变量 INITIAL_ADMIN_PASSWORD，请检查配置后重试。",
-      },
-      { status: 500 },
-    );
-  }
-
-  let body: { password?: unknown; next?: unknown };
+  let body: {
+    mode?: unknown;
+    password?: unknown;
+    confirmPassword?: unknown;
+    next?: unknown;
+  };
   try {
-    body = (await request.json()) as { password?: unknown; next?: unknown };
+    body = (await request.json()) as {
+      mode?: unknown;
+      password?: unknown;
+      confirmPassword?: unknown;
+      next?: unknown;
+    };
   } catch {
     return NextResponse.json({ ok: false, error: "请求体格式无效。" }, { status: 400 });
   }
 
+  const requestedMode = body.mode === "setup" || body.mode === "login" ? body.mode : undefined;
   const password = typeof body.password === "string" ? body.password : "";
-  if (!password) {
-    return NextResponse.json({ ok: false, error: "请输入管理员密码。" }, { status: 400 });
+  const confirmPassword =
+    typeof body.confirmPassword === "string" ? body.confirmPassword : undefined;
+  const redirectTo = sanitizeRedirectPath(typeof body.next === "string" ? body.next : null);
+
+  const configured = isAdminPasswordConfigured();
+
+  // 尚未配置过密码：执行首次配置密码并登录
+  if (!configured) {
+    if (requestedMode === "login") {
+      return NextResponse.json(
+        { ok: false, error: "系统尚未配置管理员密码，请刷新页面完成初始化设置。" },
+        { status: 409 },
+      );
+    }
+
+    if (!password) {
+      return NextResponse.json({ ok: false, error: "请设置管理员密码。" }, { status: 400 });
+    }
+
+    if (confirmPassword !== undefined && password !== confirmPassword) {
+      return NextResponse.json({ ok: false, error: "两次输入的密码不一致。" }, { status: 400 });
+    }
+
+    try {
+      await setupAdminPassword(password);
+    } catch (error) {
+      appendAuthAudit("setup.fail", { ipKey: keys.ipKey, detail: errorMessage(error) });
+      return NextResponse.json(
+        { ok: false, error: errorMessage(error) },
+        { status: error instanceof AuthError ? error.status : 400 },
+      );
+    }
+
+    limiter.clearAuthFailure(keys);
+    await setServerSessionCookie();
+    appendAuthAudit("setup.success", { ipKey: keys.ipKey });
+    return NextResponse.json({ ok: true, mode: "setup", redirectTo });
   }
 
-  // 弱口令门放在哈希比对之前：默认弱初始口令连一次 scrypt 都不配消耗
-  if (isWeakInitialPasswordGateActive()) {
-    limiter.consumeAuthFailure(keys);
-    appendAuthAudit("login.weak_rejected", {
-      ipKey: keys.ipKey,
-      dedupeKey: keys.sharedKey,
-      detail: "initial password matches the weak-password list",
-    });
+  // 已配置过密码：禁止再次通过 setup 覆盖
+  if (requestedMode === "setup") {
     return NextResponse.json(
-      {
-        ok: false,
-        code: "weak_initial_password",
-        error:
-          "当前配置的初始管理员密码命中常见弱口令清单，为避免公网爆破已被拒绝。请修改 .env 中的 INITIAL_ADMIN_PASSWORD 为高强度密码后重试。",
-      },
-      { status: 403 },
+      { ok: false, error: "管理员密码已完成配置，请刷新页面后直接登录。" },
+      { status: 409 },
     );
+  }
+
+  if (!password) {
+    return NextResponse.json({ ok: false, error: "请输入管理员密码。" }, { status: 400 });
   }
 
   if (!(await verifyAdminPassword(password))) {
@@ -93,9 +122,7 @@ export async function POST(request: Request) {
   const mfa = getMfaStatus();
   if (mfa.enabled && !isMfaBypassActive()) {
     // 口令只是第一因素：此分支绝不写会话 Cookie，必须再过一步 TOTP/恢复码
-    const challenge = issueMfaChallenge(
-      sanitizeRedirectPath(typeof body.next === "string" ? body.next : null),
-    );
+    const challenge = issueMfaChallenge(redirectTo);
     if (!challenge) {
       appendAuthAudit("mfa.blocked", { ipKey: keys.ipKey, detail: "challenge issuance failed" });
       return NextResponse.json(
@@ -106,13 +133,14 @@ export async function POST(request: Request) {
     appendAuthAudit("mfa.required", { ipKey: keys.ipKey });
     return NextResponse.json({
       ok: true,
+      mode: "login",
       mfaRequired: true,
       challenge: challenge.token,
       expiresIn: MFA_CHALLENGE_TTL_SECONDS,
     });
   }
 
-  if (mfa.enabled && isMfaBypassActive()) {
+  if (mfa.enabled) {
     // 逃生舱（DATA_DIR/MFA_DISABLED）被使用必须留下审计痕迹
     appendAuthAudit("mfa.bypassed", {
       ipKey: keys.ipKey,
@@ -122,19 +150,12 @@ export async function POST(request: Request) {
   }
 
   limiter.clearAuthFailure(keys);
+  await setServerSessionCookie();
+  appendAuthAudit("login.success", { ipKey: keys.ipKey });
 
-  // 口令验证通过但仍在用环境变量初始密码 → 只签发受限的 setup 作用域会话
-  const scope = isForcedPasswordChangeRequired() ? ("setup" as const) : ("full" as const);
-  await setServerSessionCookie(scope);
+  return NextResponse.json({ ok: true, mode: "login", redirectTo });
+}
 
-  appendAuthAudit("login.success", { ipKey: keys.ipKey, detail: `scope=${scope}` });
-
-  return NextResponse.json({
-    ok: true,
-    mustChangePassword: scope === "setup",
-    redirectTo:
-      scope === "setup"
-        ? "/setup/password-change"
-        : sanitizeRedirectPath(typeof body.next === "string" ? body.next : null),
-  });
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : "配置管理员密码失败。";
 }

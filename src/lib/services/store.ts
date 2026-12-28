@@ -1,22 +1,15 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 
-import { createJsonStore, getDataDir, type JsonStore } from "../storage/json-store";
 import {
-  fArray,
-  fBoolean,
-  fEnum,
-  fNumber,
-  fOptional,
-  fRecord,
-  fSane,
-  fString,
-  looseObject,
-  object,
-  withFallback,
-  type Field,
-} from "../storage/schema";
+  appendDeployHistory,
+  createDeployHistoryEntry,
+  type ConfigFileSnapshot,
+} from "../deploy/history-types";
+import { resolveDataPath } from "../storage/data-dir";
+import { atomicWriteFileSync, JsonFileStore } from "../storage/json-store";
+import { DATA_FILES } from "../storage/registry";
 import type {
   DnsProviderCredentials,
   DnsProviderId,
@@ -32,7 +25,7 @@ import type {
 } from "./types";
 
 export function getCertDir(certId: string): string {
-  return join(getDataDir(), "certs", certId);
+  return resolveDataPath(DATA_FILES.certsDir, certId);
 }
 
 export function hasCertFiles(certId: string): boolean {
@@ -51,9 +44,8 @@ export function readCertFiles(certId: string): { certPem: string; keyPem: string
 
 export function writeCertFiles(certId: string, certPem: string, keyPem: string): void {
   const dir = getCertDir(certId);
-  mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, "fullchain.pem"), certPem, "utf8");
-  writeFileSync(join(dir, "privkey.pem"), keyPem, "utf8");
+  atomicWriteFileSync(join(dir, "fullchain.pem"), certPem, { mode: 0o644 });
+  atomicWriteFileSync(join(dir, "privkey.pem"), keyPem, { mode: 0o600 });
 }
 
 export function deleteCertFiles(certId: string): void {
@@ -62,131 +54,6 @@ export function deleteCertFiles(certId: string): void {
     rmSync(dir, { recursive: true, force: true });
   }
 }
-
-const proxyServiceField: Field<ProxyServiceConfig> = looseObject({
-  id: fString({ nonEmpty: true }),
-  name: fString(),
-  enabled: withFallback(fOptional(fBoolean()), () => true),
-  domains: fArray(fString()),
-  listenPort: withFallback(fOptional(fNumber({ int: true, min: 1, max: 65535 })), () => 80),
-  upstreamScheme: withFallback(fOptional(fEnum(["http", "https"] as const)), () => "http" as const),
-  upstreamHost: fString(),
-  upstreamPort: fNumber({ int: true, min: 1, max: 65535 }),
-  websocketSupport: withFallback(fOptional(fBoolean()), () => true),
-  sslEnabled: withFallback(fOptional(fBoolean()), () => false),
-  sslCertId: fOptional(fString()),
-  forceHttps: withFallback(fOptional(fBoolean()), () => false),
-  http2: withFallback(fOptional(fBoolean()), () => false),
-  hsts: withFallback(fOptional(fBoolean()), () => false),
-  clientMaxBodySize: fOptional(fString()),
-  customNginxConfig: fOptional(fString()),
-  createdAt: fString(),
-  updatedAt: fString(),
-});
-
-const streamForwardField: Field<StreamForwardConfig> = looseObject({
-  id: fString({ nonEmpty: true }),
-  name: fString(),
-  enabled: withFallback(fOptional(fBoolean()), () => true),
-  listenPort: fNumber({ int: true, min: 1, max: 65535 }),
-  protocol: withFallback(
-    fOptional(fEnum(["tcp", "udp", "both"] as const)),
-    () => "tcp" as const satisfies StreamProtocol,
-  ),
-  upstreamHost: fString(),
-  upstreamPort: fNumber({ int: true, min: 1, max: 65535 }),
-  proxyTimeout: fOptional(fString()),
-  createdAt: fString(),
-  updatedAt: fString(),
-});
-
-const dnsCredentialsField: Field<DnsProviderCredentials> = looseObject({
-  provider: fEnum(["alidns", "dnspod", "cloudflare"] as const),
-  accessKeyId: fOptional(fString()),
-  accessKeySecret: fOptional(fString()),
-  apiToken: fOptional(fString()),
-});
-
-const certificateRecordField: Field<SslCertificateRecord> = looseObject({
-  id: fString({ nonEmpty: true }),
-  name: fString(),
-  domains: fArray(fString()),
-  source: fEnum(["acme", "manual"] as const),
-  email: fOptional(fString()),
-  dnsProvider: fOptional(
-    fEnum(["alidns", "dnspod", "cloudflare"] as const) as Field<DnsProviderId>,
-  ),
-  dnsCredentials: fOptional(dnsCredentialsField),
-  status: withFallback(
-    fOptional(fEnum(["valid", "pending", "issuing", "error"] as const)),
-    () => "pending" as const,
-  ),
-  issuer: fOptional(fString()),
-  notBefore: fOptional(fString()),
-  notAfter: fOptional(fString()),
-  lastIssuedAt: fOptional(fString()),
-  lastError: fOptional(fString()),
-  createdAt: fString(),
-  updatedAt: fString(),
-});
-
-const deployResultField: Field<ServiceNodeDeployResult> = looseObject({
-  hostId: fString(),
-  hostName: fString(),
-  ok: fBoolean(),
-  deployedAt: fString(),
-  log: withFallback(fOptional(fString()), () => ""),
-  error: fOptional(fString()),
-});
-
-const logCollectField: Field<ServiceLogCollectSummary> = looseObject({
-  collectedAt: fString(),
-  insertedHttp: withFallback(fOptional(fNumber({ int: true, min: 0 })), () => 0),
-  insertedStream: withFallback(fOptional(fNumber({ int: true, min: 0 })), () => 0),
-  errors: withFallback(fSane(fArray(fString())), () => []),
-});
-
-const capabilityField: Field<NginxHostCapability> = looseObject({
-  hostId: fString(),
-  hostName: fString(),
-  checkedAt: fString(),
-  ok: fBoolean(),
-  nginxInstalled: withFallback(fOptional(fBoolean()), () => false),
-  nginxVersion: fOptional(fString()),
-  versionOk: withFallback(fOptional(fBoolean()), () => false),
-  hasSslModule: withFallback(fOptional(fBoolean()), () => false),
-  hasHttp2Module: withFallback(fOptional(fBoolean()), () => false),
-  hasStreamModule: withFallback(fOptional(fBoolean()), () => false),
-  nginxConfExists: withFallback(fOptional(fBoolean()), () => false),
-  confDIncluded: withFallback(fOptional(fBoolean()), () => false),
-  configTestOk: withFallback(fOptional(fBoolean()), () => false),
-  serviceActive: withFallback(fOptional(fBoolean()), () => false),
-  warnings: withFallback(fSane(fArray(fString())), () => []),
-  message: withFallback(fOptional(fString()), () => ""),
-});
-
-const workspaceField: Field<ServicesWorkspaceState> = object({
-  version: withFallback(fOptional(fNumber({ int: true, min: 1 })), () => 1),
-  targetHostIds: withFallback(fOptional(fArray(fString())), () => []),
-  capabilities: withFallback(fOptional(fRecord(capabilityField)), () => ({})),
-  proxies: withFallback(fOptional(fArray(proxyServiceField)), () => []),
-  streams: withFallback(fOptional(fArray(streamForwardField)), () => []),
-  certificates: withFallback(fOptional(fArray(certificateRecordField)), () => []),
-  lastDeploy: fOptional(
-    object({
-      deployedAt: fString(),
-      overallOk: fBoolean(),
-      results: fArray(deployResultField),
-    }),
-  ),
-  lastCollect: fOptional(logCollectField),
-  updatedAt: fString(),
-});
-
-const workspaceStore: JsonStore<ServicesWorkspaceState> = createJsonStore(
-  "services-gateway.json",
-  workspaceField,
-);
 
 function createDefaultWorkspace(): ServicesWorkspaceState {
   return {
@@ -200,38 +67,90 @@ function createDefaultWorkspace(): ServicesWorkspaceState {
   };
 }
 
+const servicesStore = new JsonFileStore<ServicesWorkspaceState>({
+  filename: DATA_FILES.servicesGateway,
+  createDefault: createDefaultWorkspace,
+  normalize: (raw) => {
+    const parsed = (raw && typeof raw === "object" ? raw : {}) as Partial<ServicesWorkspaceState>;
+    return {
+      version: typeof parsed.version === "number" ? parsed.version : 1,
+      targetHostIds: Array.isArray(parsed.targetHostIds) ? parsed.targetHostIds : [],
+      capabilities:
+        parsed.capabilities && typeof parsed.capabilities === "object" ? parsed.capabilities : {},
+      proxies: Array.isArray(parsed.proxies) ? parsed.proxies : [],
+      streams: Array.isArray(parsed.streams) ? parsed.streams : [],
+      certificates: Array.isArray(parsed.certificates) ? parsed.certificates : [],
+      lastDeploy: parsed.lastDeploy,
+      deployHistory: Array.isArray(parsed.deployHistory) ? parsed.deployHistory : [],
+      lastCollect: parsed.lastCollect,
+      updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : new Date().toISOString(),
+    };
+  },
+});
+
 export function readServicesWorkspace(): ServicesWorkspaceState {
-  return workspaceStore.read() ?? createDefaultWorkspace();
+  return servicesStore.read();
+}
+
+/**
+ * 清理已删除 SSH 主机在服务管理工作区中的残留网关勾选与能力缓存。
+ */
+export function pruneOrphanedServiceHosts(validHostIds: Set<string>): ServicesWorkspaceState {
+  const state = readServicesWorkspace();
+  const nextIds = state.targetHostIds.filter((id) => validHostIds.has(id));
+  const nextCapabilities: Record<string, NginxHostCapability> = {};
+  let capChanged = false;
+  for (const [hostId, cap] of Object.entries(state.capabilities)) {
+    if (validHostIds.has(hostId)) {
+      nextCapabilities[hostId] = cap;
+    } else {
+      capChanged = true;
+    }
+  }
+  if (nextIds.length === state.targetHostIds.length && !capChanged) {
+    return state;
+  }
+  return writeServicesWorkspace({
+    ...state,
+    targetHostIds: nextIds,
+    capabilities: nextCapabilities,
+    updatedAt: new Date().toISOString(),
+  });
+}
+
+function writeServicesWorkspace(state: ServicesWorkspaceState): ServicesWorkspaceState {
+  servicesStore.write(state);
+  return state;
 }
 
 export function toPublicCertificates(certs: SslCertificateRecord[]): SslCertificatePublic[] {
   return certs.map((c) => {
-    const { dnsCredentials, ...rest } = c;
+    const creds = c.dnsCredentials;
     return {
-      ...rest,
+      ...c,
       hasCertFiles: hasCertFiles(c.id),
       hasDnsCredentials: Boolean(
-        dnsCredentials &&
-        (dnsCredentials.apiToken || (dnsCredentials.accessKeyId && dnsCredentials.accessKeySecret)),
+        creds &&
+        (creds.apiToken ||
+          (creds.accessKeyId && creds.accessKeySecret) ||
+          (creds.provider === "godaddy" && creds.accessKeySecret)),
       ),
     };
   });
 }
 
-export function setTargetGatewayHosts(hostIds: string[]): Promise<ServicesWorkspaceState> {
+export function setTargetGatewayHosts(hostIds: string[]): ServicesWorkspaceState {
+  const state = readServicesWorkspace();
   const uniqueIds = [...new Set(hostIds.map((id) => id.trim()).filter(Boolean))];
-  return workspaceStore.mutate((current) => {
-    const state = current ?? createDefaultWorkspace();
-    return {
-      ...state,
-      version: state.version + 1,
-      targetHostIds: uniqueIds,
-      updatedAt: new Date().toISOString(),
-    };
+  return writeServicesWorkspace({
+    ...state,
+    version: state.version + 1,
+    targetHostIds: uniqueIds,
+    updatedAt: new Date().toISOString(),
   });
 }
 
-export async function upsertProxyService(input: {
+export function upsertProxyService(input: {
   id?: string;
   name: string;
   enabled?: boolean;
@@ -248,7 +167,8 @@ export async function upsertProxyService(input: {
   hsts?: boolean;
   clientMaxBodySize?: string;
   customNginxConfig?: string;
-}): Promise<{ state: ServicesWorkspaceState; proxy: ProxyServiceConfig }> {
+}): { state: ServicesWorkspaceState; proxy: ProxyServiceConfig } {
+  const state = readServicesWorkspace();
   const name = input.name.trim();
   const domains = input.domains.map((d) => d.trim()).filter(Boolean);
   const upstreamHost = input.upstreamHost.trim();
@@ -262,62 +182,56 @@ export async function upsertProxyService(input: {
   }
 
   const now = new Date().toISOString();
-  let createdProxy: ProxyServiceConfig | null = null;
-  const state = await workspaceStore.mutate((current) => {
-    const workspace = current ?? createDefaultWorkspace();
-    const existing = input.id ? workspace.proxies.find((p) => p.id === input.id) : undefined;
-    const sslEnabled = input.sslEnabled ?? existing?.sslEnabled ?? false;
-    const listenPort = Number(input.listenPort) || (sslEnabled ? 443 : 80);
+  const existing = input.id ? state.proxies.find((p) => p.id === input.id) : undefined;
+  const sslEnabled = input.sslEnabled ?? existing?.sslEnabled ?? false;
+  const listenPort = Number(input.listenPort) || (sslEnabled ? 443 : 80);
 
-    createdProxy = {
-      id: existing?.id ?? randomUUID(),
-      name,
-      enabled: input.enabled ?? existing?.enabled ?? true,
-      domains,
-      listenPort,
-      upstreamScheme: input.upstreamScheme ?? existing?.upstreamScheme ?? "http",
-      upstreamHost,
-      upstreamPort,
-      websocketSupport: input.websocketSupport ?? existing?.websocketSupport ?? true,
-      sslEnabled,
-      sslCertId: sslEnabled ? input.sslCertId?.trim() || existing?.sslCertId : undefined,
-      forceHttps: input.forceHttps ?? existing?.forceHttps ?? sslEnabled,
-      http2: input.http2 ?? existing?.http2 ?? sslEnabled,
-      hsts: input.hsts ?? existing?.hsts ?? false,
-      clientMaxBodySize: input.clientMaxBodySize?.trim() || existing?.clientMaxBodySize || "100m",
-      customNginxConfig: input.customNginxConfig?.trim() || undefined,
-      createdAt: existing?.createdAt ?? now,
-      updatedAt: now,
-    };
+  const proxy: ProxyServiceConfig = {
+    id: existing?.id ?? randomUUID(),
+    name,
+    enabled: input.enabled ?? existing?.enabled ?? true,
+    domains,
+    listenPort,
+    upstreamScheme: input.upstreamScheme ?? existing?.upstreamScheme ?? "http",
+    upstreamHost,
+    upstreamPort,
+    websocketSupport: input.websocketSupport ?? existing?.websocketSupport ?? true,
+    sslEnabled,
+    sslCertId: sslEnabled ? input.sslCertId?.trim() || existing?.sslCertId : undefined,
+    forceHttps: input.forceHttps ?? existing?.forceHttps ?? sslEnabled,
+    http2: input.http2 ?? existing?.http2 ?? sslEnabled,
+    hsts: input.hsts ?? existing?.hsts ?? false,
+    clientMaxBodySize: input.clientMaxBodySize?.trim() || existing?.clientMaxBodySize || "100m",
+    customNginxConfig: input.customNginxConfig?.trim() || undefined,
+    createdAt: existing?.createdAt ?? now,
+    updatedAt: now,
+  };
 
-    const nextProxies = existing
-      ? workspace.proxies.map((p) => (p.id === existing.id ? createdProxy! : p))
-      : [...workspace.proxies, createdProxy];
+  const nextProxies = existing
+    ? state.proxies.map((p) => (p.id === existing.id ? proxy : p))
+    : [...state.proxies, proxy];
 
-    return {
-      ...workspace,
-      version: workspace.version + 1,
-      proxies: nextProxies,
-      updatedAt: now,
-    };
+  const next = writeServicesWorkspace({
+    ...state,
+    version: state.version + 1,
+    proxies: nextProxies,
+    updatedAt: now,
   });
 
-  return { state, proxy: createdProxy! };
+  return { state: next, proxy };
 }
 
-export function deleteProxyService(id: string): Promise<ServicesWorkspaceState> {
-  return workspaceStore.mutate((current) => {
-    const state = current ?? createDefaultWorkspace();
-    return {
-      ...state,
-      version: state.version + 1,
-      proxies: state.proxies.filter((p) => p.id !== id),
-      updatedAt: new Date().toISOString(),
-    };
+export function deleteProxyService(id: string): ServicesWorkspaceState {
+  const state = readServicesWorkspace();
+  return writeServicesWorkspace({
+    ...state,
+    version: state.version + 1,
+    proxies: state.proxies.filter((p) => p.id !== id),
+    updatedAt: new Date().toISOString(),
   });
 }
 
-export async function upsertStreamForward(input: {
+export function upsertStreamForward(input: {
   id?: string;
   name: string;
   enabled?: boolean;
@@ -326,7 +240,8 @@ export async function upsertStreamForward(input: {
   upstreamHost: string;
   upstreamPort: number;
   proxyTimeout?: string;
-}): Promise<{ state: ServicesWorkspaceState; stream: StreamForwardConfig }> {
+}): { state: ServicesWorkspaceState; stream: StreamForwardConfig } {
+  const state = readServicesWorkspace();
   const name = input.name.trim();
   const listenPort = Number(input.listenPort);
   const upstreamHost = input.upstreamHost.trim();
@@ -342,51 +257,45 @@ export async function upsertStreamForward(input: {
   }
 
   const now = new Date().toISOString();
-  let createdStream: StreamForwardConfig | null = null;
-  const state = await workspaceStore.mutate((current) => {
-    const workspace = current ?? createDefaultWorkspace();
-    const existing = input.id ? workspace.streams.find((s) => s.id === input.id) : undefined;
-    createdStream = {
-      id: existing?.id ?? randomUUID(),
-      name,
-      enabled: input.enabled ?? existing?.enabled ?? true,
-      listenPort,
-      protocol: input.protocol ?? existing?.protocol ?? "tcp",
-      upstreamHost,
-      upstreamPort,
-      proxyTimeout: input.proxyTimeout?.trim() || existing?.proxyTimeout || "300s",
-      createdAt: existing?.createdAt ?? now,
-      updatedAt: now,
-    };
+  const existing = input.id ? state.streams.find((s) => s.id === input.id) : undefined;
+  const stream: StreamForwardConfig = {
+    id: existing?.id ?? randomUUID(),
+    name,
+    enabled: input.enabled ?? existing?.enabled ?? true,
+    listenPort,
+    protocol: input.protocol ?? existing?.protocol ?? "tcp",
+    upstreamHost,
+    upstreamPort,
+    proxyTimeout: input.proxyTimeout?.trim() || existing?.proxyTimeout || "300s",
+    createdAt: existing?.createdAt ?? now,
+    updatedAt: now,
+  };
 
-    const nextStreams = existing
-      ? workspace.streams.map((s) => (s.id === existing.id ? createdStream! : s))
-      : [...workspace.streams, createdStream];
+  const nextStreams = existing
+    ? state.streams.map((s) => (s.id === existing.id ? stream : s))
+    : [...state.streams, stream];
 
-    return {
-      ...workspace,
-      version: workspace.version + 1,
-      streams: nextStreams,
-      updatedAt: now,
-    };
+  const next = writeServicesWorkspace({
+    ...state,
+    version: state.version + 1,
+    streams: nextStreams,
+    updatedAt: now,
   });
 
-  return { state, stream: createdStream! };
+  return { state: next, stream };
 }
 
-export function deleteStreamForward(id: string): Promise<ServicesWorkspaceState> {
-  return workspaceStore.mutate((current) => {
-    const state = current ?? createDefaultWorkspace();
-    return {
-      ...state,
-      version: state.version + 1,
-      streams: state.streams.filter((s) => s.id !== id),
-      updatedAt: new Date().toISOString(),
-    };
+export function deleteStreamForward(id: string): ServicesWorkspaceState {
+  const state = readServicesWorkspace();
+  return writeServicesWorkspace({
+    ...state,
+    version: state.version + 1,
+    streams: state.streams.filter((s) => s.id !== id),
+    updatedAt: new Date().toISOString(),
   });
 }
 
-export async function upsertCertificateRecord(input: {
+export function upsertCertificateRecord(input: {
   id?: string;
   name: string;
   domains: string[];
@@ -394,6 +303,7 @@ export async function upsertCertificateRecord(input: {
   email?: string;
   dnsProvider?: DnsProviderId;
   dnsCredentials?: DnsProviderCredentials;
+  autoRenew?: boolean;
   certPem?: string;
   keyPem?: string;
   status?: SslCertificateRecord["status"];
@@ -402,114 +312,145 @@ export async function upsertCertificateRecord(input: {
   notAfter?: string;
   lastIssuedAt?: string;
   lastError?: string;
-}): Promise<{ state: ServicesWorkspaceState; cert: SslCertificateRecord }> {
+}): { state: ServicesWorkspaceState; cert: SslCertificateRecord } {
+  const state = readServicesWorkspace();
   const name = input.name.trim();
   const domains = input.domains.map((d) => d.trim()).filter(Boolean);
   if (!name) throw new Error("请输入证书名称。");
   if (domains.length === 0) throw new Error("请至少填写一个证书域名。");
 
   const now = new Date().toISOString();
-  let createdCert: SslCertificateRecord | null = null;
-  const state = await workspaceStore.mutate((current) => {
-    const workspace = current ?? createDefaultWorkspace();
-    const existing = input.id ? workspace.certificates.find((c) => c.id === input.id) : undefined;
-    const id = existing?.id ?? randomUUID();
+  const existing = input.id ? state.certificates.find((c) => c.id === input.id) : undefined;
+  const id = existing?.id ?? randomUUID();
 
-    if (input.certPem && input.keyPem) {
-      writeCertFiles(id, input.certPem, input.keyPem);
-    }
+  if (input.certPem && input.keyPem) {
+    writeCertFiles(id, input.certPem, input.keyPem);
+  }
 
-    createdCert = {
-      id,
-      name,
-      domains,
-      source: input.source,
-      email: input.email?.trim() || existing?.email,
-      dnsProvider: input.dnsProvider ?? existing?.dnsProvider,
-      dnsCredentials: input.dnsCredentials ?? existing?.dnsCredentials,
-      status: input.status ?? (hasCertFiles(id) ? "valid" : "pending"),
-      issuer: input.issuer ?? existing?.issuer,
-      notBefore: input.notBefore ?? existing?.notBefore,
-      notAfter: input.notAfter ?? existing?.notAfter,
-      lastIssuedAt: input.lastIssuedAt ?? existing?.lastIssuedAt,
-      lastError: input.lastError,
-      createdAt: existing?.createdAt ?? now,
-      updatedAt: now,
-    };
+  const cert: SslCertificateRecord = {
+    id,
+    name,
+    domains,
+    source: input.source,
+    email: input.email?.trim() || existing?.email,
+    dnsProvider: input.dnsProvider ?? existing?.dnsProvider,
+    dnsCredentials: input.dnsCredentials ?? existing?.dnsCredentials,
+    autoRenew:
+      input.source === "acme" ? (input.autoRenew ?? existing?.autoRenew ?? true) : undefined,
+    status: input.status ?? (hasCertFiles(id) ? "valid" : "pending"),
+    issuer: input.issuer ?? existing?.issuer,
+    notBefore: input.notBefore ?? existing?.notBefore,
+    notAfter: input.notAfter ?? existing?.notAfter,
+    lastIssuedAt: input.lastIssuedAt ?? existing?.lastIssuedAt,
+    lastError: input.lastError,
+    createdAt: existing?.createdAt ?? now,
+    updatedAt: now,
+  };
 
-    const nextCerts = existing
-      ? workspace.certificates.map((c) => (c.id === existing.id ? createdCert! : c))
-      : [...workspace.certificates, createdCert];
+  const nextCerts = existing
+    ? state.certificates.map((c) => (c.id === existing.id ? cert : c))
+    : [...state.certificates, cert];
 
-    return {
-      ...workspace,
-      version: workspace.version + 1,
-      certificates: nextCerts,
-      updatedAt: now,
-    };
+  const next = writeServicesWorkspace({
+    ...state,
+    version: state.version + 1,
+    certificates: nextCerts,
+    updatedAt: now,
   });
 
-  return { state, cert: createdCert! };
+  return { state: next, cert };
 }
 
-export function deleteCertificateRecord(id: string): Promise<ServicesWorkspaceState> {
+export function setCertificateAutoRenew(id: string, autoRenew: boolean): ServicesWorkspaceState {
+  const state = readServicesWorkspace();
+  const existing = state.certificates.find((c) => c.id === id);
+  if (!existing) {
+    throw new Error("未找到指定的证书配置。");
+  }
+  if (existing.source !== "acme") {
+    throw new Error("仅 ACME 自动签发证书支持自动续签。");
+  }
+  const now = new Date().toISOString();
+  return writeServicesWorkspace({
+    ...state,
+    version: state.version + 1,
+    certificates: state.certificates.map((c) =>
+      c.id === id ? { ...c, autoRenew, updatedAt: now } : c,
+    ),
+    updatedAt: now,
+  });
+}
+
+export function deleteCertificateRecord(id: string): ServicesWorkspaceState {
+  const state = readServicesWorkspace();
   deleteCertFiles(id);
-  return workspaceStore.mutate((current) => {
-    const state = current ?? createDefaultWorkspace();
-    return {
-      ...state,
-      version: state.version + 1,
-      certificates: state.certificates.filter((c) => c.id !== id),
-      proxies: state.proxies.map((p) =>
-        p.sslCertId === id ? { ...p, sslEnabled: false, sslCertId: undefined } : p,
-      ),
-      updatedAt: new Date().toISOString(),
-    };
+  return writeServicesWorkspace({
+    ...state,
+    version: state.version + 1,
+    certificates: state.certificates.filter((c) => c.id !== id),
+    proxies: state.proxies.map((p) =>
+      p.sslCertId === id ? { ...p, sslEnabled: false, sslCertId: undefined } : p,
+    ),
+    updatedAt: new Date().toISOString(),
   });
 }
 
 export function saveServiceDeployResults(
   results: ServiceNodeDeployResult[],
-): Promise<ServicesWorkspaceState> {
-  return workspaceStore.mutate((current) => {
-    const state = current ?? createDefaultWorkspace();
-    return {
-      ...state,
-      lastDeploy: {
-        deployedAt: new Date().toISOString(),
-        overallOk: results.length > 0 && results.every((r) => r.ok),
-        results,
-      },
-      updatedAt: new Date().toISOString(),
-    };
+  files: ConfigFileSnapshot[] = [],
+): ServicesWorkspaceState {
+  const state = readServicesWorkspace();
+  const deployedAt = new Date().toISOString();
+  const overallOk = results.length > 0 && results.every((r) => r.ok);
+  const okCount = results.filter((r) => r.ok).length;
+  const entry = createDeployHistoryEntry({
+    module: "services",
+    deployedAt,
+    overallOk,
+    summary: overallOk
+      ? `成功下发 Nginx 配置至 ${okCount}/${results.length} 台节点`
+      : `部分失败：成功 ${okCount}/${results.length} 台 Nginx 节点`,
+    nodeResults: results.map((r) => ({
+      hostId: r.hostId,
+      hostName: r.hostName,
+      ok: r.ok,
+      stdout: r.log,
+      error: r.error,
+    })),
+    files,
+  });
+
+  return writeServicesWorkspace({
+    ...state,
+    lastDeploy: {
+      deployedAt,
+      overallOk,
+      results,
+    },
+    deployHistory: appendDeployHistory(state.deployHistory, entry),
+    updatedAt: deployedAt,
   });
 }
 
-export function saveLogCollectSummary(
-  summary: ServiceLogCollectSummary,
-): Promise<ServicesWorkspaceState> {
-  return workspaceStore.mutate((current) => {
-    const state = current ?? createDefaultWorkspace();
-    return {
-      ...state,
-      lastCollect: summary,
-      updatedAt: new Date().toISOString(),
-    };
+export function saveLogCollectSummary(summary: ServiceLogCollectSummary): ServicesWorkspaceState {
+  const state = readServicesWorkspace();
+  return writeServicesWorkspace({
+    ...state,
+    lastCollect: summary,
+    updatedAt: new Date().toISOString(),
   });
 }
 
 export function saveNginxNodeCapabilities(
   updates: Record<string, NginxHostCapability>,
-): Promise<ServicesWorkspaceState> {
-  return workspaceStore.mutate((current) => {
-    const state = current ?? createDefaultWorkspace();
-    return {
-      ...state,
-      capabilities: {
-        ...state.capabilities,
-        ...updates,
-      },
-      updatedAt: new Date().toISOString(),
-    };
+): ServicesWorkspaceState {
+  const state = readServicesWorkspace();
+  return writeServicesWorkspace({
+    ...state,
+    capabilities: {
+      ...state.capabilities,
+      ...updates,
+    },
+    updatedAt: new Date().toISOString(),
   });
 }

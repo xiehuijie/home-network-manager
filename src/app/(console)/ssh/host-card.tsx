@@ -12,6 +12,10 @@ import { useState } from "react";
 
 import type { SshHostPublic, SshHostRuntimeStatus } from "@/lib/ssh/types";
 
+import { confirmAction } from "../components/console-feedback";
+
+import type { HostConfigSection } from "./host-config-modal";
+
 type HostCardProps = {
   host: SshHostPublic;
   runtimeStatus?: SshHostRuntimeStatus;
@@ -19,11 +23,13 @@ type HostCardProps = {
   refreshing: boolean;
   openingTerminal: boolean;
   onRefresh: (hostId: string) => void;
-  onViewLogs: (hostId: string) => void;
+  onOpenConfig: (host: SshHostPublic, section?: HostConfigSection) => void;
+  onEditProxy: (host: SshHostPublic) => void;
   onEdit: (host: SshHostPublic) => void;
   onDeleted: (hostId: string) => void;
   onOpenTerminal: (host: SshHostPublic) => void;
   onOpenAiTerminal: (host: SshHostPublic) => void;
+  onOpenFiles: (host: SshHostPublic) => void;
 };
 
 function RefreshIcon({ spinning }: { spinning: boolean }) {
@@ -102,11 +108,13 @@ export function HostCard({
   refreshing,
   openingTerminal,
   onRefresh,
-  onViewLogs,
+  onOpenConfig,
+  onEditProxy,
   onEdit,
   onDeleted,
   onOpenTerminal,
   onOpenAiTerminal,
+  onOpenFiles,
 }: HostCardProps) {
   const [deleting, setDeleting] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -117,7 +125,12 @@ export function HostCard({
 
   async function handleDelete() {
     if (deleting) return;
-    if (!window.confirm(`确定要删除主机「${host.name}」吗？该主机关联的活跃终端也会被关闭。`)) {
+    if (
+      !(await confirmAction(`确定要删除主机「${host.name}」吗？该主机关联的活跃终端也会被关闭。`, {
+        title: "删除主机",
+        confirmLabel: "确认删除",
+      }))
+    ) {
       return;
     }
     setDeleting(true);
@@ -156,6 +169,14 @@ export function HostCard({
                 OFFLINE
               </GlassBadge>
             )}
+            {host.proxy?.enabled && host.proxy.url ? (
+              <span
+                title={`会话代理已启用: ${host.proxy.url}`}
+                className="rounded-full bg-violet-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold text-violet-700 dark:text-violet-300"
+              >
+                PROXY
+              </span>
+            ) : null}
           </div>
 
           <p className="mt-1 font-mono text-xs opacity-70">
@@ -199,11 +220,25 @@ export function HostCard({
               >
                 {openingTerminal ? "正在打开 AI 终端…" : "AI 终端"}
               </GlassDropdownMenuItem>
-              <GlassDropdownMenuItem onSelect={() => onViewLogs(host.id)}>
-                查看 SSH 登录日志
+              <GlassDropdownMenuItem
+                className="font-medium text-amber-600 dark:text-amber-400"
+                onSelect={() => onOpenFiles(host)}
+              >
+                文件管理
+              </GlassDropdownMenuItem>
+              <GlassDropdownMenuSeparator />
+              <GlassDropdownMenuItem
+                className="font-medium"
+                onSelect={() => onOpenConfig(host, "hostname")}
+              >
+                主机配置中心
+              </GlassDropdownMenuItem>
+              <GlassDropdownMenuSeparator />
+              <GlassDropdownMenuItem onSelect={() => onEditProxy(host)}>
+                主机代理设置
               </GlassDropdownMenuItem>
               <GlassDropdownMenuItem onSelect={() => onEdit(host)}>
-                编辑主机配置
+                编辑连接凭证
               </GlassDropdownMenuItem>
               <GlassDropdownMenuSeparator />
               <GlassDropdownMenuItem

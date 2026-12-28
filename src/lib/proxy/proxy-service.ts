@@ -1,5 +1,12 @@
-import { runAsRootScript } from "../software/adapters/debian/helpers";
-import { sshHostMonitor } from "../ssh/monitor";
+import {
+  type ConfigDiffPlan,
+  type PlannedFileWrite,
+  inspectHostConfigDiff,
+  summarizeConfigDiffPlan,
+} from "../deploy/config-diff";
+import { deployToHosts } from "../deploy/host-deployer";
+import { getGitHubAccessSettings, resolveGitHubUrl } from "../github/access";
+import { sshExecutor } from "../ssh/executor";
 import { getSshHostRecord } from "../ssh/store";
 
 import {
@@ -137,7 +144,15 @@ export async function verifyProxyNodes(hostIds?: string[]): Promise<{
     targetIds.map(async (hostId): Promise<[string, ProxyNodeCapability]> => {
       const hostName = getSshHostRecord(hostId)?.name ?? hostId;
       try {
-        const res = await sshHostMonitor.runCommandOnHost(hostId, runAsRootScript(probeScript));
+        const res = await sshExecutor.exec(hostId, probeScript, {
+          asRoot: true,
+          meta: {
+            category: "proxy",
+            kind: "task",
+            reason: "探测透明代理节点 Mihomo 状态与环境",
+            metadata: { action: "状态探测" },
+          },
+        });
         return [hostId, parseProxyCapabilityProbeOutput(res.stdout, hostId, hostName)];
       } catch (err) {
         const msg = err instanceof Error ? err.message : "SSH 连接或检测失败";
@@ -163,8 +178,98 @@ export async function verifyProxyNodes(hostIds?: string[]): Promise<{
   );
 
   const capabilities = Object.fromEntries(entries);
-  const nextState = await saveProxyNodeCapabilities(capabilities);
+  const nextState = saveProxyNodeCapabilities(capabilities);
   return { state: nextState, capabilities };
+}
+
+function buildProxySysctlContent(ipv6: boolean): string {
+  return [
+    "net.ipv4.ip_forward = 1",
+    ...(ipv6
+      ? [
+          "net.ipv6.conf.all.forwarding = 1",
+          "net.ipv6.conf.all.accept_ra = 2",
+          "net.ipv6.conf.default.accept_ra = 2",
+        ]
+      : []),
+    "",
+  ].join("\n");
+}
+
+function buildMihomoServiceUnitContent(): string {
+  return [
+    "[Unit]",
+    "Description=Mihomo (Clash Meta) Transparent Proxy Service",
+    "After=network-online.target nss-lookup.target",
+    "Wants=network-online.target",
+    "",
+    "[Service]",
+    "Type=simple",
+    "LimitNPROC=500",
+    "LimitNOFILE=1000000",
+    "CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_SYS_TIME CAP_SYS_PTRACE CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE",
+    "AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_SYS_TIME CAP_SYS_PTRACE CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE",
+    `ExecStart=${MIHOMO_BIN_PATH} -d ${MIHOMO_WORK_DIR}`,
+    "ExecReload=/bin/kill -HUP $MAINPID",
+    "Restart=on-failure",
+    "RestartSec=3s",
+    "",
+    "[Install]",
+    "WantedBy=multi-user.target",
+    "",
+  ].join("\n");
+}
+
+/**
+ * 预览透明代理下发前，各目标节点文件与远端当前内容的差分。
+ */
+export async function previewProxyDeployDiff(hostIds?: string[]): Promise<ConfigDiffPlan> {
+  const state = readTransparentProxyWorkspace();
+  const targetIds = hostIds && hostIds.length > 0 ? hostIds : state.targetHostIds;
+  if (targetIds.length === 0) {
+    throw new Error("请先勾选至少一台目标节点主机。");
+  }
+
+  const configYaml = buildMihomoConfigYaml(state);
+  const sysctlContent = buildProxySysctlContent(state.config.ipv6);
+  const serviceUnitContent = buildMihomoServiceUnitContent();
+
+  const planned: PlannedFileWrite[] = [
+    {
+      path: MIHOMO_CONFIG_PATH,
+      content: configYaml,
+      description: "Mihomo 透明代理核心配置 (YAML)",
+    },
+    {
+      path: "/etc/sysctl.d/99-hnc-transparent-proxy.conf",
+      content: sysctlContent,
+      description: "透明代理内核 IP 转发与 IPv6 RA sysctl 配置",
+    },
+    {
+      path: `/etc/systemd/system/${MIHOMO_SERVICE_NAME}`,
+      content: serviceUnitContent,
+      description: "Mihomo systemd 服务单元（仅缺失时自动补齐）",
+      onlyIfMissing: true,
+    },
+  ];
+
+  const hosts = await Promise.all(
+    targetIds.map((hostId) => {
+      const hostName = getSshHostRecord(hostId)?.name ?? hostId;
+      return inspectHostConfigDiff(hostId, hostName, planned, {
+        category: "proxy",
+        kind: "task",
+        reason: `预览透明代理配置差分 (${hostName})`,
+        metadata: { action: "差分比对" },
+      });
+    }),
+  );
+
+  return summarizeConfigDiffPlan(
+    "proxy",
+    `透明代理配置差分预览（${targetIds.length} 台节点）`,
+    hosts,
+  );
 }
 
 /**
@@ -190,22 +295,46 @@ export async function deployTransparentProxyToNodes(
   const safeSecret = state.config.secret.trim().replace(/'/g, "'\\''");
   const authHeaderArg = safeSecret ? `-H 'Authorization: Bearer ${safeSecret}' ` : "";
 
+  const githubSettings = getGitHubAccessSettings();
+  const githubGeoDataUrl = resolveGitHubUrl(
+    "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/__NAME__",
+    githubSettings,
+  ).replace("__NAME__", "$NAME");
+  const geoDataCandidateUrls =
+    githubSettings.mode === "mirror"
+      ? [
+          githubGeoDataUrl,
+          "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/$NAME",
+          "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/$NAME",
+          "https://gcore.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/$NAME",
+        ]
+      : [
+          "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/$NAME",
+          "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/$NAME",
+          "https://gcore.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/$NAME",
+          githubGeoDataUrl,
+        ];
+
+  const zashboardUrl = resolveGitHubUrl(
+    "https://github.com/Zephyruso/zashboard/releases/latest/download/dist.zip",
+    githubSettings,
+  );
+
   const deployScript = [
     "set -e",
     `if [ ! -x "${MIHOMO_BIN_PATH}" ] && ! command -v mihomo >/dev/null 2>&1; then`,
     '  echo "目标主机尚未安装 Mihomo，请先前往「软件管理」一键安装" >&2; exit 1',
     "fi",
-    `mkdir -p "${MIHOMO_WORK_DIR}" "${MIHOMO_WORK_DIR}/providers"`,
-    // 预拉取 GeoIP / GeoSite 数据文件（优先国内镜像源，避免首次启动无代理时直连 GitHub 超时导致 mihomo -t 失败）
+    `mkdir -p "${MIHOMO_WORK_DIR}" "${MIHOMO_WORK_DIR}/providers" "${MIHOMO_UI_DIR}"`,
+    // 预拉取 GeoIP / GeoSite 数据文件（结合系统设置中的 GitHub 访问方式与镜像源）
     "download_geodata() {",
     '  FILE="$1"; NAME="$2"',
     '  if [ -s "$FILE" ]; then return 0; fi',
-    '  echo "[geodata] 缺少 $NAME，正在从镜像源预下载..."',
+    '  echo "[geodata] 缺少 $NAME，正在预下载..."',
     "  for URL in \\",
-    '    "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/$NAME" \\',
-    '    "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/$NAME" \\',
-    '    "https://gcore.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/$NAME" \\',
-    '    "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/$NAME"; do',
+    ...geoDataCandidateUrls.map((u, idx) =>
+      idx === geoDataCandidateUrls.length - 1 ? `    "${u}"; do` : `    "${u}" \\`,
+    ),
     '    if curl -fsSL --connect-timeout 8 --max-time 35 "$URL" -o "$FILE.tmp" && [ -s "$FILE.tmp" ]; then',
     '      mv -f "$FILE.tmp" "$FILE"',
     '      echo "[geodata] 已就绪: $FILE"',
@@ -218,16 +347,62 @@ export async function deployTransparentProxyToNodes(
     `download_geodata "${MIHOMO_WORK_DIR}/geoip.metadb" "geoip.metadb"`,
     `download_geodata "${MIHOMO_WORK_DIR}/geoip.dat" "geoip.dat"`,
     `download_geodata "${MIHOMO_WORK_DIR}/geosite.dat" "geosite.dat"`,
-    // 开启内核 IPv4 转发（网关透明代理必需）
+    // 若可视化面板文件缺失（例如此前安装中断），自动补齐 Zashboard 面板（不阻塞服务启动）
+    `if [ ! -f "${MIHOMO_UI_DIR}/index.html" ]; then`,
+    `  echo "[ui] 未检测到可视化面板，正在从 ${zashboardUrl} 自动补齐..."`,
+    "  UI_TMP=$(mktemp -d)",
+    "  if ! command -v unzip >/dev/null 2>&1; then apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq unzip >/dev/null 2>&1 || true; fi",
+    `  if command -v unzip >/dev/null 2>&1 && curl -fsSL --connect-timeout 10 --max-time 45 "${zashboardUrl}" -o "$UI_TMP/ui.zip"; then`,
+    '    unzip -qo "$UI_TMP/ui.zip" -d "$UI_TMP/ui-dist"',
+    `    rm -rf "${MIHOMO_UI_DIR}" && mkdir -p "${MIHOMO_UI_DIR}"`,
+    `    if [ -d "$UI_TMP/ui-dist/dist" ]; then cp -a "$UI_TMP/ui-dist/dist/." "${MIHOMO_UI_DIR}/"; else cp -a "$UI_TMP/ui-dist/." "${MIHOMO_UI_DIR}/"; fi`,
+    '    echo "[ui] Zashboard 可视化面板已就绪"',
+    "  else",
+    '    echo "[ui] 警告: 可视化面板下载失败，不影响 Mihomo 代理核心启动" >&2',
+    "  fi",
+    '  rm -rf "$UI_TMP"',
+    "fi",
+    // 开启内核 IPv4 转发（网关透明代理必需）；开启 IPv6 转发时同步保留 accept_ra=2 避免 SLAAC 默认路由丢失
     "cat > /etc/sysctl.d/99-hnc-transparent-proxy.conf <<EOF",
     "net.ipv4.ip_forward = 1",
-    ...(state.config.ipv6 ? ["net.ipv6.conf.all.forwarding = 1"] : []),
+    ...(state.config.ipv6
+      ? [
+          "net.ipv6.conf.all.forwarding = 1",
+          "net.ipv6.conf.all.accept_ra = 2",
+          "net.ipv6.conf.default.accept_ra = 2",
+        ]
+      : []),
     "EOF",
     "sysctl --system >/dev/null 2>&1 || sysctl -w net.ipv4.ip_forward=1 >/dev/null",
     `printf '%s' '${configB64}' | base64 -d > "${MIHOMO_CONFIG_PATH}"`,
     `BIN=$(command -v mihomo 2>/dev/null || echo "${MIHOMO_BIN_PATH}")`,
     `echo "[check] 校验 ${MIHOMO_CONFIG_PATH} ..."`,
     `"$BIN" -t -d "${MIHOMO_WORK_DIR}" -f "${MIHOMO_CONFIG_PATH}"`,
+    // 若 systemd 单元缺失（例如手动安装或此前安装中断），自动补齐 mihomo.service
+    `if [ ! -f "/etc/systemd/system/${MIHOMO_SERVICE_NAME}" ] && ! systemctl list-unit-files "${MIHOMO_SERVICE_NAME}" --no-legend 2>/dev/null | grep -q "${MIHOMO_SERVICE_NAME}"; then`,
+    `  echo "[systemd] 未检测到 ${MIHOMO_SERVICE_NAME}，自动创建服务单元..."`,
+    `  cat > "/etc/systemd/system/${MIHOMO_SERVICE_NAME}" <<EOF`,
+    "[Unit]",
+    "Description=Mihomo (Clash Meta) Transparent Proxy Service",
+    "After=network-online.target nss-lookup.target",
+    "Wants=network-online.target",
+    "",
+    "[Service]",
+    "Type=simple",
+    "LimitNPROC=500",
+    "LimitNOFILE=1000000",
+    "CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_SYS_TIME CAP_SYS_PTRACE CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE",
+    "AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_SYS_TIME CAP_SYS_PTRACE CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE",
+    `ExecStart=\${BIN} -d ${MIHOMO_WORK_DIR}`,
+    "ExecReload=/bin/kill -HUP $MAINPID",
+    "Restart=on-failure",
+    "RestartSec=3s",
+    "",
+    "[Install]",
+    "WantedBy=multi-user.target",
+    "EOF",
+    "  systemctl daemon-reload",
+    "fi",
     `systemctl enable ${MIHOMO_SERVICE_NAME} >/dev/null 2>&1 || true`,
     `systemctl restart ${MIHOMO_SERVICE_NAME}`,
     // Mihomo 加载 GeoSite/GeoIP 规则通常需要 2~4 秒，轮询等待控制器端口就绪
@@ -250,54 +425,34 @@ export async function deployTransparentProxyToNodes(
     "fi",
   ].join("\n");
 
-  const results: ProxyNodeDeployResult[] = await Promise.all(
-    targetIds.map(async (hostId): Promise<ProxyNodeDeployResult> => {
+  const results: ProxyNodeDeployResult[] = await deployToHosts(
+    targetIds.map((hostId) => {
       const hostName = getSshHostRecord(hostId)?.name ?? hostId;
-      const deployedAt = new Date().toISOString();
-      onLog?.(`\n=== [${hostName}] 开始推送 Mihomo 透明代理配置并重启服务 ===\n`);
-      try {
-        let collected = "";
-        const res = onLog
-          ? await sshHostMonitor.runCommandStreamOnHost(
-              hostId,
-              runAsRootScript(deployScript),
-              (chunk) => {
-                collected += chunk;
-                onLog(chunk);
-              },
-            )
-          : await sshHostMonitor.runCommandOnHost(hostId, runAsRootScript(deployScript));
-        const output = onLog
-          ? collected.trim()
-          : [
-              ((res as { stdout?: string }).stdout ?? "").trim(),
-              ((res as { stderr?: string }).stderr ?? "").trim(),
-            ]
-              .filter(Boolean)
-              .join("\n");
-        const ok = res.code === 0;
-        if (ok) {
-          onLog?.(`\x1b[32m[OK] ${hostName} Mihomo 配置下发并启动成功\x1b[0m\n`);
-        } else {
-          onLog?.(`\x1b[31m[FAIL] ${hostName} 退出码 ${res.code ?? "unknown"}\x1b[0m\n`);
-        }
-        return {
-          hostId,
-          hostName,
-          ok,
-          deployedAt,
-          log: output || (ok ? "下发并启动成功。" : "下发失败。"),
-          error: ok ? undefined : `退出码 ${res.code ?? "unknown"}`,
-        };
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : "下发失败";
-        onLog?.(`\x1b[31m[FAIL] ${hostName}: ${msg}\x1b[0m\n`);
-        return { hostId, hostName, ok: false, deployedAt, log: msg, error: msg };
-      }
+      return {
+        hostId,
+        hostName,
+        script: deployScript,
+        banner: `=== [${hostName}] 开始推送 Mihomo 透明代理配置并重启服务 ===`,
+        meta: {
+          category: "proxy" as const,
+          kind: "task" as const,
+          reason: `下发透明代理 Mihomo 配置 (${hostName})`,
+          metadata: { action: "配置下发" },
+        },
+      };
     }),
+    { onLog },
   );
 
-  await saveProxyDeployResults(results);
+  saveProxyDeployResults(results, [
+    {
+      id: "mihomo-config.yaml",
+      label: "Mihomo 主配置",
+      path: `${MIHOMO_WORK_DIR}/config.yaml`,
+      language: "yaml",
+      content: configYaml,
+    },
+  ]);
   onLog?.("\n[proxy] 正在复检目标节点 Mihomo 运行状态与面板连通性...\n");
   const verified = await verifyProxyNodes(targetIds);
   const okCount = results.filter((r) => r.ok).length;
@@ -313,7 +468,15 @@ export async function controlMihomoServiceOnNode(
   action: "start" | "stop" | "restart",
 ): Promise<TransparentProxyWorkspaceState> {
   const script = `systemctl ${action} ${MIHOMO_SERVICE_NAME}`;
-  const res = await sshHostMonitor.runCommandOnHost(hostId, runAsRootScript(script));
+  const res = await sshExecutor.exec(hostId, script, {
+    asRoot: true,
+    meta: {
+      category: "proxy",
+      kind: "task",
+      reason: `透明代理服务控制 (systemctl ${action} ${MIHOMO_SERVICE_NAME})`,
+      metadata: { action: `服务${action}` },
+    },
+  });
   if (res.code !== 0) {
     throw new Error(res.stderr.trim() || `执行 systemctl ${action} 失败`);
   }

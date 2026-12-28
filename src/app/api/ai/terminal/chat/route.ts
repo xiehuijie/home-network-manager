@@ -4,6 +4,7 @@ import type { ApprovalPolicy } from "@/lib/ai/command-safety";
 import {
   runAiTerminalTurn,
   type AiTerminalChatMessageInput,
+  type AiTerminalHistoryCommand,
   type AiTerminalSseEvent,
 } from "@/lib/ai/terminal-agent";
 import { getServerSession } from "@/lib/session";
@@ -32,14 +33,44 @@ export async function POST(request: Request) {
   const rawMessages = Array.isArray(body.messages) ? body.messages : [];
   const messages: AiTerminalChatMessageInput[] = rawMessages
     .filter(
-      (m): m is { role: "user" | "assistant"; content: string } =>
+      (m): m is { role: "user" | "assistant"; content: string; commands?: unknown } =>
         Boolean(m) &&
         typeof m === "object" &&
         ((m as { role?: unknown }).role === "user" ||
           (m as { role?: unknown }).role === "assistant") &&
         typeof (m as { content?: unknown }).content === "string",
     )
-    .map((m) => ({ role: m.role, content: m.content }));
+    .map((m) => {
+      const commands: AiTerminalHistoryCommand[] | undefined = Array.isArray(m.commands)
+        ? m.commands
+            .filter(
+              (c): c is Record<string, unknown> =>
+                Boolean(c) &&
+                typeof c === "object" &&
+                typeof (c as { command?: unknown }).command === "string",
+            )
+            .map((c) => ({
+              toolCallId: typeof c.toolCallId === "string" ? c.toolCallId : undefined,
+              command: String(c.command),
+              reason: typeof c.reason === "string" ? c.reason : undefined,
+              status:
+                c.status === "rejected"
+                  ? "rejected"
+                  : c.status === "failed"
+                    ? "failed"
+                    : "completed",
+              exitCode:
+                typeof c.exitCode === "number" || c.exitCode === null ? c.exitCode : undefined,
+              output: typeof c.output === "string" ? c.output : undefined,
+              rejectedReason: typeof c.rejectedReason === "string" ? c.rejectedReason : undefined,
+            }))
+        : undefined;
+      return {
+        role: m.role,
+        content: m.content,
+        ...(commands && commands.length > 0 ? { commands } : {}),
+      };
+    });
 
   if (messages.length === 0) {
     return NextResponse.json({ ok: false, error: "缺少对话消息内容。" }, { status: 400 });

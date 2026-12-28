@@ -1,10 +1,6 @@
 import { NextResponse } from "next/server";
 
-import {
-  isForcedPasswordChangeRequired,
-  sanitizeRedirectPath,
-  verifyStoredMfaCode,
-} from "@/lib/auth";
+import { sanitizeRedirectPath, verifyStoredMfaCode } from "@/lib/auth";
 import { resolveBucketKeys } from "@/lib/net/client-ip";
 import { appendAuthAudit } from "@/lib/security/audit";
 import { invalidateMfaChallenge, validateMfaChallenge } from "@/lib/security/mfa-challenge";
@@ -118,20 +114,17 @@ export async function POST(request: Request) {
 
   limiter.clearSuccess("mfaChallenge", challenge.nonce);
 
-  const scope = isForcedPasswordChangeRequired() ? ("setup" as const) : ("full" as const);
-  await setServerSessionCookie(scope);
+  await setServerSessionCookie();
 
   // 挑战一次性：成功即销毁，防止同一令牌被重放
   invalidateMfaChallenge(challenge.nonce);
   appendAuthAudit("mfa.success", {
     ipKey: keys.ipKey,
-    detail: `via=${verified.via ?? "totp"} scope=${scope}`,
+    detail: `via=${verified.via ?? "totp"}`,
   });
 
   return NextResponse.json({
     ok: true,
-    mustChangePassword: scope === "setup",
-    redirectTo:
-      scope === "setup" ? "/setup/password-change" : sanitizeRedirectPath(challenge.next ?? null),
+    redirectTo: sanitizeRedirectPath(challenge.next ?? null),
   });
 }

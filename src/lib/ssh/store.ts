@@ -1,79 +1,52 @@
 import { randomUUID } from "node:crypto";
 
-import { createJsonStore, type JsonStore } from "../storage/json-store";
-import {
-  fArray,
-  fEnum,
-  fNumber,
-  fOptional,
-  fString,
-  looseObject,
-  withFallback,
-  type Field,
-} from "../storage/schema";
+import { JsonFileStore } from "../storage/json-store";
+import { DATA_FILES } from "../storage/registry";
+
 import type {
   SshHostCreateInput,
+  SshHostProxyConfig,
   SshHostPublic,
   SshHostRecord,
   SshHostTelemetry,
   SshHostUpdateInput,
 } from "./types";
-import {
-  dropHostTelemetry,
-  getHostTelemetry,
-  getHostTelemetrySnapshot,
-  sshTelemetryStore,
-} from "./telemetry-store";
 
-const hostRecordField: Field<SshHostRecord> = looseObject({
-  id: fString({ nonEmpty: true }),
-  name: fString({ trim: true }),
-  host: fString({ trim: true }),
-  port: fNumber({ int: true, min: 1, max: 65535 }),
-  username: fString({ trim: true }),
-  authType: fEnum(["password", "privateKey"] as const),
-  password: fOptional(fString()),
-  privateKey: fOptional(fString()),
-  passphrase: fOptional(fString()),
-  trustedFingerprint: fOptional(fString({ nonEmpty: true })),
-  fingerprintPolicy: withFallback(
-    fOptional(fEnum(["strict", "tofu"] as const)),
-    () => "strict" as const,
-  ),
-  tags: withFallback(fOptional(fArray(fString())), () => []),
-  description: fOptional(fString()),
-  createdAt: fString(),
-  updatedAt: fString(),
-  lastConnectedAt: fOptional(fString()),
+const sshHostsStore = new JsonFileStore<SshHostRecord[]>({
+  filename: DATA_FILES.sshHosts,
+  createDefault: () => [],
+  mode: 0o600,
+  normalize: (raw) => (Array.isArray(raw) ? (raw as SshHostRecord[]) : []),
 });
 
-const hostsStore: JsonStore<SshHostRecord[]> = createJsonStore(
-  "ssh-hosts.json",
-  fArray(hostRecordField),
-);
-
-export function toPublicHost(record: SshHostRecord, telemetry?: SshHostTelemetry): SshHostPublic {
-  const { password, passphrase, ...rest } = record;
+export function toPublicHost(record: SshHostRecord): SshHostPublic {
   return {
-    ...rest,
-    lastTelemetry: telemetry ?? getHostTelemetry(record.id),
-    hasPassword: Boolean(password && password.length > 0),
+    ...record,
+    hasPassword: Boolean(record.password && record.password.length > 0),
     hasPrivateKey: Boolean(record.privateKey && record.privateKey.length > 0),
-    hasPassphrase: Boolean(passphrase && passphrase.length > 0),
+    hasPassphrase: Boolean(record.passphrase && record.passphrase.length > 0),
   };
 }
 
+function readAllHostRecords(): SshHostRecord[] {
+  return sshHostsStore.read();
+}
+
+function writeAllHostRecords(records: SshHostRecord[]): void {
+  sshHostsStore.write(records);
+}
+
 export function listSshHostRecords(): SshHostRecord[] {
-  return hostsStore.read() ?? [];
+  return readAllHostRecords();
 }
 
 export function listSshHosts(): SshHostPublic[] {
-  const telemetrySnapshot = getHostTelemetrySnapshot();
-  return listSshHostRecords().map((record) => toPublicHost(record, telemetrySnapshot[record.id]));
+  return readAllHostRecords().map(toPublicHost);
 }
 
 export function getSshHostRecord(id: string): SshHostRecord | null {
-  return listSshHostRecords().find((item) => item.id === id) ?? null;
+  const records = readAllHostRecords();
+  return records.find((item) => item.id === id) ?? null;
 }
 
 export function getSshHostPublic(id: string): SshHostPublic | null {
@@ -103,174 +76,192 @@ export function normalizeFingerprint(fp: string | undefined): string | undefined
   return trimmed;
 }
 
-export async function createSshHost(input: SshHostCreateInput): Promise<SshHostPublic> {
+const ALLOWED_PROXY_PROTOCOLS = new Set(["http:", "https:", "socks5:", "socks5h:"]);
+
+export function normalizeHostProxy(
+  input: SshHostProxyConfig | null | undefined,
+): SshHostProxyConfig | undefined {
+  if (!input) {
+    return undefined;
+  }
+
+  const enabled = Boolean(input.enabled);
+  const rawUrl = typeof input.url === "string" ? input.url.replace(/[\r\n\0]/g, "").trim() : "";
+  const rawNoProxy =
+    typeof input.noProxy === "string" ? input.noProxy.replace(/[\r\n\0]/g, "").trim() : "";
+
+  if (!enabled && !rawUrl && !rawNoProxy) {
+    return undefined;
+  }
+
+  if (enabled) {
+    if (!rawUrl) {
+      throw new Error("启用主机代理时必须填写代理地址（例如 http://192.168.10.10:7890）。");
+    }
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      throw new Error("主机代理地址格式无效，请输入完整的代理 URL（如 http://host:port）。");
+    }
+    if (!ALLOWED_PROXY_PROTOCOLS.has(parsed.protocol)) {
+      throw new Error("主机代理仅支持 http://、https://、socks5:// 或 socks5h:// 协议。");
+    }
+  } else if (rawUrl) {
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      throw new Error("主机代理地址格式无效，请输入完整的代理 URL（如 http://host:port）。");
+    }
+    if (!ALLOWED_PROXY_PROTOCOLS.has(parsed.protocol)) {
+      throw new Error("主机代理仅支持 http://、https://、socks5:// 或 socks5h:// 协议。");
+    }
+  }
+
+  return {
+    enabled,
+    url: rawUrl,
+    ...(rawNoProxy ? { noProxy: rawNoProxy } : {}),
+  };
+}
+
+export function createSshHost(input: SshHostCreateInput): SshHostPublic {
+  const records = readAllHostRecords();
   const now = new Date().toISOString();
+
   const port =
     Number.isInteger(input.port) && (input.port ?? 22) > 0 && (input.port ?? 22) <= 65535
       ? (input.port ?? 22)
       : 22;
 
-  return hostsStore
-    .mutate((records) => {
-      const record: SshHostRecord = {
-        id: randomUUID(),
-        name: input.name.trim(),
-        host: input.host.trim(),
-        port,
-        username: input.username.trim(),
-        authType: input.authType,
-        password: input.authType === "password" ? input.password : undefined,
-        privateKey: input.authType === "privateKey" ? input.privateKey : undefined,
-        passphrase: input.authType === "privateKey" ? input.passphrase : undefined,
-        trustedFingerprint: normalizeFingerprint(input.trustedFingerprint),
-        fingerprintPolicy: input.fingerprintPolicy ?? "strict",
-        tags: normalizeTags(input.tags),
-        description: input.description?.trim() || undefined,
-        createdAt: now,
-        updatedAt: now,
-      };
-      return [record, ...(records ?? [])];
-    })
-    .then((records) => toPublicHost(records[0]));
+  const record: SshHostRecord = {
+    id: randomUUID(),
+    name: input.name.trim(),
+    host: input.host.trim(),
+    port,
+    username: input.username.trim(),
+    authType: input.authType,
+    password: input.authType === "password" ? input.password : undefined,
+    privateKey: input.authType === "privateKey" ? input.privateKey : undefined,
+    passphrase: input.authType === "privateKey" ? input.passphrase : undefined,
+    trustedFingerprint: normalizeFingerprint(input.trustedFingerprint),
+    fingerprintPolicy: input.fingerprintPolicy ?? "strict",
+    tags: normalizeTags(input.tags),
+    description: input.description?.trim() || undefined,
+    proxy: normalizeHostProxy(input.proxy),
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  records.unshift(record);
+  writeAllHostRecords(records);
+  return toPublicHost(record);
 }
 
-export async function updateSshHost(
-  id: string,
-  patch: SshHostUpdateInput,
-): Promise<SshHostPublic | null> {
-  let foundIndex = -1;
-  let updatedRecord: SshHostRecord | undefined;
-  await hostsStore.mutate((records) => {
-    const list = records ?? [];
-    const index = list.findIndex((item) => item.id === id);
-    if (index === -1) {
-      return list;
-    }
-    foundIndex = index;
+export function updateSshHost(id: string, patch: SshHostUpdateInput): SshHostPublic | null {
+  const records = readAllHostRecords();
+  const index = records.findIndex((item) => item.id === id);
+  if (index === -1) {
+    return null;
+  }
 
-    const current = list[index];
-    const nextAuthType = patch.authType ?? current.authType;
-    const nextPort =
-      patch.port !== undefined &&
-      Number.isInteger(patch.port) &&
-      patch.port > 0 &&
-      patch.port <= 65535
-        ? patch.port
-        : current.port;
+  const current = records[index];
+  const nextAuthType = patch.authType ?? current.authType;
+  const nextPort =
+    patch.port !== undefined &&
+    Number.isInteger(patch.port) &&
+    patch.port > 0 &&
+    patch.port <= 65535
+      ? patch.port
+      : current.port;
 
-    updatedRecord = {
-      ...current,
-      name: patch.name !== undefined ? patch.name.trim() : current.name,
-      host: patch.host !== undefined ? patch.host.trim() : current.host,
-      port: nextPort,
-      username: patch.username !== undefined ? patch.username.trim() : current.username,
-      authType: nextAuthType,
-      password:
-        nextAuthType === "password"
-          ? patch.password && patch.password.length > 0
-            ? patch.password
-            : current.password
-          : undefined,
-      privateKey:
-        nextAuthType === "privateKey"
-          ? patch.privateKey && patch.privateKey.length > 0
-            ? patch.privateKey
-            : current.privateKey
-          : undefined,
-      passphrase:
-        nextAuthType === "privateKey"
-          ? patch.passphrase !== undefined
-            ? patch.passphrase.length > 0
-              ? patch.passphrase
-              : current.passphrase
-            : current.passphrase
-          : undefined,
-      trustedFingerprint:
-        patch.trustedFingerprint !== undefined
-          ? normalizeFingerprint(patch.trustedFingerprint)
-          : current.trustedFingerprint,
-      fingerprintPolicy: patch.fingerprintPolicy ?? current.fingerprintPolicy,
-      tags: patch.tags !== undefined ? normalizeTags(patch.tags) : current.tags,
-      description:
-        patch.description !== undefined
-          ? patch.description.trim() || undefined
-          : current.description,
-      updatedAt: new Date().toISOString(),
-    };
+  const updated: SshHostRecord = {
+    ...current,
+    name: patch.name !== undefined ? patch.name.trim() : current.name,
+    host: patch.host !== undefined ? patch.host.trim() : current.host,
+    port: nextPort,
+    username: patch.username !== undefined ? patch.username.trim() : current.username,
+    authType: nextAuthType,
+    password:
+      nextAuthType === "password"
+        ? patch.password && patch.password.length > 0
+          ? patch.password
+          : current.password
+        : undefined,
+    privateKey:
+      nextAuthType === "privateKey"
+        ? patch.privateKey && patch.privateKey.length > 0
+          ? patch.privateKey
+          : current.privateKey
+        : undefined,
+    passphrase:
+      nextAuthType === "privateKey"
+        ? patch.passphrase !== undefined
+          ? patch.passphrase.length > 0
+            ? patch.passphrase
+            : undefined
+          : current.passphrase
+        : undefined,
+    trustedFingerprint:
+      patch.trustedFingerprint !== undefined
+        ? normalizeFingerprint(patch.trustedFingerprint)
+        : current.trustedFingerprint,
+    fingerprintPolicy: patch.fingerprintPolicy ?? current.fingerprintPolicy,
+    tags: patch.tags !== undefined ? normalizeTags(patch.tags) : current.tags,
+    description:
+      patch.description !== undefined ? patch.description.trim() || undefined : current.description,
+    proxy: patch.proxy !== undefined ? normalizeHostProxy(patch.proxy) : current.proxy,
+    updatedAt: new Date().toISOString(),
+  };
 
-    const next = [...list];
-    next[foundIndex] = updatedRecord;
-    return next;
-  });
-  return updatedRecord ? toPublicHost(updatedRecord) : null;
+  records[index] = updated;
+  writeAllHostRecords(records);
+  return toPublicHost(updated);
 }
 
-export async function setSshHostTrustedFingerprint(
+export function setSshHostTrustedFingerprint(
   id: string,
   fingerprint: string | undefined,
-): Promise<SshHostPublic | null> {
+): SshHostPublic | null {
   return updateSshHost(id, {
     trustedFingerprint: fingerprint ?? "",
   });
 }
 
-export async function touchSshHostConnectedAt(id: string): Promise<void> {
-  await hostsStore.mutate((records) => {
-    const list = records ?? [];
-    const index = list.findIndex((item) => item.id === id);
-    if (index === -1) {
-      return list;
-    }
-    const next = [...list];
-    next[index] = {
-      ...list[index],
-      lastConnectedAt: new Date().toISOString(),
-    };
-    return next;
-  });
-}
-
-export async function deleteSshHost(id: string): Promise<boolean> {
-  let removed = false;
-  await hostsStore.mutate((records) => {
-    const list = records ?? [];
-    const next = list.filter((item) => item.id !== id);
-    removed = next.length !== list.length;
-    return next;
-  });
-  if (removed) {
-    await dropHostTelemetry(id);
-  }
-  return removed;
-}
-
-type LegacyHostRecordWithTelemetry = SshHostRecord & { lastTelemetry?: SshHostTelemetry };
-
-/**
- * 一次性迁移：旧版本把遥测快照写在 ssh-hosts.json 的主机记录里。
- * 启动时把残留快照搬到 ssh-telemetry.json，并从主机表剥离，之后轮询不再重写凭据文件。
- */
-export async function migrateLegacySshTelemetry(): Promise<void> {
-  const records = (hostsStore.read() ?? []) as LegacyHostRecordWithTelemetry[];
-  const withLegacy = records.filter((record) => record.lastTelemetry);
-  if (withLegacy.length === 0) {
+export function touchSshHostConnectedAt(id: string): void {
+  const records = readAllHostRecords();
+  const index = records.findIndex((item) => item.id === id);
+  if (index === -1) {
     return;
   }
+  records[index] = {
+    ...records[index],
+    lastConnectedAt: new Date().toISOString(),
+  };
+  writeAllHostRecords(records);
+}
 
-  await sshTelemetryStore.mutate((current) => {
-    const next = current ?? {};
-    for (const record of withLegacy) {
-      if (!(record.id in next)) {
-        next[record.id] = record.lastTelemetry!;
-      }
-    }
-    return next;
-  });
+export function saveSshHostTelemetry(id: string, telemetry: SshHostTelemetry): void {
+  const records = readAllHostRecords();
+  const index = records.findIndex((item) => item.id === id);
+  if (index === -1) {
+    return;
+  }
+  records[index] = {
+    ...records[index],
+    lastTelemetry: telemetry,
+    lastConnectedAt: telemetry.collectedAt,
+  };
+  writeAllHostRecords(records);
+}
 
-  await hostsStore.mutate((list) =>
-    (list ?? []).map((item) => {
-      const { lastTelemetry: _legacy, ...rest } = item as LegacyHostRecordWithTelemetry;
-      return rest;
-    }),
-  );
+export function deleteSshHost(id: string): boolean {
+  const records = readAllHostRecords();
+  const next = records.filter((item) => item.id !== id);
+  if (next.length === records.length) {
+    return false;
+  }
+  writeAllHostRecords(next);
+  return true;
 }

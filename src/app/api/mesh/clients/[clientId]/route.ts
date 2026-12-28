@@ -67,7 +67,7 @@ export async function DELETE(_request: Request, context: RouteContext) {
   }
 
   const { clientId } = await context.params;
-  const state = await deleteMeshClient(clientId);
+  const state = deleteMeshClient(clientId);
 
   return NextResponse.json({
     ok: true,

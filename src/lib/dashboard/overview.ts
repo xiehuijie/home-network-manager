@@ -5,7 +5,6 @@ import { queryTrafficStats } from "../services/traffic-db";
 import { hostSoftwareService } from "../software/service";
 import { sshHostMonitor } from "../ssh/monitor";
 import { listSshHostRecords, toPublicHost } from "../ssh/store";
-import { getHostTelemetry } from "../ssh/telemetry-store";
 import type { SshHostPublic } from "../ssh/types";
 
 export type DashboardNodeSummary = {
@@ -177,7 +176,7 @@ export function buildDashboardOverview(): DashboardOverview {
     const rt = runtimeStatuses[rec.id];
     const status = rt?.status ?? "unknown";
     if (status === "online") onlineCount += 1;
-    const t = rt?.telemetry ?? getHostTelemetry(rec.id);
+    const t = rt?.telemetry ?? rec.lastTelemetry;
 
     const memoryPercent =
       t?.memoryTotalMb && t.memoryUsedMb !== undefined && t.memoryTotalMb > 0

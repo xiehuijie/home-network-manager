@@ -1,9 +1,18 @@
 import { NextResponse } from "next/server";
 
+import { pruneOrphanedMeshHosts } from "@/lib/mesh/store";
+import { pruneOrphanedProxyHosts } from "@/lib/proxy/store";
+import { pruneOrphanedServiceHosts } from "@/lib/services/store";
 import { getServerSession } from "@/lib/session";
+import { syncDockerDaemonProxyOnHost } from "@/lib/software/adapters/debian/software/docker";
 import { sshHostMonitor } from "@/lib/ssh/monitor";
 import { sshSessionManager } from "@/lib/ssh/session-manager";
-import { deleteSshHost, getSshHostPublic, updateSshHost } from "@/lib/ssh/store";
+import {
+  deleteSshHost,
+  getSshHostPublic,
+  listSshHostRecords,
+  updateSshHost,
+} from "@/lib/ssh/store";
 import type { SshAuthType, SshFingerprintPolicy } from "@/lib/ssh/types";
 
 export const runtime = "nodejs";
@@ -72,13 +81,35 @@ export async function PATCH(request: Request, context: RouteContext) {
     patch.tags = body.tags.filter((item): item is string => typeof item === "string");
   }
   if (typeof body.description === "string") patch.description = body.description;
+  if (body.proxy !== undefined) {
+    if (body.proxy === null) {
+      patch.proxy = null;
+    } else if (typeof body.proxy === "object") {
+      const p = body.proxy as Record<string, unknown>;
+      patch.proxy = {
+        enabled: Boolean(p.enabled),
+        url: typeof p.url === "string" ? p.url : "",
+        noProxy: typeof p.noProxy === "string" ? p.noProxy : undefined,
+      };
+    }
+  }
 
-  const updated = await updateSshHost(id, patch);
+  let updated;
+  try {
+    updated = updateSshHost(id, patch);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "主机配置参数无效。";
+    return NextResponse.json({ ok: false, error: message }, { status: 400 });
+  }
   if (!updated) {
     return NextResponse.json({ ok: false, error: "未找到该主机配置。" }, { status: 404 });
   }
 
   sshHostMonitor.handleHostConfigChanged(id);
+
+  if (body.proxy !== undefined) {
+    void syncDockerDaemonProxyOnHost(id);
+  }
 
   return NextResponse.json({ ok: true, host: updated });
 }
@@ -93,10 +124,16 @@ export async function DELETE(_request: Request, context: RouteContext) {
   sshSessionManager.closeSessionsByHost(id);
   sshHostMonitor.handleHostDeleted(id);
 
-  const deleted = await deleteSshHost(id);
+  const deleted = deleteSshHost(id);
   if (!deleted) {
     return NextResponse.json({ ok: false, error: "未找到该主机配置。" }, { status: 404 });
   }
+
+  // 同步清理组网、透明代理与服务管理工作区中对该已删除主机的引用
+  const validHostIds = new Set(listSshHostRecords().map((h) => h.id));
+  pruneOrphanedMeshHosts(validHostIds);
+  pruneOrphanedProxyHosts(validHostIds);
+  pruneOrphanedServiceHosts(validHostIds);
 
   return NextResponse.json({ ok: true });
 }

@@ -60,10 +60,10 @@ export function HostFormModal({ open, initialHost, onClose, onSaved }: HostFormM
     setPort(String(initialHost?.port ?? 22));
     setUsername(initialHost?.username ?? "root");
     setAuthType(initialHost?.authType ?? "password");
-    setPassword("");
+    setPassword(initialHost?.password ?? "");
     setPrivateKey(initialHost?.privateKey ?? "");
     setKeyFileName(null);
-    setPassphrase("");
+    setPassphrase(initialHost?.passphrase ?? "");
     setFingerprintPolicy(initialHost?.fingerprintPolicy ?? "strict");
     setTrustedFingerprint(initialHost?.trustedFingerprint ?? "");
     setTagsText(initialHost?.tags.join(", ") ?? "");
@@ -118,16 +118,10 @@ export function HostFormModal({ open, initialHost, onClose, onSaved }: HostFormM
     };
 
     if (authType === "password") {
-      if (password.length > 0) {
-        payload.password = password;
-      }
+      payload.password = password;
     } else {
-      if (privateKey.length > 0) {
-        payload.privateKey = privateKey;
-      }
-      if (passphrase.length > 0) {
-        payload.passphrase = passphrase;
-      }
+      payload.privateKey = privateKey;
+      payload.passphrase = passphrase;
     }
 
     return { parsedPort, payload };
@@ -314,7 +308,7 @@ export function HostFormModal({ open, initialHost, onClose, onSaved }: HostFormM
           </div>
         </div>
 
-        <div className="flex min-w-0 flex-col gap-2.5 rounded-2xl bg-black/[0.03] p-3 dark:bg-white/[0.04]">
+        <div className="flex min-w-0 flex-col gap-2.5 rounded-2xl border border-slate-900/10 bg-white/55 p-3 dark:border-white/10 dark:bg-white/[0.04]">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-xs font-medium opacity-80">身份认证方式</span>
             <GlassTabs
@@ -331,18 +325,13 @@ export function HostFormModal({ open, initialHost, onClose, onSaved }: HostFormM
 
           {authType === "password" ? (
             <label className="flex min-w-0 flex-col gap-1.5">
-              <span className="text-xs font-medium opacity-75">
-                SSH 登录密码 {isEdit && initialHost.hasPassword ? "（留空则保持原密码不变）" : "*"}
-              </span>
+              <span className="text-xs font-medium opacity-75">SSH 登录密码 *</span>
               <GlassInput
-                type="password"
-                className="w-full min-w-0"
-                placeholder={
-                  isEdit && initialHost.hasPassword ? "••••••••（已配置）" : "输入 SSH 密码"
-                }
+                className="w-full min-w-0 font-mono"
+                placeholder="输入 SSH 密码"
                 value={password}
                 onValueChange={setPassword}
-                required={!isEdit || !initialHost.hasPassword}
+                required
               />
             </label>
           ) : (
@@ -417,13 +406,8 @@ export function HostFormModal({ open, initialHost, onClose, onSaved }: HostFormM
               <label className="flex min-w-0 flex-col gap-1.5">
                 <span className="text-xs font-medium opacity-75">私钥口令 Passphrase（可选）</span>
                 <GlassInput
-                  type="password"
-                  className="w-full min-w-0"
-                  placeholder={
-                    isEdit && initialHost.hasPassphrase
-                      ? "••••••••（已配置）"
-                      : "若私钥无口令可留空"
-                  }
+                  className="w-full min-w-0 font-mono"
+                  placeholder="若私钥无口令可留空"
                   value={passphrase}
                   onValueChange={setPassphrase}
                 />
@@ -432,7 +416,7 @@ export function HostFormModal({ open, initialHost, onClose, onSaved }: HostFormM
           )}
         </div>
 
-        <div className="flex min-w-0 flex-col gap-2.5 rounded-2xl bg-black/[0.03] p-3 dark:bg-white/[0.04]">
+        <div className="flex min-w-0 flex-col gap-2.5 rounded-2xl border border-slate-900/10 bg-white/55 p-3 dark:border-white/10 dark:bg-white/[0.04]">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="min-w-0">
               <span className="text-xs font-medium opacity-80">连接测试与可信指纹</span>
