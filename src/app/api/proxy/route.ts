@@ -36,10 +36,10 @@ export async function PUT(request: Request) {
   let state = readTransparentProxyWorkspace();
   if (Array.isArray(body.targetHostIds)) {
     const ids = body.targetHostIds.filter((x): x is string => typeof x === "string");
-    state = setProxyTargetHosts(ids);
+    state = await setProxyTargetHosts(ids);
   }
   if (body.config && typeof body.config === "object") {
-    state = updateProxyGlobalConfig(body.config as Partial<ProxyGlobalConfig>);
+    state = await updateProxyGlobalConfig(body.config as Partial<ProxyGlobalConfig>);
   }
 
   return NextResponse.json(buildProxyApiPayload(state));

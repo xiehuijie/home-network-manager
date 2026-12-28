@@ -28,7 +28,7 @@ export async function POST(request: Request) {
         ? body.domains.split(/[,\s]+/)
         : [];
 
-    const { state, proxy } = upsertProxyService({
+    const { state, proxy } = await upsertProxyService({
       id: typeof body.id === "string" ? body.id : undefined,
       name: typeof body.name === "string" ? body.name : "",
       enabled: typeof body.enabled === "boolean" ? body.enabled : undefined,
@@ -70,6 +70,6 @@ export async function DELETE(request: Request) {
     return NextResponse.json({ ok: false, error: "缺少服务 ID。" }, { status: 400 });
   }
 
-  const state = deleteProxyService(id);
+  const state = await deleteProxyService(id);
   return NextResponse.json(buildServicesApiPayload(state));
 }

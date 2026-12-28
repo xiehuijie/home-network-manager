@@ -48,16 +48,16 @@ describe("WireGuard mesh module", () => {
     expect(Buffer.from(generateWireGuardPresharedKey(), "base64")).toHaveLength(32);
   });
 
-  it("computes IPv4 network CIDRs and builds transparent bridge configs for nodes and roaming clients", () => {
+  it("computes IPv4 network CIDRs and builds transparent bridge configs for nodes and roaming clients", async () => {
     expect(computeIpv4NetworkCidr("192.168.10.10/24")).toBe("192.168.10.0/24");
     expect(computeIpv4NetworkCidr("192.168.100.10/24")).toBe("192.168.100.0/24");
 
     // 同步两个节点并配置杭州（Hub）和长兴
-    const synced = syncSelectedMeshNodes(["host-hz", "host-cx"]);
+    const synced = await syncSelectedMeshNodes(["host-hz", "host-cx"]);
     expect(synced.nodes).toHaveLength(2);
     expect(synced.nodes[0].isHub).toBe(true);
 
-    const saved = saveMeshGlobalAndNodes({
+    const saved = await saveMeshGlobalAndNodes({
       global: {
         interfaceName: "wg0",
         meshCidr: "10.10.0.0/24",
@@ -93,7 +93,7 @@ describe("WireGuard mesh module", () => {
       ],
     });
 
-    const { state, client } = upsertMeshClient({
+    const { state, client } = await upsertMeshClient({
       name: "iPhone",
       routeMode: "lan",
       usePresharedKey: true,

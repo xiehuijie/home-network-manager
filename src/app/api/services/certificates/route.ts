@@ -47,7 +47,7 @@ export async function POST(request: Request) {
       if (!id) {
         return NextResponse.json({ ok: false, error: "缺少证书 ID。" }, { status: 400 });
       }
-      const nextState = startAcmeCertificateIssuance(id);
+      const nextState = await startAcmeCertificateIssuance(id);
       return NextResponse.json(buildServicesApiPayload(nextState));
     }
 
@@ -85,7 +85,7 @@ export async function POST(request: Request) {
       }
     }
 
-    const { state, cert } = upsertCertificateRecord({
+    const { state, cert } = await upsertCertificateRecord({
       id: typeof body.id === "string" ? body.id : undefined,
       name: typeof body.name === "string" ? body.name : "",
       domains: rawDomains,
@@ -122,6 +122,6 @@ export async function DELETE(request: Request) {
     return NextResponse.json({ ok: false, error: "缺少证书 ID。" }, { status: 400 });
   }
 
-  const state = deleteCertificateRecord(id);
+  const state = await deleteCertificateRecord(id);
   return NextResponse.json(buildServicesApiPayload(state));
 }

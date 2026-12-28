@@ -21,7 +21,7 @@ export async function POST(request: Request) {
   }
 
   try {
-    const state = upsertProxySubscription({
+    const state = await upsertProxySubscription({
       id: typeof body.id === "string" ? body.id : undefined,
       name: typeof body.name === "string" ? body.name : "",
       url: typeof body.url === "string" ? body.url : "",
@@ -52,6 +52,6 @@ export async function DELETE(request: Request) {
   if (!id) {
     return NextResponse.json({ ok: false, error: "缺少订阅 ID。" }, { status: 400 });
   }
-  const state = deleteProxySubscription(id);
+  const state = await deleteProxySubscription(id);
   return NextResponse.json(buildProxyApiPayload(state));
 }

@@ -29,8 +29,8 @@ describe("dashboard / overview aggregator", () => {
     rmSync(tempDir, { recursive: true, force: true });
   });
 
-  it("aggregates nodes, mesh, services, 24h traffic, and transparent proxy cleanly", () => {
-    upsertProxyService({
+  it("aggregates nodes, mesh, services, 24h traffic, and transparent proxy cleanly", async () => {
+    await upsertProxyService({
       name: "NAS",
       domains: ["nas.home.local"],
       listenPort: 443,
@@ -40,7 +40,7 @@ describe("dashboard / overview aggregator", () => {
       sslEnabled: true,
     });
 
-    upsertProxySubscription({
+    await upsertProxySubscription({
       name: "主力订阅",
       url: "https://example.com/sub.yaml",
     });

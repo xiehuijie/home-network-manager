@@ -22,7 +22,7 @@ export async function POST(request: Request) {
   }
 
   try {
-    const { state, client } = upsertMeshClient({
+    const { state, client } = await upsertMeshClient({
       id: typeof body.id === "string" ? body.id : undefined,
       name: typeof body.name === "string" ? body.name : "",
       enabled: typeof body.enabled === "boolean" ? body.enabled : undefined,

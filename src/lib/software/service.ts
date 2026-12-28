@@ -1,6 +1,3 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
-
 import {
   createSshExecutionContext,
   detectHostSystemAdapters,
@@ -8,6 +5,18 @@ import {
   isValidSystemAdapterId,
   listSystemAdapterMetas,
 } from "./registry";
+import { createJsonStore, type JsonStore } from "../storage/json-store";
+import {
+  fArray,
+  fBoolean,
+  fEnum,
+  fOptional,
+  fRecord,
+  fString,
+  looseObject,
+  withFallback,
+  type Field,
+} from "../storage/schema";
 import type {
   HostExecutionContext,
   HostSoftwareState,
@@ -22,39 +31,73 @@ import type {
 
 type PersistedHostSoftwareState = Omit<HostSoftwareState, "refreshing">;
 
-function getDataDir(): string {
-  const custom = process.env.DATA_DIR?.trim();
-  return custom ? resolve(custom) : resolve(process.cwd(), "data");
-}
+const ADAPTER_IDS = [
+  "debian",
+  "openwrt",
+  "alpine",
+  "rhel",
+] as const satisfies readonly SystemAdapterId[];
 
-function getStateFilePath(): string {
-  return join(getDataDir(), "host-software-state.json");
-}
+const snapshotField: Field<SoftwareStatusSnapshot> = looseObject({
+  id: fString({ nonEmpty: true }),
+  name: withFallback(fOptional(fString()), () => ""),
+  description: withFallback(fOptional(fString()), () => ""),
+  category: withFallback(
+    fOptional(fEnum(["web", "network", "security", "utility"] as const)),
+    () => "utility" as const,
+  ),
+  installMethod: withFallback(
+    fOptional(fEnum(["apt", "binary", "script"] as const)),
+    () => "apt" as const,
+  ),
+  homepage: fOptional(fString()),
+  installed: withFallback(fOptional(fBoolean()), () => false),
+  inspected: withFallback(fOptional(fBoolean()), () => false),
+  installedVersion: fOptional(fString()),
+  latestVersion: fOptional(fString()),
+  upgradable: withFallback(fOptional(fBoolean()), () => false),
+  service: looseObject({}) as unknown as Field<SoftwareStatusSnapshot["service"]>,
+  checkedAt: fOptional(fString()),
+  error: fOptional(fString()),
+});
+
+const upgradablePackageField: Field<SystemUpgradablePackage> = looseObject({
+  name: fString(),
+  currentVersion: withFallback(fOptional(fString()), () => ""),
+  newVersion: withFallback(fOptional(fString()), () => ""),
+  arch: fOptional(fString()),
+  repo: fOptional(fString()),
+});
+
+const verificationField: Field<SystemAdapterVerification> = looseObject({
+  ok: fBoolean(),
+  adapterId: fEnum(ADAPTER_IDS),
+  osName: fOptional(fString()),
+  arch: fOptional(fString()),
+  canElevate: withFallback(fOptional(fBoolean()), () => false),
+  message: withFallback(fOptional(fString()), () => ""),
+  verifiedAt: fString(),
+});
+
+const persistedStateField: Field<PersistedHostSoftwareState> = looseObject({
+  hostId: fString({ nonEmpty: true }),
+  adapterId: fOptional(fEnum(ADAPTER_IDS)),
+  verified: withFallback(fOptional(fBoolean()), () => false),
+  verification: fOptional(verificationField),
+  lastRefreshedAt: fOptional(fString()),
+  lastError: fOptional(fString()),
+  software: withFallback(fOptional(fArray(snapshotField)), () => []),
+  systemUpgradable: withFallback(fOptional(fArray(upgradablePackageField)), () => []),
+  updatedAt: fString(),
+});
+
+const softwareStateStore: JsonStore<Record<string, PersistedHostSoftwareState>> = createJsonStore(
+  "host-software-state.json",
+  fRecord(persistedStateField),
+);
 
 function readAllPersistedStates(): Record<string, PersistedHostSoftwareState> {
-  const filePath = getStateFilePath();
-  if (!existsSync(filePath)) {
-    return {};
-  }
-  try {
-    const raw = readFileSync(filePath, "utf8");
-    const parsed = JSON.parse(raw) as unknown;
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      return parsed as Record<string, PersistedHostSoftwareState>;
-    }
-    return {};
-  } catch {
-    return {};
-  }
-}
-
-function writeAllPersistedStates(map: Record<string, PersistedHostSoftwareState>): void {
-  const dir = getDataDir();
-  mkdirSync(dir, { recursive: true });
-  const filePath = getStateFilePath();
-  const tempPath = `${filePath}.tmp`;
-  writeFileSync(tempPath, JSON.stringify(map, null, 2), "utf8");
-  renameSync(tempPath, filePath);
+  return softwareStateStore.read() ?? {};
 }
 
 /**
@@ -130,16 +173,19 @@ export class HostSoftwareService {
     };
   }
 
-  private saveHostState(state: PersistedHostSoftwareState): void {
-    const all = readAllPersistedStates();
-    all[state.hostId] = state;
-    writeAllPersistedStates(all);
+  private saveHostState(state: PersistedHostSoftwareState): Promise<void> {
+    return softwareStateStore
+      .mutate((all) => {
+        const next = all ?? {};
+        return { ...next, [state.hostId]: state };
+      })
+      .then(() => undefined);
   }
 
   /**
    * 切换主机绑定的系统级适配器（仅变更配置，重置校验状态与旧缓存）。
    */
-  selectAdapter(hostId: string, adapterId: SystemAdapterId): HostSoftwareState {
+  async selectAdapter(hostId: string, adapterId: SystemAdapterId): Promise<HostSoftwareState> {
     if (!isValidSystemAdapterId(adapterId)) {
       throw new Error(`不支持的系统管理适配器：${String(adapterId)}`);
     }
@@ -161,7 +207,7 @@ export class HostSoftwareService {
       updatedAt: now,
     };
 
-    this.saveHostState(next);
+    await this.saveHostState(next);
     return { ...next, refreshing: this.inFlightRefreshes.has(hostId) };
   }
 
@@ -208,7 +254,7 @@ export class HostSoftwareService {
       updatedAt: now,
     };
 
-    this.saveHostState(next);
+    await this.saveHostState(next);
     return {
       adapters: detection.adapters,
       recommended: detection.recommended,
@@ -283,7 +329,7 @@ export class HostSoftwareService {
           systemUpgradable: nextSystemUpgradable,
           updatedAt: now,
         };
-        this.saveHostState(persisted);
+        await this.saveHostState(persisted);
         return { ...persisted, refreshing: false };
       } catch (err) {
         const message = err instanceof Error ? err.message : "刷新主机软件状态失败。";
@@ -299,7 +345,7 @@ export class HostSoftwareService {
           systemUpgradable: latestPersisted.systemUpgradable,
           updatedAt: new Date().toISOString(),
         };
-        this.saveHostState(persisted);
+        await this.saveHostState(persisted);
         throw err;
       } finally {
         if (!options.softwareId) {

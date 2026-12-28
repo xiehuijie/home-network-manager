@@ -1,14 +1,28 @@
 import { createHash, createHmac, randomBytes, scrypt, timingSafeEqual } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 
 import { isWeakPassword } from "./weak-password";
+import { createJsonStore, getDataDir } from "./storage/json-store";
+import {
+  SchemaError,
+  fLiteral,
+  fNumber,
+  fOptional,
+  fString,
+  object,
+  withFallback,
+  type Field,
+} from "./storage/schema";
 
 export const AUTH_COOKIE_NAME = "hnc_session";
 /** 默认会话有效期：7 天（秒） */
 export const SESSION_DURATION_SECONDS = 60 * 60 * 24 * 7;
 export const MIN_ADMIN_PASSWORD_LENGTH = 8;
 export const MFA_BYPASS_FILE_NAME = "MFA_DISABLED";
+
+/** 数据目录解析已归共通存储层，这里转出以保持既有引用点可用。 */
+export { getDataDir };
 
 /**
  * scrypt 参数显式固定，不依赖 Node 默认值。
@@ -18,18 +32,19 @@ export const MFA_BYPASS_FILE_NAME = "MFA_DISABLED";
 const SCRYPT_PARAMS = { N: 1 << 14, r: 8, p: 1, maxmem: 32 * 1024 * 1024 } as const;
 const SCRYPT_SALT_BYTES = 16;
 const SCRYPT_KEY_BYTES = 64;
+
 /**
  * scrypt 的 Promise 包装。刻意不用 util.promisify：
  * vite-plus 的测试模块运行器会对 node:crypto 打桩，promisify 在那里拿不到。
  */
 function deriveScrypt(password: string, salt: string, keylen: number): Promise<Buffer> {
-  return new Promise((resolve, reject) => {
+  return new Promise((resolvePromise, reject) => {
     scrypt(password, salt, keylen, SCRYPT_PARAMS, (error, derived) => {
       if (error) {
         reject(error);
         return;
       }
-      resolve(Buffer.from(derived));
+      resolvePromise(Buffer.from(derived));
     });
   });
 }
@@ -69,7 +84,7 @@ export type TotpRecord = {
 
 type StoredAuthRecord = {
   /**
-   * 保持 1：字段全部可选，旧版本可读。
+   * 保持 1：新增字段全部可选，旧记录仍可读。
    * 若改成 2，回滚到旧镜像时会因 version 校验失败而把记录当作「未配置」，
    * 静默降级为仅认环境变量初始密码。
    */
@@ -92,96 +107,68 @@ export class AuthError extends Error {
   }
 }
 
-export function getDataDir(): string {
-  const custom = process.env.DATA_DIR?.trim();
-  return custom ? resolve(custom) : resolve(process.cwd(), "data");
-}
-
-function getAuthFilePath(): string {
-  return join(getDataDir(), "auth.json");
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function readTotpField(value: unknown): TotpRecord | undefined {
-  if (!isPlainObject(value)) {
-    return undefined;
-  }
-  const secret = value.secret;
-  const enabledAt = value.enabledAt;
-  if (typeof secret !== "string" || secret.length === 0 || typeof enabledAt !== "string") {
-    return undefined;
-  }
-  const lastTimeStep = value.lastTimeStep;
-  return {
-    secret,
-    enabledAt,
-    lastTimeStep:
-      typeof lastTimeStep === "number" && Number.isSafeInteger(lastTimeStep)
-        ? lastTimeStep
-        : undefined,
-  };
-}
-
-function readRecoveryCodesField(value: unknown): RecoveryCodeRecord[] | undefined {
-  if (!Array.isArray(value)) {
-    return undefined;
-  }
-  const codes: RecoveryCodeRecord[] = [];
-  for (const entry of value) {
-    if (!isPlainObject(entry) || typeof entry.hmac !== "string" || entry.hmac.length === 0) {
-      continue;
-    }
-    codes.push({
-      hmac: entry.hmac,
-      usedAt: typeof entry.usedAt === "string" ? entry.usedAt : null,
-    });
-  }
-  return codes;
-}
-
-function readStoredAuthRecord(): StoredAuthRecord | null {
-  const filePath = getAuthFilePath();
-  if (!existsSync(filePath)) {
-    return null;
-  }
-
-  try {
-    const raw = readFileSync(filePath, "utf8");
-    const parsed = JSON.parse(raw) as Record<string, unknown>;
-    if (
-      parsed.version !== 1 ||
-      typeof parsed.passwordHash !== "string" ||
-      !parsed.passwordHash.startsWith("scrypt$") ||
-      typeof parsed.sessionVersion !== "string" ||
-      parsed.sessionVersion.length === 0
-    ) {
+/** usedAt 以 null 表示未消耗；共通 DSL 没有可空串字段，这里补一个并复用 SchemaError。 */
+const fStringOrNull = (): Field<string | null> => ({
+  parse: (raw) => {
+    if (raw === null || raw === undefined) {
       return null;
     }
+    if (typeof raw !== "string") {
+      throw new SchemaError("expected string or null");
+    }
+    return raw;
+  },
+});
 
-    return {
-      version: 1,
-      passwordHash: parsed.passwordHash,
-      sessionVersion: parsed.sessionVersion,
-      updatedAt:
-        typeof parsed.updatedAt === "string" ? parsed.updatedAt : new Date(0).toISOString(),
-      totp: readTotpField(parsed.totp),
-      recoveryCodes: readRecoveryCodesField(parsed.recoveryCodes),
-    };
-  } catch {
-    return null;
-  }
+const totpRecordField = object({
+  // 只接受规范化的无填充 base32；otplib 13 还要求解出 >=16 字节
+  secret: fString({ pattern: /^[A-Z2-7]{16,128}$/ }),
+  enabledAt: fString({ nonEmpty: true }),
+  lastTimeStep: fOptional(fNumber({ int: true, min: 0 })),
+});
+
+const recoveryCodeField = object({
+  hmac: fString({ pattern: /^[0-9a-f]{64}$/ }),
+  usedAt: withFallback(fStringOrNull(), () => null),
+});
+
+/** 可选数组：缺失/null 视为未启用；逐项里非法的直接丢弃而非整体失败。 */
+const fOptionalCodeArray = (): Field<RecoveryCodeRecord[] | undefined> => ({
+  parse: (raw) => {
+    if (raw === undefined || raw === null) {
+      return undefined;
+    }
+    if (!Array.isArray(raw)) {
+      throw new SchemaError("expected array");
+    }
+    return raw
+      .filter((entry) => typeof entry === "object" && entry !== null)
+      .map((entry) => recoveryCodeField.parse(entry));
+  },
+});
+
+/**
+ * 读走共通层的同步读（Server Component 与 proxy 每请求验签都需同步），
+ * 写进进程内文件锁并用唯一临时名原子替换 —— 恢复码「命中即消耗」的读改写因此在锁内完成，
+ * 两个并发登录不会再互相覆盖已消耗状态。
+ */
+const authRecordField = object({
+  version: fLiteral<1>(1),
+  passwordHash: fString({ pattern: /^scrypt\$[0-9a-f]+\$[0-9a-f]+$/ }),
+  sessionVersion: fString({ nonEmpty: true }),
+  updatedAt: withFallback(fOptional(fString()), () => new Date(0).toISOString()),
+  totp: fOptional(totpRecordField),
+  recoveryCodes: fOptionalCodeArray(),
+});
+
+const authStore = createJsonStore<StoredAuthRecord>("auth.json", authRecordField);
+
+function readStoredAuthRecord(): StoredAuthRecord | null {
+  return authStore.read();
 }
 
-function writeStoredAuthRecord(record: StoredAuthRecord): void {
-  const dir = getDataDir();
-  mkdirSync(dir, { recursive: true });
-  const filePath = getAuthFilePath();
-  const tempPath = `${filePath}.tmp`;
-  writeFileSync(tempPath, JSON.stringify(record, null, 2), "utf8");
-  renameSync(tempPath, filePath);
+async function writeStoredAuthRecord(record: StoredAuthRecord): Promise<void> {
+  await authStore.write(record);
 }
 
 /** 供设置页等外部模块安全地读取当前记录快照（不含写入能力）。 */
@@ -255,7 +242,7 @@ async function getEnvPasswordVerifier(initialPassword: string): Promise<EnvPassw
     envVerifierPending = (async () => {
       const salt = randomBytes(SCRYPT_SALT_BYTES).toString("hex");
       const derived = await deriveScrypt(initialPassword, salt, SCRYPT_KEY_BYTES);
-      const verifier = { salt, derived: Buffer.from(derived) };
+      const verifier = { salt, derived };
       envVerifier = { fingerprint, verifier };
       return verifier;
     })();
@@ -431,12 +418,12 @@ export async function verifyAdminPassword(inputPassword: string): Promise<boolea
 /**
  * 轮换会话版本：所有已签发的会话立即失效（含被窃取的旧 Cookie）。
  */
-export function rotateSessionVersion(): boolean {
+export async function rotateSessionVersion(): Promise<boolean> {
   const stored = readStoredAuthRecord();
   if (!stored) {
     return false;
   }
-  writeStoredAuthRecord({ ...stored, sessionVersion: randomBytes(16).toString("hex") });
+  await writeStoredAuthRecord({ ...stored, sessionVersion: randomBytes(16).toString("hex") });
   return true;
 }
 
@@ -486,7 +473,7 @@ export async function updateAdminPassword(
     totp: previous?.totp,
     recoveryCodes: previous?.recoveryCodes,
   };
-  writeStoredAuthRecord(record);
+  await writeStoredAuthRecord(record);
 
   return {
     source: "custom",
@@ -529,35 +516,44 @@ export async function enableMfa(
   confirmCode: string,
   recoveryCodes: string[],
 ): Promise<{ recoveryCodes: string[] }> {
-  const stored = readStoredAuthRecord();
-  if (!stored) {
-    throw new AuthError("请先完成管理员密码修改，再启用两步验证。", 409);
+  const { normalizeTotpSecret, verifyTotpCode, hashRecoveryCode } = await import("./security/totp");
+  const normalizedSecret = normalizeTotpSecret(secret);
+  if (!normalizedSecret) {
+    throw new AuthError("验证器密钥无效，请重新生成二维码。", 400);
   }
 
-  const { verifyTotpCode } = await import("./security/totp");
-  const verification = await verifyTotpCode(secret, confirmCode);
+  const verification = await verifyTotpCode(normalizedSecret, confirmCode);
   if (!verification.ok) {
     throw new AuthError("验证码不正确或已过期，请重试。", 401);
   }
 
   const key = getRecoveryHmacKey();
   if (!key) {
-    throw new AuthError("无法派生恢复码密钥，请检查密码配置。", 500);
+    throw new AuthError("无法派生恢复码密钥，请先完成密码修改。", 503);
   }
 
   const nowIso = new Date().toISOString();
-  const { hashRecoveryCode } = await import("./security/totp");
-  const hashed = recoveryCodes
+  const hashed: RecoveryCodeRecord[] = recoveryCodes
     .map((code) => hashRecoveryCode(code, key))
     .filter((entry): entry is string => entry !== null)
     .map((hmac) => ({ hmac, usedAt: null }));
 
-  writeStoredAuthRecord({
-    ...stored,
-    sessionVersion: randomBytes(16).toString("hex"),
-    updatedAt: nowIso,
-    totp: { secret, enabledAt: nowIso, lastTimeStep: verification.timeStep },
-    recoveryCodes: hashed,
+  // 在锁内基于最新记录写入，避免与并发的恢复码消耗互相覆盖
+  await authStore.mutate((current) => {
+    if (!current) {
+      throw new AuthError("认证记录不存在，请重新登录。", 409);
+    }
+    return {
+      ...current,
+      sessionVersion: randomBytes(16).toString("hex"),
+      updatedAt: nowIso,
+      totp: {
+        secret: normalizedSecret,
+        enabledAt: nowIso,
+        lastTimeStep: verification.timeStep,
+      },
+      recoveryCodes: hashed,
+    };
   });
 
   return { recoveryCodes };
@@ -594,7 +590,7 @@ export async function disableMfa(input: DisableMfaInput): Promise<void> {
     }
   }
 
-  writeStoredAuthRecord({
+  await writeStoredAuthRecord({
     ...stored,
     sessionVersion: randomBytes(16).toString("hex"),
     updatedAt: new Date().toISOString(),
@@ -616,8 +612,8 @@ export type MfaVerifyResult = {
 };
 
 /**
- * 校验已启用 2FA 的记录：动态码走一次性语义（afterTimeStep），恢复码用后标记消耗。
- * 恢复码命中时若不落盘标记，则可无限复用。
+ * 校验已启用 2FA 的记录：动态码走一次性语义（afterTimeStep），恢复码用后在锁内标记消耗。
+ * 不落盘标记的话，同一条恢复码可以无限重放。
  */
 export async function verifyStoredMfaCode(input: MfaVerifyInput): Promise<MfaVerifyResult> {
   const stored = readStoredAuthRecord();
@@ -625,16 +621,21 @@ export async function verifyStoredMfaCode(input: MfaVerifyInput): Promise<MfaVer
     return { ok: false };
   }
 
-  const { verifyTotpCode } = await import("./security/totp");
-  const totpResult = await verifyTotpCode(
+  const totpModule = await import("./security/totp");
+  const totpResult = await totpModule.verifyTotpCode(
     stored.totp.secret,
     input.code ?? "",
     stored.totp.lastTimeStep,
   );
   if (totpResult.ok) {
-    writeStoredAuthRecord({
-      ...stored,
-      totp: { ...stored.totp, lastTimeStep: totpResult.timeStep ?? stored.totp.lastTimeStep },
+    await authStore.mutate((current) => {
+      if (!current?.totp) {
+        throw new AuthError("认证记录已变更，请重试。", 409);
+      }
+      return {
+        ...current,
+        totp: { ...current.totp, lastTimeStep: totpResult.timeStep ?? current.totp.lastTimeStep },
+      };
     });
     return { ok: true, via: "totp" };
   }
@@ -649,39 +650,60 @@ export async function verifyStoredMfaCode(input: MfaVerifyInput): Promise<MfaVer
   if (!key || codes.length === 0) {
     return { ok: false };
   }
+  const hmacKey = key;
 
   // 只在「未消耗」的条目里匹配：否则用后仍会命中，等于恢复码可无限重放
-  const { matchRecoveryCode } = await import("./security/totp");
-  const candidates: { index: number; hmac: string }[] = [];
-  for (let index = 0; index < codes.length; index += 1) {
-    if (codes[index].usedAt === null) {
-      candidates.push({ index, hmac: codes[index].hmac });
+  const unusedSlots = (list: RecoveryCodeRecord[]): { index: number; hmac: string }[] =>
+    list.reduce<{ index: number; hmac: string }[]>(
+      (acc, entry, index) => (entry.usedAt === null ? [...acc, { index, hmac: entry.hmac }] : acc),
+      [],
+    );
+  const findSlot = (slots: { index: number; hmac: string }[]) =>
+    slots.length === 0
+      ? -1
+      : totpModule.matchRecoveryCode(
+          recoveryCode,
+          slots.map((slot) => ({ hmac: slot.hmac })),
+          hmacKey,
+        );
+
+  if (input.consumeRecovery === false) {
+    // 关闭 2FA 前的预览式校验：只看当前快照，不落盘
+    const slots = unusedSlots(codes);
+    if (findSlot(slots) < 0) {
+      return { ok: false };
     }
-  }
-  if (candidates.length === 0) {
-    return { ok: false };
+    return { ok: true, via: "recovery", recoveryRemaining: slots.length - 1 };
   }
 
-  const hit = matchRecoveryCode(
-    recoveryCode,
-    candidates.map((entry) => ({ hmac: entry.hmac })),
-    key,
-  );
-  if (hit < 0) {
-    return { ok: false };
-  }
-  const matchedIndex = candidates[hit].index;
+  // 消耗式校验：匹配与标记必须落在同一个临界区内。
+  // 判定若留在锁外，并发请求会同时读到「未消耗」并全部登录成功 —— 一张恢复码会变成多张门票。
+  let consumed = false;
+  const updated = await authStore.mutate((current) => {
+    if (!current) {
+      throw new AuthError("认证记录已变更，请重试。", 409);
+    }
+    const latest = [...(current.recoveryCodes ?? [])];
+    const slots = unusedSlots(latest);
+    const hit = findSlot(slots);
+    if (hit < 0) {
+      return current;
+    }
+    const target = slots[hit].index;
+    latest[target] = { ...latest[target], usedAt: new Date().toISOString() };
+    consumed = true;
+    return { ...current, recoveryCodes: latest };
+  });
 
-  const nextCodes = [...codes];
-  if (input.consumeRecovery !== false) {
-    nextCodes[matchedIndex] = { ...nextCodes[matchedIndex], usedAt: new Date().toISOString() };
-    writeStoredAuthRecord({ ...stored, recoveryCodes: nextCodes });
+  if (!consumed) {
+    return { ok: false };
   }
 
   return {
     ok: true,
     via: "recovery",
-    recoveryRemaining: nextCodes.filter((entry) => entry.usedAt === null).length,
+    recoveryRemaining: (updated.recoveryCodes ?? []).filter((entry) => entry.usedAt === null)
+      .length,
   };
 }
 

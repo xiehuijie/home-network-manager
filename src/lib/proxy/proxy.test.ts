@@ -161,10 +161,10 @@ describe("proxy / store persistence", () => {
     rmSync(tempDir, { recursive: true, force: true });
   });
 
-  it("persists target hosts, config updates, and subscriptions", () => {
-    setProxyTargetHosts(["host-a", "host-b"]);
-    updateProxyGlobalConfig({ mode: "global", uiChoice: "metacubexd" });
-    const afterSub = upsertProxySubscription({
+  it("persists target hosts, config updates, and subscriptions", async () => {
+    await setProxyTargetHosts(["host-a", "host-b"]);
+    await updateProxyGlobalConfig({ mode: "global", uiChoice: "metacubexd" });
+    const afterSub = await upsertProxySubscription({
       name: "节点一",
       url: "https://example.com/sub",
     });
@@ -175,7 +175,7 @@ describe("proxy / store persistence", () => {
     expect(afterSub.subscriptions).toHaveLength(1);
 
     const subId = afterSub.subscriptions[0].id;
-    const afterDel = deleteProxySubscription(subId);
+    const afterDel = await deleteProxySubscription(subId);
     expect(afterDel.subscriptions).toHaveLength(0);
     expect(readTransparentProxyWorkspace().subscriptions).toHaveLength(0);
   });

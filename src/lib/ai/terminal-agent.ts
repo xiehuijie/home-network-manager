@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { jsonSchema, stepCountIs, streamText, tool, type ModelMessage } from "ai";
 
 import { sshSessionManager } from "@/lib/ssh/session-manager";
-import { getSshHostRecord } from "@/lib/ssh/store";
+import { getHostTelemetry } from "@/lib/ssh/telemetry-store";
 
 import { assessCommandRisk, type ApprovalPolicy, type CommandRiskLevel } from "./command-safety";
 import { buildLanguageModel } from "./provider-registry";
@@ -193,7 +193,6 @@ export async function runAiTerminalTurn(params: {
     throw new Error("关联的 SSH 终端会话未就绪或已关闭，请重新打开 AI 终端。");
   }
 
-  const hostRecord = getSshHostRecord(sessionInfo.hostId);
   const { settings, profile } = resolveActiveAiProfile(params.profileId);
   const model = buildLanguageModel(profile);
   const approvalPolicy: ApprovalPolicy = params.approvalPolicy ?? "strict";
@@ -212,8 +211,8 @@ export async function runAiTerminalTurn(params: {
     hostName: sessionInfo.hostName,
     hostAddress: sessionInfo.hostAddress,
     username: sessionInfo.username,
-    osVersion: hostRecord?.lastTelemetry?.osVersion,
-    kernel: hostRecord?.lastTelemetry?.kernel,
+    osVersion: getHostTelemetry(sessionInfo.hostId)?.osVersion,
+    kernel: getHostTelemetry(sessionInfo.hostId)?.kernel,
   });
 
   const modelMessages: ModelMessage[] = params.messages

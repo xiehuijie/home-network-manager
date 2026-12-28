@@ -163,7 +163,7 @@ export async function verifyProxyNodes(hostIds?: string[]): Promise<{
   );
 
   const capabilities = Object.fromEntries(entries);
-  const nextState = saveProxyNodeCapabilities(capabilities);
+  const nextState = await saveProxyNodeCapabilities(capabilities);
   return { state: nextState, capabilities };
 }
 
@@ -297,7 +297,7 @@ export async function deployTransparentProxyToNodes(
     }),
   );
 
-  saveProxyDeployResults(results);
+  await saveProxyDeployResults(results);
   onLog?.("\n[proxy] 正在复检目标节点 Mihomo 运行状态与面板连通性...\n");
   const verified = await verifyProxyNodes(targetIds);
   const okCount = results.filter((r) => r.ok).length;

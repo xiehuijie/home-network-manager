@@ -136,11 +136,11 @@ export function connectSshHost(
         observedFingerprint &&
         !allowUntrustedForProbe
       ) {
-        setSshHostTrustedFingerprint(record.id, observedFingerprint);
+        void setSshHostTrustedFingerprint(record.id, observedFingerprint).catch(() => undefined);
         observedStatus = "matched";
       }
 
-      touchSshHostConnectedAt(record.id);
+      void touchSshHostConnectedAt(record.id).catch(() => undefined);
       resolve({
         client,
         fingerprint: observedFingerprint,

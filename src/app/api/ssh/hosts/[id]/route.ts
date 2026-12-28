@@ -73,7 +73,7 @@ export async function PATCH(request: Request, context: RouteContext) {
   }
   if (typeof body.description === "string") patch.description = body.description;
 
-  const updated = updateSshHost(id, patch);
+  const updated = await updateSshHost(id, patch);
   if (!updated) {
     return NextResponse.json({ ok: false, error: "未找到该主机配置。" }, { status: 404 });
   }
@@ -93,7 +93,7 @@ export async function DELETE(_request: Request, context: RouteContext) {
   sshSessionManager.closeSessionsByHost(id);
   sshHostMonitor.handleHostDeleted(id);
 
-  const deleted = deleteSshHost(id);
+  const deleted = await deleteSshHost(id);
   if (!deleted) {
     return NextResponse.json({ ok: false, error: "未找到该主机配置。" }, { status: 404 });
   }

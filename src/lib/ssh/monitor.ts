@@ -1,7 +1,8 @@
 import type { Client, ClientChannel } from "ssh2";
 
 import { connectSshHost, execSshCommand } from "./client";
-import { getSshHostRecord, listSshHostRecords, saveSshHostTelemetry } from "./store";
+import { getSshHostRecord, listSshHostRecords } from "./store";
+import { saveSshHostTelemetry, getHostTelemetry } from "./telemetry-store";
 import type { SshHostRecord, SshHostRuntimeStatus, SshHostTelemetry } from "./types";
 
 /**
@@ -152,15 +153,15 @@ class SshHostMonitor {
         hostId: record.id,
         client: null,
         status: "offline",
-        telemetry: record.lastTelemetry,
+        telemetry: getHostTelemetry(record.id),
         inflight: null,
         connectPromise: null,
         activeExecs: 0,
         execWaiters: [],
       };
       this.entries.set(record.id, entry);
-    } else if (!entry.telemetry && record.lastTelemetry) {
-      entry.telemetry = record.lastTelemetry;
+    } else if (!entry.telemetry) {
+      entry.telemetry = getHostTelemetry(record.id);
     }
     return entry;
   }
@@ -287,7 +288,7 @@ class SshHostMonitor {
         // 若本次 exec 意外返回空输出，保留上一次有效历史快照，避免覆盖成空对象
         if (hasAnyMetric) {
           entry.telemetry = telemetry;
-          saveSshHostTelemetry(record.id, telemetry);
+          void saveSshHostTelemetry(record.id, telemetry).catch(() => undefined);
         }
         entry.lastCheckedAt = collectedAt;
       } catch (err) {

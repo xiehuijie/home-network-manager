@@ -236,7 +236,7 @@ describe("auth utilities", () => {
       .map((hmac) => ({ hmac, usedAt: null }));
     expect(digests).toHaveLength(3);
 
-    expect(rotateSessionVersion()).toBe(true);
+    expect(await rotateSessionVersion()).toBe(true);
     expect(verifySessionToken(createSessionToken())).not.toBeNull();
 
     // 轮换会话版本不得改变恢复码密钥，否则改密 / 开关 2FA 会静默作废全部恢复码
@@ -274,6 +274,32 @@ describe("auth utilities", () => {
     // 回归：曾几何时匹配不区分 usedAt，导致恢复码用一次之后仍可无限重放
     const replay = await verifyStoredMfaCode({ code: "000000", recoveryCode: code });
     expect(replay.ok).toBe(false);
+  });
+
+  it("does not let two concurrent requests spend the same recovery code", async () => {
+    await updateAdminPassword("test-master-password-2026", "new-strong-pass-2026");
+    const key = getRecoveryHmacKey();
+    const code = "11111-22222-33333-44444";
+    const record = JSON.parse(readFileSync(join(tempDir, "auth.json"), "utf8"));
+    record.totp = {
+      secret: "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+      enabledAt: new Date().toISOString(),
+    };
+    record.recoveryCodes = [{ hmac: hashRecoveryCode(code, key!), usedAt: null }];
+    writeFileSync(join(tempDir, "auth.json"), JSON.stringify(record), "utf8");
+
+    const results = await Promise.all([
+      verifyStoredMfaCode({ code: "000000", recoveryCode: code }),
+      verifyStoredMfaCode({ code: "000000", recoveryCode: code }),
+      verifyStoredMfaCode({ code: "000000", recoveryCode: code }),
+    ]);
+
+    // 校验必须在锁内完成，否则三个并发请求会同时通过「未消耗」判定造成双花
+    expect(results.filter((entry) => entry.ok)).toHaveLength(1);
+    const after = JSON.parse(readFileSync(join(tempDir, "auth.json"), "utf8"));
+    expect(
+      after.recoveryCodes.filter((entry: { usedAt: string | null }) => entry.usedAt).length,
+    ).toBe(1);
   });
 
   it("rejects expired or tampered tokens", () => {

@@ -1,20 +1,67 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
 
+import { createJsonStore, type JsonStore } from "../storage/json-store";
+import {
+  fArray,
+  fBoolean,
+  fEnum,
+  fNumber,
+  fOptional,
+  fString,
+  looseObject,
+  object,
+  withFallback,
+  type Field,
+} from "../storage/schema";
 import type { AiAssistantProfile, AiProviderKind, AiSettingsConfig } from "./types";
 
 const DEFAULT_GLOBAL_SYSTEM_PROMPT =
   "你是一名精通家庭网络架构、Linux/Debian/OpenWrt 运维、SSH 安全审计与容器化服务的资深网络工程师助手。请给出准确、简洁、可直接落地执行的中文建议。";
 
-function getDataDir(): string {
-  const custom = process.env.DATA_DIR?.trim();
-  return custom ? resolve(custom) : resolve(process.cwd(), "data");
-}
+const PROVIDER_KINDS = [
+  "openai",
+  "anthropic",
+  "google",
+  "deepseek",
+  "siliconflow",
+  "openrouter",
+  "ollama",
+  "openai-compatible",
+] as const satisfies readonly AiProviderKind[];
 
-function getAiSettingsPath(): string {
-  return join(getDataDir(), "ai-settings.json");
-}
+const profileField: Field<AiAssistantProfile> = looseObject({
+  id: fString({ nonEmpty: true }),
+  name: fString(),
+  provider: fEnum(PROVIDER_KINDS),
+  apiKey: fOptional(fString()),
+  baseUrl: fOptional(fString()),
+  model: fString(),
+  temperature: fOptional(fNumber({ min: 0, max: 2 })),
+  maxOutputTokens: fOptional(fNumber({ int: true, min: 1 })),
+  systemPrompt: fOptional(fString()),
+  enabled: withFallback(fOptional(fBoolean()), () => true),
+  createdAt: fString(),
+  updatedAt: fString(),
+});
+
+const defaultProfileIdField: Field<string | null> = {
+  parse: (raw) => (raw === null ? null : fString({ nonEmpty: true }).parse(raw)),
+};
+
+const settingsField: Field<AiSettingsConfig> = object({
+  enabled: withFallback(fOptional(fBoolean()), () => true),
+  defaultProfileId: withFallback(fOptional(defaultProfileIdField), () => null),
+  globalSystemPrompt: withFallback(
+    fOptional(fString({ nonEmpty: true })),
+    () => DEFAULT_GLOBAL_SYSTEM_PROMPT,
+  ),
+  profiles: withFallback(fOptional(fArray(profileField)), () => []),
+});
+
+const aiSettingsStore: JsonStore<AiSettingsConfig> = createJsonStore(
+  "ai-settings.json",
+  settingsField,
+);
 
 export function getDefaultAiSettings(): AiSettingsConfig {
   return {
@@ -26,53 +73,29 @@ export function getDefaultAiSettings(): AiSettingsConfig {
 }
 
 export function readAiSettings(): AiSettingsConfig {
-  const filePath = getAiSettingsPath();
-  if (!existsSync(filePath)) {
+  const stored = aiSettingsStore.read();
+  if (!stored) {
     return getDefaultAiSettings();
   }
-  try {
-    const raw = readFileSync(filePath, "utf8");
-    const parsed = JSON.parse(raw) as Partial<AiSettingsConfig>;
-    const profiles = Array.isArray(parsed.profiles) ? parsed.profiles : [];
-    const defaultProfileId =
-      typeof parsed.defaultProfileId === "string" &&
-      profiles.some((p) => p.id === parsed.defaultProfileId)
-        ? parsed.defaultProfileId
-        : (profiles[0]?.id ?? null);
-
-    return {
-      enabled: parsed.enabled ?? true,
-      defaultProfileId,
-      globalSystemPrompt:
-        typeof parsed.globalSystemPrompt === "string" && parsed.globalSystemPrompt.trim()
-          ? parsed.globalSystemPrompt
-          : DEFAULT_GLOBAL_SYSTEM_PROMPT,
-      profiles,
-    };
-  } catch {
-    return getDefaultAiSettings();
-  }
+  const profiles = stored.profiles;
+  const defaultProfileId =
+    typeof stored.defaultProfileId === "string" &&
+    profiles.some((p) => p.id === stored.defaultProfileId)
+      ? stored.defaultProfileId
+      : (profiles[0]?.id ?? null);
+  return { ...stored, defaultProfileId };
 }
 
-export function writeAiSettings(config: AiSettingsConfig): AiSettingsConfig {
-  const dir = getDataDir();
-  mkdirSync(dir, { recursive: true });
-  const filePath = getAiSettingsPath();
-  const tempPath = `${filePath}.tmp`;
-
+function normalizeForWrite(config: AiSettingsConfig): AiSettingsConfig {
   const validDefault =
     config.defaultProfileId && config.profiles.some((p) => p.id === config.defaultProfileId)
       ? config.defaultProfileId
       : (config.profiles.find((p) => p.enabled)?.id ?? config.profiles[0]?.id ?? null);
+  return { ...config, defaultProfileId: validDefault };
+}
 
-  const normalized: AiSettingsConfig = {
-    ...config,
-    defaultProfileId: validDefault,
-  };
-
-  writeFileSync(tempPath, JSON.stringify(normalized, null, 2), "utf8");
-  renameSync(tempPath, filePath);
-  return normalized;
+export function writeAiSettings(config: AiSettingsConfig): Promise<AiSettingsConfig> {
+  return aiSettingsStore.write(normalizeForWrite(config));
 }
 
 export type UpsertAiProfileInput = {
@@ -89,62 +112,66 @@ export type UpsertAiProfileInput = {
   setAsDefault?: boolean;
 };
 
-export function upsertAiProfile(input: UpsertAiProfileInput): {
+export async function upsertAiProfile(input: UpsertAiProfileInput): Promise<{
   settings: AiSettingsConfig;
   profile: AiAssistantProfile;
-} {
-  const current = readAiSettings();
+}> {
   const now = new Date().toISOString();
-  const existingIdx = input.id ? current.profiles.findIndex((p) => p.id === input.id) : -1;
+  let createdProfile: AiAssistantProfile | null = null;
+  const settings = await aiSettingsStore.mutate((current) => {
+    const config = normalizeForWrite(current ?? getDefaultAiSettings());
+    const existingIdx = input.id ? config.profiles.findIndex((p) => p.id === input.id) : -1;
 
-  const profile: AiAssistantProfile = {
-    id: existingIdx >= 0 ? current.profiles[existingIdx].id : randomUUID(),
-    name: input.name.trim(),
-    provider: input.provider,
-    apiKey: input.apiKey?.trim() || undefined,
-    baseUrl: input.baseUrl?.trim() || undefined,
-    model: input.model.trim(),
-    temperature:
-      typeof input.temperature === "number" && Number.isFinite(input.temperature)
-        ? Math.max(0, Math.min(2, input.temperature))
-        : 0.3,
-    maxOutputTokens:
-      typeof input.maxOutputTokens === "number" &&
-      Number.isInteger(input.maxOutputTokens) &&
-      input.maxOutputTokens > 0
-        ? input.maxOutputTokens
-        : undefined,
-    systemPrompt: input.systemPrompt?.trim() || undefined,
-    enabled: input.enabled ?? true,
-    createdAt: existingIdx >= 0 ? current.profiles[existingIdx].createdAt : now,
-    updatedAt: now,
-  };
+    createdProfile = {
+      id: existingIdx >= 0 ? config.profiles[existingIdx].id : randomUUID(),
+      name: input.name.trim(),
+      provider: input.provider,
+      apiKey: input.apiKey?.trim() || undefined,
+      baseUrl: input.baseUrl?.trim() || undefined,
+      model: input.model.trim(),
+      temperature:
+        typeof input.temperature === "number" && Number.isFinite(input.temperature)
+          ? Math.max(0, Math.min(2, input.temperature))
+          : 0.3,
+      maxOutputTokens:
+        typeof input.maxOutputTokens === "number" &&
+        Number.isInteger(input.maxOutputTokens) &&
+        input.maxOutputTokens > 0
+          ? input.maxOutputTokens
+          : undefined,
+      systemPrompt: input.systemPrompt?.trim() || undefined,
+      enabled: input.enabled ?? true,
+      createdAt: existingIdx >= 0 ? config.profiles[existingIdx].createdAt : now,
+      updatedAt: now,
+    };
 
-  const nextProfiles = [...current.profiles];
-  if (existingIdx >= 0) {
-    nextProfiles[existingIdx] = profile;
-  } else {
-    nextProfiles.unshift(profile);
-  }
+    const nextProfiles = [...config.profiles];
+    if (existingIdx >= 0) {
+      nextProfiles[existingIdx] = createdProfile;
+    } else {
+      nextProfiles.unshift(createdProfile);
+    }
 
-  const nextDefaultId =
-    input.setAsDefault || !current.defaultProfileId ? profile.id : current.defaultProfileId;
+    const nextDefaultId =
+      input.setAsDefault || !config.defaultProfileId ? createdProfile.id : config.defaultProfileId;
 
-  const saved = writeAiSettings({
-    ...current,
-    defaultProfileId: nextDefaultId,
-    profiles: nextProfiles,
+    return normalizeForWrite({
+      ...config,
+      defaultProfileId: nextDefaultId,
+      profiles: nextProfiles,
+    });
   });
 
-  return { settings: saved, profile };
+  return { settings, profile: createdProfile! };
 }
 
-export function deleteAiProfile(id: string): AiSettingsConfig {
-  const current = readAiSettings();
-  const nextProfiles = current.profiles.filter((p) => p.id !== id);
-  return writeAiSettings({
-    ...current,
-    profiles: nextProfiles,
+export function deleteAiProfile(id: string): Promise<AiSettingsConfig> {
+  return aiSettingsStore.mutate((current) => {
+    const config = normalizeForWrite(current ?? getDefaultAiSettings());
+    return normalizeForWrite({
+      ...config,
+      profiles: config.profiles.filter((p) => p.id !== id),
+    });
   });
 }
 
@@ -152,17 +179,19 @@ export function updateAiGlobalSettings(patch: {
   enabled?: boolean;
   defaultProfileId?: string | null;
   globalSystemPrompt?: string;
-}): AiSettingsConfig {
-  const current = readAiSettings();
-  return writeAiSettings({
-    ...current,
-    enabled: patch.enabled ?? current.enabled,
-    defaultProfileId:
-      patch.defaultProfileId !== undefined ? patch.defaultProfileId : current.defaultProfileId,
-    globalSystemPrompt:
-      patch.globalSystemPrompt !== undefined
-        ? patch.globalSystemPrompt
-        : current.globalSystemPrompt,
+}): Promise<AiSettingsConfig> {
+  return aiSettingsStore.mutate((current) => {
+    const config = normalizeForWrite(current ?? getDefaultAiSettings());
+    return normalizeForWrite({
+      ...config,
+      enabled: patch.enabled ?? config.enabled,
+      defaultProfileId:
+        patch.defaultProfileId !== undefined ? patch.defaultProfileId : config.defaultProfileId,
+      globalSystemPrompt:
+        patch.globalSystemPrompt !== undefined
+          ? patch.globalSystemPrompt
+          : config.globalSystemPrompt,
+    });
   });
 }
 
