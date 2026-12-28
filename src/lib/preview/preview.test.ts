@@ -1,6 +1,10 @@
-import { describe, expect, it } from "vite-plus/test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vite-plus/test";
 
 import {
+  __resetPreviewSecretCacheForTests,
   consumePreviewTicket,
   createSubdomainPreviewSession,
   deletePreviewSession,
@@ -12,7 +16,38 @@ import {
   signPreviewAuthCookie,
   verifyPreviewAuthCookie,
 } from "./proxy-session";
-import { normalizeUpstreamLocation, normalizeUpstreamSetCookie } from "./wildcard-proxy-server";
+import {
+  normalizeUpstreamLocation,
+  normalizeUpstreamSetCookie,
+  resolveUpstreamProtectionMode,
+  stripCookieDomainAttribute,
+} from "./wildcard-proxy-server";
+
+const originalEnv = {
+  DATA_DIR: process.env.DATA_DIR,
+  AUTH_SECRET: process.env.AUTH_SECRET,
+  INITIAL_ADMIN_PASSWORD: process.env.INITIAL_ADMIN_PASSWORD,
+  ADMIN_PASSWORD: process.env.ADMIN_PASSWORD,
+};
+let tempDir: string;
+
+beforeEach(() => {
+  tempDir = mkdtempSync(join(tmpdir(), "hnc-preview-test-"));
+  process.env.DATA_DIR = tempDir;
+  process.env.AUTH_SECRET = "unit-test-preview-secret";
+  delete process.env.INITIAL_ADMIN_PASSWORD;
+  delete process.env.ADMIN_PASSWORD;
+  __resetPreviewSecretCacheForTests();
+});
+
+afterEach(() => {
+  for (const [key, value] of Object.entries(originalEnv)) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  rmSync(tempDir, { recursive: true, force: true });
+  __resetPreviewSecretCacheForTests();
+});
 
 describe("preview / access mode auto-detection", () => {
   it("HTTPS + 域名访问自动识别为泛域名子域隧道模式", () => {
@@ -61,7 +96,7 @@ describe("preview / subdomain session, ticket & cookie auth", () => {
       parentDomain: "home-net.geek213.cn",
     });
 
-    expect(created.session.token).toMatch(/^pv-[a-f0-9]{12}$/);
+    expect(created.session.token).toMatch(/^pv-[a-f0-9]{24}$/);
     expect(created.subdomainHost).toBe(`${created.session.token}.home-net.geek213.cn`);
     expect(created.previewUrl).toContain(
       `https://${created.subdomainHost}/?${PREVIEW_TICKET_QUERY_KEY}=`,
@@ -135,5 +170,23 @@ describe("preview / wildcard proxy header normalizers", () => {
       lastAccessAt: 0,
     });
     expect(loc).toBe("/login?next=/");
+  });
+
+  it("Sec-Fetch-Dest 分流：iframe 重写、顶层透传、PREVIEW_STRICT_COOKIES 逃生舱", () => {
+    expect(resolveUpstreamProtectionMode("iframe", undefined)).toBe("rewrite");
+    expect(resolveUpstreamProtectionMode("IFRAME", "")).toBe("rewrite");
+    expect(resolveUpstreamProtectionMode("document", undefined)).toBe("passthrough");
+    expect(resolveUpstreamProtectionMode(undefined, undefined)).toBe("passthrough");
+    expect(resolveUpstreamProtectionMode("iframe", "true")).toBe("passthrough");
+    expect(resolveUpstreamProtectionMode("iframe", "1")).toBe("passthrough");
+    expect(resolveUpstreamProtectionMode("iframe", "false")).toBe("rewrite");
+
+    // 顶层访问：保留上游 SameSite/Secure，仅无条件剥离 Domain=
+    const passthrough = stripCookieDomainAttribute(
+      "sid=abc; Path=/; Domain=127.0.0.1; HttpOnly; SameSite=Lax",
+    );
+    expect(passthrough).not.toMatch(/Domain=/i);
+    expect(passthrough).toContain("SameSite=Lax");
+    expect(passthrough).not.toContain("Secure");
   });
 });

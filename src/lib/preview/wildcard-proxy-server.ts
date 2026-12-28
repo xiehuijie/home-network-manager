@@ -4,15 +4,18 @@ import net, { type Socket } from "node:net";
 import type { Duplex } from "node:stream";
 import tls from "node:tls";
 
+import { getRateLimiter } from "../security/rate-limit";
 import { sshHostMonitor } from "../ssh/monitor";
 
 import {
   consumePreviewTicket,
   extractTokenFromHost,
   getPreviewSession,
+  matchesPreviewHost,
   PREVIEW_AUTH_COOKIE_NAME,
   PREVIEW_TICKET_QUERY_KEY,
   signPreviewAuthCookie,
+  validatePreviewOrigin,
   verifyPreviewAuthCookie,
   type PreviewProxySession,
 } from "./proxy-session";
@@ -22,6 +25,33 @@ const STRIP_RESPONSE_HEADERS = new Set([
   "content-security-policy",
   "content-security-policy-report-only",
 ]);
+
+/** 同一预览会话允许的并发 WebSocket Upgrade 上限（防单会话连接风暴） */
+const MAX_WS_UPGRADES_PER_SESSION = 32;
+
+/**
+ * 上游防护头处理策略（Step 9.8，按 Sec-Fetch-Dest 分流）：
+ * - iframe 嵌入（控制台内嵌预览）→ "rewrite"：剥离上游 XFO/CSP、Set-Cookie 强改
+ *   SameSite=None; Secure —— 保住今天的内嵌预览体验；
+ * - 顶层/直接访问 → "passthrough"：上游 XFO/CSP/Set-Cookie 原样透传
+ *   （仅无条件移除 Domain= 属性，通配子域写不回原域）；
+ * - PREVIEW_STRICT_COOKIES=true 时即使是 iframe 也强制 "passthrough"（逃生舱）。
+ */
+export type UpstreamProtectionMode = "rewrite" | "passthrough";
+
+export function resolveUpstreamProtectionMode(
+  secFetchDest: string | string[] | undefined,
+  strictCookiesEnv: string | undefined = process.env.PREVIEW_STRICT_COOKIES,
+): UpstreamProtectionMode {
+  const dest = Array.isArray(secFetchDest) ? secFetchDest[0] : secFetchDest;
+  if (/^(1|true|yes)$/i.test((strictCookiesEnv ?? "").trim())) return "passthrough";
+  return dest?.trim().toLowerCase() === "iframe" ? "rewrite" : "passthrough";
+}
+
+/** 无条件移除 Set-Cookie 的 Domain 属性（泛域名子域下必须，否则浏览器拒写）。 */
+export function stripCookieDomainAttribute(cookie: string): string {
+  return cookie.replace(/;\s*domain=[^;]*/gi, "");
+}
 
 function ensureSocketCompat(stream: Duplex): Socket {
   const s = stream as unknown as Record<string, unknown>;
@@ -57,11 +87,12 @@ function stripProxyAuthCookie(cookieHeader: string | undefined): string | undefi
 }
 
 /**
- * 重写上游 Set-Cookie：移除 Domain 并补齐 SameSite=None; Secure，
+ * 【仅 iframe 嵌入路径】重写上游 Set-Cookie：移除 Domain 并补齐 SameSite=None; Secure，
  * 保证子域在控制台 HTTPS iframe 中可正常写入目标服务的登录态 Cookie。
+ * 顶层访问路径改用 stripCookieDomainAttribute 原样透传（保留上游自身的 SameSite/Secure 策略）。
  */
 export function normalizeUpstreamSetCookie(cookie: string): string {
-  let out = cookie.replace(/;\s*domain=[^;]*/gi, "");
+  let out = stripCookieDomainAttribute(cookie);
   if (/;\s*samesite=/i.test(out)) {
     out = out.replace(/;\s*samesite=[^;]*/gi, "; SameSite=None");
   } else {
@@ -153,71 +184,134 @@ function resolveRequestHost(req: http.IncomingMessage): string {
   return req.headers.host ?? "";
 }
 
-async function handleProxyHttpRequest(
-  req: http.IncomingMessage,
-  res: http.ServerResponse,
-): Promise<void> {
-  const rawHost = resolveRequestHost(req);
-  const token = extractTokenFromHost(rawHost);
+type PreviewGuardOutcome = { token: string; session: PreviewProxySession; peer: string };
 
+/**
+ * :3001 是原生 node:http 服务，`req.socket.remoteAddress` 即真实对端 IP（无 XFF 歧义）。
+ * 统一执行：peer IP 限流 → token 提取 → 会话存在性 → 子域完整绑定 → Origin 校验 →
+ * 一次性票据兑换 / 鉴权 Cookie 校验。任一失败即 recordFailure 计费并写出 429/404/403/401 响应，
+ * 返回 null；全部通过返回会话上下文。res 为 null 表示 WebSocket upgrade 路径（无 ServerResponse）。
+ */
+function guardPreviewRequest(
+  req: http.IncomingMessage,
+  res: http.ServerResponse | null,
+  deny: (status: number, title: string, detail: string, retryAfterSeconds?: number) => void,
+): PreviewGuardOutcome | null {
+  const peer = req.socket.remoteAddress ?? "unknown";
+  const limiter = getRateLimiter();
+  const chargeFailure = () => limiter.recordFailure("previewIp", peer);
+
+  const rl = limiter.check("previewIp", peer);
+  if (!rl.allowed) {
+    deny(
+      429,
+      "访问过于频繁 (429)",
+      "该客户端在预览代理上的失败尝试过多，请稍后再试。",
+      rl.retryAfterSeconds,
+    );
+    return null;
+  }
+
+  // 安全决策一律使用真实 Host 头（X-Forwarded-Host 由客户端可控，不参与鉴权判定）
+  const hostHeader = req.headers.host ?? "";
+  const token = extractTokenFromHost(hostHeader);
   if (!token) {
-    res.writeHead(404, { "content-type": "text/html; charset=utf-8" });
-    res.end(renderStatusHtml("无效的内网代理子域", "请从家庭网络控制台内打开受管内网服务面板。"));
-    return;
+    chargeFailure();
+    deny(404, "无效的内网代理子域", "请从家庭网络控制台内打开受管内网服务面板。");
+    return null;
   }
 
   const session = getPreviewSession(token);
   if (!session) {
-    res.writeHead(404, { "content-type": "text/html; charset=utf-8" });
-    res.end(
-      renderStatusHtml(
-        "内网代理会话已过期或不存在",
-        "请关闭当前预览窗口后，从控制台重新点击打开。",
-      ),
-    );
-    return;
+    chargeFailure();
+    deny(404, "内网代理会话已过期或不存在", "请关闭当前预览窗口后，从控制台重新点击打开。");
+    return null;
   }
 
-  // 解析路径与一次性鉴权票据
-  const reqUrl = new URL(req.url ?? "/", `https://${rawHost || "localhost"}`);
+  if (!matchesPreviewHost(hostHeader, session)) {
+    chargeFailure();
+    deny(
+      403,
+      "子域与会话绑定不匹配 (403)",
+      "请求 Host 与该预览会话登记的泛域名不完全一致，已拒绝访问。",
+    );
+    return null;
+  }
+
+  // 一次性票据兑换鉴权 Cookie（仅 HTTP 路径；upgrade 请求不应携带票据）
+  const reqUrl = new URL(req.url ?? "/", `https://${resolveRequestHost(req) || "localhost"}`);
   const ticket = reqUrl.searchParams.get(PREVIEW_TICKET_QUERY_KEY);
-  if (ticket) {
+
+  const method = (req.method ?? "GET").toUpperCase();
+  // 只有普通 HTTP 的只读导航才允许父域回退；票据兑换虽走 GET 但会写入 Cookie，同样排除
+  const parentFallbackAllowed =
+    res !== null && ticket === null && (method === "GET" || method === "HEAD");
+  if (!validatePreviewOrigin(req.headers.origin, hostHeader, session, parentFallbackAllowed)) {
+    chargeFailure();
+    deny(403, "跨源访问被拒绝 (403)", "请求的 Origin 与预览子域不同源，已按安全策略拒绝。");
+    return null;
+  }
+
+  if (ticket !== null) {
+    if (!res) {
+      chargeFailure();
+      deny(401, "访问票据无效", "WebSocket 升级请求不接受一次性鉴权票据。");
+      return null;
+    }
     if (!consumePreviewTicket(ticket, token)) {
-      res.writeHead(401, { "content-type": "text/html; charset=utf-8" });
-      res.end(
-        renderStatusHtml(
-          "访问票据无效或已过期",
-          "一次性鉴权票据已失效，请从控制台重新打开该内网服务。",
-        ),
-      );
-      return;
+      chargeFailure();
+      deny(401, "访问票据无效或已过期", "一次性鉴权票据已失效，请从控制台重新打开该内网服务。");
+      return null;
     }
 
-    const cookieVal = signPreviewAuthCookie(token);
+    let cookieVal: string;
+    try {
+      cookieVal = signPreviewAuthCookie(token);
+    } catch {
+      // 会话创建后强密钥才失效（如管理员刚改密）：按未授权处理，让前端回控制台重开
+      chargeFailure();
+      deny(
+        401,
+        "预览签名密钥已失效",
+        "管理员凭据或 AUTH_SECRET 已变更，请关闭预览窗口后从控制台重新打开。",
+      );
+      return null;
+    }
     reqUrl.searchParams.delete(PREVIEW_TICKET_QUERY_KEY);
     const cleanLocation = `${reqUrl.pathname}${reqUrl.search}` || "/";
-
-    res.writeHead(302, {
+    res?.writeHead(302, {
       location: cleanLocation,
       "set-cookie": `${PREVIEW_AUTH_COOKIE_NAME}=${cookieVal}; Path=/; HttpOnly; Secure; SameSite=None; Max-Age=28800`,
       "cache-control": "no-store",
     });
-    res.end();
-    return;
+    res?.end();
+    return null;
   }
 
-  // 校验子域鉴权 Cookie
   const cookies = parseCookies(req.headers.cookie);
   if (!verifyPreviewAuthCookie(cookies[PREVIEW_AUTH_COOKIE_NAME], token)) {
-    res.writeHead(401, { "content-type": "text/html; charset=utf-8" });
-    res.end(
-      renderStatusHtml(
-        "未授权访问 (401)",
-        "该内网代理子域仅允许通过已登录的家庭网络控制台鉴权访问。",
-      ),
-    );
-    return;
+    chargeFailure();
+    deny(401, "未授权访问 (401)", "该内网代理子域仅允许通过已登录的家庭网络控制台鉴权访问。");
+    return null;
   }
+
+  return { token, session, peer };
+}
+
+async function handleProxyHttpRequest(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+): Promise<void> {
+  const deny = (status: number, title: string, detail: string, retryAfterSeconds?: number) => {
+    const headers: http.OutgoingHttpHeaders = { "content-type": "text/html; charset=utf-8" };
+    if (retryAfterSeconds !== undefined) headers["retry-after"] = String(retryAfterSeconds);
+    if (!res.headersSent) res.writeHead(status, headers);
+    res.end(renderStatusHtml(title, detail));
+  };
+
+  const guard = guardPreviewRequest(req, res, deny);
+  if (!guard) return;
+  const { session } = guard;
 
   // 打开到目标内网服务的传输通道（SSH 隧道或直连）
   let upstreamStream: Duplex;
@@ -225,15 +319,16 @@ async function handleProxyHttpRequest(
     upstreamStream = await openUpstreamStream(session);
   } catch (err) {
     const detail = err instanceof Error ? err.message : "连接目标服务失败";
-    res.writeHead(502, { "content-type": "text/html; charset=utf-8" });
-    res.end(
-      renderStatusHtml(
-        "无法连接到目标内网服务 (502)",
-        `经由隧道连接 ${session.scheme}://${session.targetHost}:${session.targetPort} 失败：${detail}`,
-      ),
+    deny(
+      502,
+      "无法连接到目标内网服务 (502)",
+      `经由隧道连接 ${session.scheme}://${session.targetHost}:${session.targetPort} 失败：${detail}`,
     );
     return;
   }
+
+  // iframe 嵌入维持旧的宽松策略；顶层访问原样透传上游 CSP/XFO/Cookie（见 Step 9.8）
+  const protection = resolveUpstreamProtectionMode(req.headers["sec-fetch-dest"]);
 
   const reqModule = session.scheme === "https" ? https : http;
   const boundSocket = ensureSocketCompat(upstreamStream);
@@ -280,14 +375,18 @@ async function handleProxyHttpRequest(
       for (const [k, v] of Object.entries(upstreamRes.headers)) {
         if (v === undefined) continue;
         const lower = k.toLowerCase();
-        if (STRIP_RESPONSE_HEADERS.has(lower)) continue;
+        if (protection === "rewrite" && STRIP_RESPONSE_HEADERS.has(lower)) continue;
         if (lower === "location" && typeof v === "string") {
           outHeaders[k] = normalizeUpstreamLocation(v, session);
           continue;
         }
         if (lower === "set-cookie") {
           const list = Array.isArray(v) ? v : [v];
-          outHeaders[k] = list.map((item) => normalizeUpstreamSetCookie(item));
+          outHeaders[k] = list.map((item) =>
+            protection === "rewrite"
+              ? normalizeUpstreamSetCookie(item)
+              : stripCookieDomainAttribute(item),
+          );
           continue;
         }
         outHeaders[k] = v;
@@ -328,38 +427,59 @@ async function handleProxyUpgrade(
   clientSocket: Duplex,
   head: Buffer,
 ): Promise<void> {
-  const rejectUpgrade = (statusLine: string) => {
+  const rejectUpgrade = (statusLine: string, extraHeaders: string[] = []) => {
     try {
-      clientSocket.write(`HTTP/1.1 ${statusLine}\r\nConnection: close\r\n\r\n`);
+      const tail = [...extraHeaders, "Connection: close", "", ""].join("\r\n");
+      clientSocket.write(`HTTP/1.1 ${statusLine}\r\n${tail}`);
     } catch {
       // ignore
     }
     clientSocket.destroy();
   };
 
-  const rawHost = resolveRequestHost(req);
-  const token = extractTokenFromHost(rawHost);
-  if (!token) {
-    rejectUpgrade("404 Not Found");
-    return;
-  }
+  const deny = (status: number, _title: string, _detail: string, retryAfterSeconds?: number) => {
+    const reason =
+      status === 429
+        ? "429 Too Many Requests"
+        : status === 401
+          ? "401 Unauthorized"
+          : status === 403
+            ? "403 Forbidden"
+            : "404 Not Found";
+    rejectUpgrade(
+      reason,
+      retryAfterSeconds !== undefined ? [`Retry-After: ${retryAfterSeconds}`] : [],
+    );
+  };
 
-  const session = getPreviewSession(token);
-  if (!session) {
-    rejectUpgrade("404 Not Found");
-    return;
-  }
+  const guard = guardPreviewRequest(req, null, deny);
+  if (!guard) return;
+  const { token, session } = guard;
 
-  const cookies = parseCookies(req.headers.cookie);
-  if (!verifyPreviewAuthCookie(cookies[PREVIEW_AUTH_COOKIE_NAME], token)) {
-    rejectUpgrade("401 Unauthorized");
+  // 单会话并发 upgrade 上限：握手前计数，socket 关闭时归还
+  const wsCounts =
+    globalForWildcardProxy.__hncPreviewWsCounts ??
+    (globalForWildcardProxy.__hncPreviewWsCounts = new Map<string, number>());
+  const active = wsCounts.get(token) ?? 0;
+  if (active >= MAX_WS_UPGRADES_PER_SESSION) {
+    rejectUpgrade("429 Too Many Requests", ["Retry-After: 5"]);
     return;
   }
+  wsCounts.set(token, active + 1);
+  let released = false;
+  const releaseSlot = () => {
+    if (released) return;
+    released = true;
+    const n = (wsCounts.get(token) ?? 1) - 1;
+    if (n <= 0) wsCounts.delete(token);
+    else wsCounts.set(token, n);
+  };
 
   let upstreamStream: Duplex;
   try {
     upstreamStream = await openUpstreamStream(session);
   } catch {
+    releaseSlot();
     rejectUpgrade("502 Bad Gateway");
     return;
   }
@@ -387,6 +507,7 @@ async function handleProxyUpgrade(
   }
 
   const cleanup = () => {
+    releaseSlot();
     if (!clientSocket.destroyed) clientSocket.destroy();
     if (!upstreamStream.destroyed) upstreamStream.destroy();
   };
@@ -411,6 +532,8 @@ type WildcardProxyServerState = {
 
 const globalForWildcardProxy = globalThis as unknown as {
   __hncWildcardProxyState?: WildcardProxyServerState;
+  /** token → 当前活跃的 WebSocket Upgrade 隧道数（HMR 重载时保留） */
+  __hncPreviewWsCounts?: Map<string, number>;
 };
 
 export function getWildcardProxyPort(): number {

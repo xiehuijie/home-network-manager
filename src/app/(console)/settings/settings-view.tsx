@@ -12,6 +12,7 @@ import {
 import { GlassInput } from "@home-network/liquid-glass/glass-input";
 import { GlassSelect } from "@home-network/liquid-glass/glass-select";
 import { BorderBeam } from "@home-network/magic-ui/border-beam";
+import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
 
 import { DraggableGlassDialog } from "../components/draggable-glass-dialog";
@@ -29,6 +30,22 @@ type SettingsSection = "appearance" | "security" | "ai";
 type PasswordStatusInfo = {
   source: "custom" | "initial" | "unconfigured";
   updatedAt: string | null;
+  mustChangePassword?: boolean;
+  weakPasswordRejected?: boolean;
+};
+
+type MfaStatusInfo = {
+  enabled: boolean;
+  bypassedByFile: boolean;
+  recoveryRemaining: number;
+  recoveryTotal: number;
+  enabledAt: string | null;
+};
+
+type TotpSetupInfo = {
+  secret: string;
+  otpauthUri: string;
+  qrDataUrl: string;
 };
 
 function MoreIcon() {
@@ -42,6 +59,7 @@ function MoreIcon() {
 }
 
 export function SettingsView() {
+  const router = useRouter();
   const [section, setSection] = useState<SettingsSection>("appearance");
   const [themePref, setThemePref] = useState<ThemePreference>(() => getStoredThemePreference());
 
@@ -88,6 +106,21 @@ export function SettingsView() {
   const [passwordError, setPasswordError] = useState<string | null>(null);
   const [passwordSuccess, setPasswordSuccess] = useState<string | null>(null);
 
+  // 两步验证（TOTP）状态
+  const [mfaStatus, setMfaStatus] = useState<MfaStatusInfo | null>(null);
+  const [loadingMfaStatus, setLoadingMfaStatus] = useState(true);
+  const [mfaStage, setMfaStage] = useState<"idle" | "setup" | "recovery">("idle");
+  const [totpSetup, setTotpSetup] = useState<TotpSetupInfo | null>(null);
+  const [totpConfirmCode, setTotpConfirmCode] = useState("");
+  const [recoveryCodes, setRecoveryCodes] = useState<string[]>([]);
+  const [mfaBusy, setMfaBusy] = useState(false);
+  const [mfaError, setMfaError] = useState<string | null>(null);
+  const [mfaNotice, setMfaNotice] = useState<string | null>(null);
+  const [copiedText, setCopiedText] = useState<string | null>(null);
+  const [disablePassword, setDisablePassword] = useState("");
+  const [disableCode, setDisableCode] = useState("");
+  const [disableRecoveryCode, setDisableRecoveryCode] = useState("");
+
   const fetchPasswordStatus = useCallback(async () => {
     setLoadingPasswordStatus(true);
     try {
@@ -101,6 +134,22 @@ export function SettingsView() {
       }
     } finally {
       setLoadingPasswordStatus(false);
+    }
+  }, []);
+
+  const fetchMfaStatus = useCallback(async () => {
+    setLoadingMfaStatus(true);
+    try {
+      const res = await fetch("/api/settings/totp");
+      const data = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        status?: MfaStatusInfo;
+      } | null;
+      if (data?.ok && data.status) {
+        setMfaStatus(data.status);
+      }
+    } finally {
+      setLoadingMfaStatus(false);
     }
   }, []);
 
@@ -124,7 +173,8 @@ export function SettingsView() {
   useEffect(() => {
     void fetchSettings();
     void fetchPasswordStatus();
-  }, [fetchSettings, fetchPasswordStatus]);
+    void fetchMfaStatus();
+  }, [fetchSettings, fetchPasswordStatus, fetchMfaStatus]);
 
   const currentPreset =
     AI_PROVIDER_PRESETS.find((p) => p.kind === provider) ?? AI_PROVIDER_PRESETS[0];
@@ -192,6 +242,134 @@ export function SettingsView() {
   function handleThemeChange(nextTheme: ThemePreference) {
     setThemePref(nextTheme);
     applyThemePreference(nextTheme);
+  }
+
+  function resetMfaWizard() {
+    setMfaStage("idle");
+    setTotpSetup(null);
+    setTotpConfirmCode("");
+    setRecoveryCodes([]);
+    setMfaError(null);
+  }
+
+  async function postTotp(payload: Record<string, unknown>) {
+    const res = await fetch("/api/settings/totp", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = (await res.json().catch(() => null)) as {
+      ok?: boolean;
+      error?: string;
+      code?: string;
+      retryAfterSeconds?: number;
+      secret?: string;
+      otpauthUri?: string;
+      qrDataUrl?: string;
+      recoveryCodes?: string[];
+      status?: MfaStatusInfo;
+    } | null;
+    if (!res.ok || !data?.ok) {
+      if (data?.code === "rate_limited") {
+        throw new Error(`操作过于频繁，请在 ${data.retryAfterSeconds ?? 60} 秒后重试。`);
+      }
+      throw new Error(data?.error ?? "两步验证操作失败，请稍后重试。");
+    }
+    return data;
+  }
+
+  async function handleMfaCopy(text: string, label: string) {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedText(label);
+      setTimeout(() => setCopiedText(null), 2000);
+    } catch {
+      setMfaError("无法访问剪贴板，请手动复制。");
+    }
+  }
+
+  async function handleStartMfaSetup() {
+    if (mfaBusy) return;
+    setMfaBusy(true);
+    setMfaError(null);
+    setMfaNotice(null);
+    try {
+      const data = await postTotp({ action: "setup" });
+      setTotpSetup({
+        secret: data.secret ?? "",
+        otpauthUri: data.otpauthUri ?? "",
+        qrDataUrl: data.qrDataUrl ?? "",
+      });
+      setMfaStage("setup");
+    } catch (error) {
+      setMfaError(error instanceof Error ? error.message : "生成验证器密钥失败。");
+    } finally {
+      setMfaBusy(false);
+    }
+  }
+
+  async function handleConfirmMfaEnable() {
+    if (mfaBusy || !totpSetup) return;
+    if (!/^\d{6}$/.test(totpConfirmCode.trim())) {
+      setMfaError("请输入验证器 App 中的 6 位动态码。");
+      return;
+    }
+    setMfaBusy(true);
+    setMfaError(null);
+    try {
+      const data = await postTotp({
+        action: "enable",
+        secret: totpSetup.secret,
+        code: totpConfirmCode.trim(),
+      });
+      setRecoveryCodes(data.recoveryCodes ?? []);
+      setMfaStage("recovery");
+      setTotpConfirmCode("");
+      void fetchMfaStatus();
+    } catch (error) {
+      setMfaError(error instanceof Error ? error.message : "启用两步验证失败。");
+    } finally {
+      setMfaBusy(false);
+    }
+  }
+
+  async function handleFinishMfaWizard() {
+    resetMfaWizard();
+    setMfaNotice("两步验证已启用，其他设备的会话需要重新登录。");
+    // 启用 2FA 会轮换会话版本，刷新服务端布局数据以对齐本设备新 Cookie
+    router.refresh();
+  }
+
+  async function handleDisableMfa() {
+    if (mfaBusy) return;
+    if (!disablePassword) {
+      setMfaError("请输入当前管理员密码。");
+      return;
+    }
+    if (!disableCode.trim() && !disableRecoveryCode.trim()) {
+      setMfaError("请提供验证器动态码或恢复码，仅凭密码不能关闭两步验证。");
+      return;
+    }
+    setMfaBusy(true);
+    setMfaError(null);
+    setMfaNotice(null);
+    try {
+      await postTotp({
+        action: "disable",
+        password: disablePassword,
+        code: disableCode.trim() || undefined,
+        recoveryCode: disableRecoveryCode.trim() || undefined,
+      });
+      setDisablePassword("");
+      setDisableCode("");
+      setDisableRecoveryCode("");
+      setMfaNotice("两步验证已关闭，其他设备的旧会话已失效。");
+      void fetchMfaStatus();
+    } catch (error) {
+      setMfaError(error instanceof Error ? error.message : "关闭两步验证失败。");
+    } finally {
+      setMfaBusy(false);
+    }
   }
 
   function openCreateDialog() {
@@ -406,7 +584,7 @@ export function SettingsView() {
           {(
             [
               { id: "appearance", title: "外观与主题", desc: "浅色 / 深色 / 跟随系统" },
-              { id: "security", title: "账号与安全", desc: "修改管理员登录密码" },
+              { id: "security", title: "账号与安全", desc: "管理员密码与两步验证" },
               { id: "ai", title: "AI 助手", desc: "服务商、密钥与模型网关" },
             ] as const
           ).map((item) => {
@@ -466,117 +644,364 @@ export function SettingsView() {
               </div>
             </GlassCard>
           ) : section === "security" ? (
-            <GlassCard className="flex flex-col gap-5 p-5">
-              <div className="flex flex-wrap items-start justify-between gap-3">
-                <div>
-                  <h2 className="text-base font-semibold tracking-tight">管理员密码</h2>
-                  <p className="mt-0.5 text-xs opacity-65">
-                    环境变量仅用于首次启动的初始密码；在此修改后，新密码会加密持久化至服务端数据目录，初始密码随之失效。
-                  </p>
+            <>
+              <GlassCard className="flex flex-col gap-5 p-5">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <h2 className="text-base font-semibold tracking-tight">管理员密码</h2>
+                    <p className="mt-0.5 text-xs opacity-65">
+                      环境变量仅用于首次启动的初始密码；在此修改后，新密码会加密持久化至服务端数据目录，初始密码随之失效。
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    {passwordStatus?.weakPasswordRejected ? (
+                      <GlassBadge tint={0.78} className="bg-rose-500 text-white">
+                        初始密码过弱 · 登录已被拒绝
+                      </GlassBadge>
+                    ) : null}
+                    {loadingPasswordStatus ? null : passwordStatus?.source === "custom" ? (
+                      <GlassBadge tint={0.78} className="bg-emerald-500 text-white">
+                        已自定义密码
+                      </GlassBadge>
+                    ) : (
+                      <GlassBadge tint={0.78} className="bg-amber-500 text-white">
+                        使用初始密码 · 建议修改
+                      </GlassBadge>
+                    )}
+                  </div>
                 </div>
 
-                {loadingPasswordStatus ? null : passwordStatus?.source === "custom" ? (
-                  <GlassBadge tint={0.78} className="bg-emerald-500 text-white">
-                    已自定义密码
-                  </GlassBadge>
-                ) : (
-                  <GlassBadge tint={0.78} className="bg-amber-500 text-white">
-                    使用初始密码 · 建议修改
-                  </GlassBadge>
-                )}
-              </div>
-
-              {passwordStatus?.source === "custom" && passwordStatus.updatedAt ? (
-                <div className="rounded-2xl bg-black/[0.03] px-4 py-2.5 text-xs opacity-75 dark:bg-white/[0.04]">
-                  上次修改时间：
-                  <span className="font-mono">
-                    {new Date(passwordStatus.updatedAt).toLocaleString("zh-CN", { hour12: false })}
-                  </span>
-                </div>
-              ) : null}
-
-              <form
-                onSubmit={(e) => void handleUpdatePassword(e)}
-                className="flex max-w-md flex-col gap-3.5"
-              >
-                <label className="flex flex-col gap-1.5">
-                  <span className="text-xs font-medium opacity-75">当前密码 *</span>
-                  <GlassInput
-                    type="password"
-                    autoComplete="current-password"
-                    className="w-full! min-w-0"
-                    placeholder="输入当前管理员密码（或初始密码）"
-                    value={currentPassword}
-                    onValueChange={setCurrentPassword}
-                    clearable={false}
-                    required
-                  />
-                </label>
-
-                <label className="flex flex-col gap-1.5">
-                  <span className="text-xs font-medium opacity-75">新密码（至少 8 位）*</span>
-                  <GlassInput
-                    type="password"
-                    autoComplete="new-password"
-                    className="w-full! min-w-0"
-                    placeholder="输入新的管理员密码"
-                    value={newPassword}
-                    onValueChange={setNewPassword}
-                    clearable={false}
-                    required
-                  />
-                </label>
-
-                <label className="flex flex-col gap-1.5">
-                  <span className="text-xs font-medium opacity-75">确认新密码 *</span>
-                  <GlassInput
-                    type="password"
-                    autoComplete="new-password"
-                    className="w-full! min-w-0"
-                    placeholder="再次输入新密码"
-                    value={confirmPassword}
-                    onValueChange={setConfirmPassword}
-                    clearable={false}
-                    required
-                  />
-                </label>
-
-                {passwordError ? (
-                  <div
-                    role="alert"
-                    className="rounded-2xl border border-rose-500/30 bg-rose-500/12 px-3.5 py-2 text-xs text-rose-700 dark:text-rose-200"
-                  >
-                    {passwordError}
+                {passwordStatus?.source === "custom" && passwordStatus.updatedAt ? (
+                  <div className="rounded-2xl bg-black/[0.03] px-4 py-2.5 text-xs opacity-75 dark:bg-white/[0.04]">
+                    上次修改时间：
+                    <span className="font-mono">
+                      {new Date(passwordStatus.updatedAt).toLocaleString("zh-CN", {
+                        hour12: false,
+                      })}
+                    </span>
                   </div>
                 ) : null}
 
-                {passwordSuccess ? (
+                <form
+                  onSubmit={(e) => void handleUpdatePassword(e)}
+                  className="flex max-w-md flex-col gap-3.5"
+                >
+                  <label className="flex flex-col gap-1.5">
+                    <span className="text-xs font-medium opacity-75">当前密码 *</span>
+                    <GlassInput
+                      type="password"
+                      autoComplete="current-password"
+                      className="w-full! min-w-0"
+                      placeholder="输入当前管理员密码（或初始密码）"
+                      value={currentPassword}
+                      onValueChange={setCurrentPassword}
+                      clearable={false}
+                      required
+                    />
+                  </label>
+
+                  <label className="flex flex-col gap-1.5">
+                    <span className="text-xs font-medium opacity-75">新密码（至少 8 位）*</span>
+                    <GlassInput
+                      type="password"
+                      autoComplete="new-password"
+                      className="w-full! min-w-0"
+                      placeholder="输入新的管理员密码"
+                      value={newPassword}
+                      onValueChange={setNewPassword}
+                      clearable={false}
+                      required
+                    />
+                  </label>
+
+                  <label className="flex flex-col gap-1.5">
+                    <span className="text-xs font-medium opacity-75">确认新密码 *</span>
+                    <GlassInput
+                      type="password"
+                      autoComplete="new-password"
+                      className="w-full! min-w-0"
+                      placeholder="再次输入新密码"
+                      value={confirmPassword}
+                      onValueChange={setConfirmPassword}
+                      clearable={false}
+                      required
+                    />
+                  </label>
+
+                  {passwordError ? (
+                    <div
+                      role="alert"
+                      className="rounded-2xl border border-rose-500/30 bg-rose-500/12 px-3.5 py-2 text-xs text-rose-700 dark:text-rose-200"
+                    >
+                      {passwordError}
+                    </div>
+                  ) : null}
+
+                  {passwordSuccess ? (
+                    <div
+                      role="status"
+                      className="rounded-2xl border border-emerald-500/30 bg-emerald-500/12 px-3.5 py-2 text-xs text-emerald-800 dark:text-emerald-200"
+                    >
+                      {passwordSuccess}
+                    </div>
+                  ) : null}
+
+                  <div className="pt-1">
+                    <GlassButton
+                      type="submit"
+                      material="tinted"
+                      className="bg-sky-600 text-white"
+                      disabled={updatingPassword}
+                    >
+                      {updatingPassword ? "更新中…" : "更新管理员密码"}
+                    </GlassButton>
+                  </div>
+                </form>
+
+                <p className="border-t border-black/6 pt-3 text-[11px] leading-relaxed opacity-60 dark:border-white/8">
+                  忘记密码重置方式：删除服务器持久化目录中的{" "}
+                  <code className="font-mono">auth.json</code> 文件即可立即恢复使用环境变量{" "}
+                  <code className="font-mono">INITIAL_ADMIN_PASSWORD</code> 中的初始密码登录。
+                </p>
+              </GlassCard>
+
+              {/* 两步验证（TOTP）卡片 */}
+              <GlassCard className="flex flex-col gap-5 p-5">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <h2 className="text-base font-semibold tracking-tight">两步验证</h2>
+                    <p className="mt-0.5 text-xs opacity-65">
+                      基于 TOTP 的登录第二因素（兼容 Google Authenticator / Aegis / 1Password
+                      等验证器 App）。 启用后即使密码泄露，攻击者也无法仅凭口令登录。
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    {mfaStatus?.bypassedByFile ? (
+                      <GlassBadge tint={0.78} className="bg-rose-500 text-white">
+                        逃生舱生效中 · MFA_DISABLED
+                      </GlassBadge>
+                    ) : null}
+                    {loadingMfaStatus ? null : mfaStatus?.enabled ? (
+                      <GlassBadge tint={0.78} className="bg-emerald-500 text-white">
+                        {`已启用 · 恢复码剩余 ${mfaStatus.recoveryRemaining}/${mfaStatus.recoveryTotal}`}
+                      </GlassBadge>
+                    ) : (
+                      <GlassBadge tint={0.78} className="bg-slate-500 text-white">
+                        未启用
+                      </GlassBadge>
+                    )}
+                  </div>
+                </div>
+
+                {mfaStatus?.bypassedByFile ? (
+                  <div
+                    role="alert"
+                    className="rounded-2xl border border-rose-500/30 bg-rose-500/12 px-3.5 py-2 text-xs leading-relaxed text-rose-700 dark:text-rose-200"
+                  >
+                    检测到数据目录中存在 <code className="font-mono">MFA_DISABLED</code>{" "}
+                    文件，两步验证当前被整体跳过。这是手机与全部恢复码都丢失时的应急逃生舱，
+                    请仅临时使用，处理完毕后立即删除该文件恢复双因素保护。
+                  </div>
+                ) : null}
+
+                {mfaNotice ? (
                   <div
                     role="status"
                     className="rounded-2xl border border-emerald-500/30 bg-emerald-500/12 px-3.5 py-2 text-xs text-emerald-800 dark:text-emerald-200"
                   >
-                    {passwordSuccess}
+                    {mfaNotice}
                   </div>
                 ) : null}
 
-                <div className="pt-1">
-                  <GlassButton
-                    type="submit"
-                    material="tinted"
-                    className="bg-sky-600 text-white"
-                    disabled={updatingPassword}
-                  >
-                    {updatingPassword ? "更新中…" : "更新管理员密码"}
-                  </GlassButton>
-                </div>
-              </form>
+                {mfaStage === "idle" && !mfaStatus?.enabled ? (
+                  <div className="flex items-center gap-2">
+                    <GlassButton
+                      size="sm"
+                      material="tinted"
+                      className="bg-sky-600 text-white"
+                      disabled={mfaBusy}
+                      onClick={() => void handleStartMfaSetup()}
+                    >
+                      {mfaBusy ? "生成中…" : "启用两步验证"}
+                    </GlassButton>
+                    <span className="text-[11px] opacity-60">需要先在上方完成管理员密码修改</span>
+                  </div>
+                ) : null}
 
-              <p className="border-t border-black/6 pt-3 text-[11px] leading-relaxed opacity-60 dark:border-white/8">
-                忘记密码重置方式：删除服务器持久化目录中的{" "}
-                <code className="font-mono">auth.json</code> 文件即可立即恢复使用环境变量{" "}
-                <code className="font-mono">INITIAL_ADMIN_PASSWORD</code> 中的初始密码登录。
-              </p>
-            </GlassCard>
+                {mfaStage === "setup" && totpSetup ? (
+                  <div className="flex flex-col gap-4 rounded-2xl bg-black/[0.03] p-4 dark:bg-white/[0.04]">
+                    <div className="flex flex-wrap items-start gap-4">
+                      {/* eslint-disable-next-line @next/next/no-img-element */}
+                      <img
+                        src={totpSetup.qrDataUrl}
+                        alt="验证器二维码"
+                        className="size-40 shrink-0 rounded-xl bg-white p-2"
+                      />
+                      <div className="flex min-w-0 flex-col gap-2">
+                        <span className="text-xs font-medium">
+                          1. 使用验证器 App 扫码或粘贴密钥
+                        </span>
+                        <div className="flex min-w-0 items-center gap-2">
+                          <code className="min-w-0 flex-1 break-all rounded-lg bg-black/[0.06] px-2.5 py-1.5 font-mono text-[11px] dark:bg-white/[0.08]">
+                            {totpSetup.secret}
+                          </code>
+                          <GlassButton
+                            size="sm"
+                            className="h-8! shrink-0 px-3!"
+                            onClick={() => void handleMfaCopy(totpSetup.secret, "secret")}
+                          >
+                            {copiedText === "secret" ? "已复制" : "复制"}
+                          </GlassButton>
+                        </div>
+                        <span className="text-[11px] opacity-60">
+                          2. 输入 App 当前显示的 6 位动态码以确认启用
+                        </span>
+                        <GlassInput
+                          type="text"
+                          inputMode="numeric"
+                          autoComplete="one-time-code"
+                          maxLength={6}
+                          className="w-full! max-w-[12rem] min-w-0 font-mono tracking-[0.3em]"
+                          placeholder="000000"
+                          value={totpConfirmCode}
+                          onValueChange={(val) =>
+                            setTotpConfirmCode(val.replace(/\D/g, "").slice(0, 6))
+                          }
+                          clearable={false}
+                        />
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <GlassButton
+                        size="sm"
+                        material="tinted"
+                        className="bg-emerald-600 text-white"
+                        disabled={mfaBusy}
+                        onClick={() => void handleConfirmMfaEnable()}
+                      >
+                        {mfaBusy ? "确认中…" : "确认启用"}
+                      </GlassButton>
+                      <GlassButton size="sm" disabled={mfaBusy} onClick={resetMfaWizard}>
+                        取消
+                      </GlassButton>
+                    </div>
+                  </div>
+                ) : null}
+
+                {mfaStage === "recovery" ? (
+                  <div className="flex flex-col gap-3 rounded-2xl border border-amber-500/35 bg-amber-500/10 p-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-amber-800 dark:text-amber-200">
+                        请立即保存以下恢复码（仅此一次展示）
+                      </span>
+                      <GlassButton
+                        size="sm"
+                        className="h-8! px-3!"
+                        onClick={() => void handleMfaCopy(recoveryCodes.join("\n"), "recovery")}
+                      >
+                        {copiedText === "recovery" ? "已复制" : "全部复制"}
+                      </GlassButton>
+                    </div>
+                    <ul className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                      {recoveryCodes.map((code) => (
+                        <li
+                          key={code}
+                          className="rounded-lg bg-black/[0.05] px-2.5 py-1.5 font-mono text-[11px] dark:bg-white/[0.08]"
+                        >
+                          {code}
+                        </li>
+                      ))}
+                    </ul>
+                    <div>
+                      <GlassButton
+                        size="sm"
+                        material="tinted"
+                        className="bg-sky-600 text-white"
+                        onClick={handleFinishMfaWizard}
+                      >
+                        我已妥善保存
+                      </GlassButton>
+                    </div>
+                  </div>
+                ) : null}
+
+                {mfaStatus?.enabled && mfaStage === "idle" ? (
+                  <div className="flex max-w-md flex-col gap-3.5 border-t border-black/6 pt-4 dark:border-white/8">
+                    <span className="text-xs font-medium opacity-75">
+                      关闭两步验证（需当前密码 + 有效动态码或恢复码）
+                    </span>
+                    <label className="flex flex-col gap-1.5">
+                      <span className="text-[11px] font-medium opacity-70">当前管理员密码 *</span>
+                      <GlassInput
+                        type="password"
+                        autoComplete="current-password"
+                        className="w-full! min-w-0"
+                        placeholder="输入管理员密码"
+                        value={disablePassword}
+                        onValueChange={setDisablePassword}
+                        clearable={false}
+                      />
+                    </label>
+                    <div className="flex flex-col gap-1.5 sm:flex-row sm:gap-3">
+                      <label className="flex min-w-0 flex-1 flex-col gap-1.5">
+                        <span className="text-[11px] font-medium opacity-70">动态码</span>
+                        <GlassInput
+                          type="text"
+                          inputMode="numeric"
+                          autoComplete="one-time-code"
+                          maxLength={6}
+                          className="w-full! min-w-0 font-mono"
+                          placeholder="000000"
+                          value={disableCode}
+                          onValueChange={(val) =>
+                            setDisableCode(val.replace(/\D/g, "").slice(0, 6))
+                          }
+                          clearable={false}
+                        />
+                      </label>
+                      <label className="flex min-w-0 flex-1 flex-col gap-1.5">
+                        <span className="text-[11px] font-medium opacity-70">或恢复码</span>
+                        <GlassInput
+                          type="text"
+                          className="w-full! min-w-0 font-mono"
+                          placeholder="xxxxx-xxxxx-xxxxx-xxxxx"
+                          value={disableRecoveryCode}
+                          onValueChange={setDisableRecoveryCode}
+                          clearable={false}
+                        />
+                      </label>
+                    </div>
+                    <div>
+                      <GlassButton
+                        size="sm"
+                        className="bg-rose-600 text-white"
+                        disabled={mfaBusy}
+                        onClick={() => void handleDisableMfa()}
+                      >
+                        {mfaBusy ? "处理中…" : "关闭两步验证"}
+                      </GlassButton>
+                    </div>
+                  </div>
+                ) : null}
+
+                {mfaError ? (
+                  <div
+                    role="alert"
+                    className="rounded-2xl border border-rose-500/30 bg-rose-500/12 px-3.5 py-2 text-xs text-rose-700 dark:text-rose-200"
+                  >
+                    {mfaError}
+                  </div>
+                ) : null}
+
+                <p className="text-[11px] leading-relaxed opacity-60">
+                  丢失手机且恢复码耗尽时：在服务器数据目录中创建{" "}
+                  <code className="font-mono">MFA_DISABLED</code>{" "}
+                  文件可临时跳过两步验证（登录后请尽快删除该文件并重新绑定）。
+                </p>
+              </GlassCard>
+            </>
           ) : (
             <>
               {/* AI 助手局部顶部操作 */}

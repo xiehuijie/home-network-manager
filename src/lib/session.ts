@@ -7,6 +7,7 @@ import {
   createSessionToken,
   verifySessionToken,
   type SessionPayload,
+  type SessionScope,
 } from "./auth";
 
 /**
@@ -39,8 +40,18 @@ export async function requireServerSession(): Promise<SessionPayload> {
   return session;
 }
 
-export async function setServerSessionCookie(): Promise<void> {
-  const token = createSessionToken();
+/**
+ * API 路由专用的会话读取：与 getServerSession 相同，但绝不调用 redirect()。
+ * route handler 需要自行返回 401 JSON，而不是被重定向到 /login 页面。
+ */
+export async function getApiSession(): Promise<SessionPayload | null> {
+  const cookieStore = await cookies();
+  const token = cookieStore.get(AUTH_COOKIE_NAME)?.value;
+  return verifySessionToken(token);
+}
+
+export async function setServerSessionCookie(scope: SessionScope = "full"): Promise<void> {
+  const token = createSessionToken(undefined, scope);
   const cookieStore = await cookies();
   cookieStore.set(AUTH_COOKIE_NAME, token, {
     httpOnly: true,

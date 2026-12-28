@@ -1,17 +1,48 @@
-import { createHash, createHmac, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomBytes, scrypt, timingSafeEqual } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+
+import { isWeakPassword } from "./weak-password";
 
 export const AUTH_COOKIE_NAME = "hnc_session";
 /** 默认会话有效期：7 天（秒） */
 export const SESSION_DURATION_SECONDS = 60 * 60 * 24 * 7;
 export const MIN_ADMIN_PASSWORD_LENGTH = 8;
+export const MFA_BYPASS_FILE_NAME = "MFA_DISABLED";
+
+/**
+ * scrypt 参数显式固定，不依赖 Node 默认值。
+ * 注意：StoredAuthRecord 的哈希格式（scrypt$<salt>$<hex>）不含参数段，
+ * 因此提升 cost 之前必须先把参数写进格式并兼容旧的三段式解析，否则新哈希会在下次登录时全部验不通。
+ */
+const SCRYPT_PARAMS = { N: 1 << 14, r: 8, p: 1, maxmem: 32 * 1024 * 1024 } as const;
+const SCRYPT_SALT_BYTES = 16;
+const SCRYPT_KEY_BYTES = 64;
+/**
+ * scrypt 的 Promise 包装。刻意不用 util.promisify：
+ * vite-plus 的测试模块运行器会对 node:crypto 打桩，promisify 在那里拿不到。
+ */
+function deriveScrypt(password: string, salt: string, keylen: number): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    scrypt(password, salt, keylen, SCRYPT_PARAMS, (error, derived) => {
+      if (error) {
+        reject(error);
+        return;
+      }
+      resolve(Buffer.from(derived));
+    });
+  });
+}
+
+export type SessionScope = "full" | "setup";
 
 export type SessionPayload = {
   role: "admin";
   iat: number;
   exp: number;
   nonce: string;
+  /** 缺省视为 "full"，保证签发于强制改密之前的存量 Cookie 仍可用 */
+  scope?: SessionScope;
 };
 
 export type AuthPasswordSource = "custom" | "initial" | "unconfigured";
@@ -19,22 +50,96 @@ export type AuthPasswordSource = "custom" | "initial" | "unconfigured";
 export type AuthPasswordStatus = {
   source: AuthPasswordSource;
   updatedAt: string | null;
+  /** 当前生效的是环境变量里的初始密码，登录后必须先改密 */
+  mustChangePassword: boolean;
+  /** 初始密码命中弱口令清单且未显式放行，登录会在比对之前被拒绝 */
+  weakPasswordRejected: boolean;
+};
+
+export type RecoveryCodeRecord = {
+  hmac: string;
+  usedAt: string | null;
+};
+
+export type TotpRecord = {
+  secret: string;
+  enabledAt: string;
+  lastTimeStep?: number;
 };
 
 type StoredAuthRecord = {
+  /**
+   * 保持 1：字段全部可选，旧版本可读。
+   * 若改成 2，回滚到旧镜像时会因 version 校验失败而把记录当作「未配置」，
+   * 静默降级为仅认环境变量初始密码。
+   */
   version: 1;
   passwordHash: string;
   sessionVersion: string;
   updatedAt: string;
+  totp?: TotpRecord;
+  recoveryCodes?: RecoveryCodeRecord[];
 };
 
-function getDataDir(): string {
+/** 认证流程中的可预期错误，携带 HTTP 状态码，避免调用方用中文文案反推状态。 */
+export class AuthError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status = 400) {
+    super(message);
+    this.name = "AuthError";
+    this.status = status;
+  }
+}
+
+export function getDataDir(): string {
   const custom = process.env.DATA_DIR?.trim();
   return custom ? resolve(custom) : resolve(process.cwd(), "data");
 }
 
 function getAuthFilePath(): string {
   return join(getDataDir(), "auth.json");
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function readTotpField(value: unknown): TotpRecord | undefined {
+  if (!isPlainObject(value)) {
+    return undefined;
+  }
+  const secret = value.secret;
+  const enabledAt = value.enabledAt;
+  if (typeof secret !== "string" || secret.length === 0 || typeof enabledAt !== "string") {
+    return undefined;
+  }
+  const lastTimeStep = value.lastTimeStep;
+  return {
+    secret,
+    enabledAt,
+    lastTimeStep:
+      typeof lastTimeStep === "number" && Number.isSafeInteger(lastTimeStep)
+        ? lastTimeStep
+        : undefined,
+  };
+}
+
+function readRecoveryCodesField(value: unknown): RecoveryCodeRecord[] | undefined {
+  if (!Array.isArray(value)) {
+    return undefined;
+  }
+  const codes: RecoveryCodeRecord[] = [];
+  for (const entry of value) {
+    if (!isPlainObject(entry) || typeof entry.hmac !== "string" || entry.hmac.length === 0) {
+      continue;
+    }
+    codes.push({
+      hmac: entry.hmac,
+      usedAt: typeof entry.usedAt === "string" ? entry.usedAt : null,
+    });
+  }
+  return codes;
 }
 
 function readStoredAuthRecord(): StoredAuthRecord | null {
@@ -45,7 +150,7 @@ function readStoredAuthRecord(): StoredAuthRecord | null {
 
   try {
     const raw = readFileSync(filePath, "utf8");
-    const parsed = JSON.parse(raw) as Partial<StoredAuthRecord>;
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
     if (
       parsed.version !== 1 ||
       typeof parsed.passwordHash !== "string" ||
@@ -62,6 +167,8 @@ function readStoredAuthRecord(): StoredAuthRecord | null {
       sessionVersion: parsed.sessionVersion,
       updatedAt:
         typeof parsed.updatedAt === "string" ? parsed.updatedAt : new Date(0).toISOString(),
+      totp: readTotpField(parsed.totp),
+      recoveryCodes: readRecoveryCodesField(parsed.recoveryCodes),
     };
   } catch {
     return null;
@@ -77,13 +184,32 @@ function writeStoredAuthRecord(record: StoredAuthRecord): void {
   renameSync(tempPath, filePath);
 }
 
-function hashPasswordScrypt(password: string): string {
-  const salt = randomBytes(16).toString("hex");
-  const derived = scryptSync(password, salt, 64).toString("hex");
-  return `scrypt$${salt}$${derived}`;
+/** 供设置页等外部模块安全地读取当前记录快照（不含写入能力）。 */
+export function getStoredAuthSnapshot(): {
+  hasCustomPassword: boolean;
+  mfaEnabled: boolean;
+  recoveryRemaining: number;
+  recoveryTotal: number;
+  totpEnabledAt: string | null;
+} {
+  const stored = readStoredAuthRecord();
+  const recoveryCodes = stored?.recoveryCodes ?? [];
+  return {
+    hasCustomPassword: stored !== null,
+    mfaEnabled: stored?.totp !== undefined,
+    recoveryRemaining: recoveryCodes.filter((entry) => entry.usedAt === null).length,
+    recoveryTotal: recoveryCodes.length,
+    totpEnabledAt: stored?.totp?.enabledAt ?? null,
+  };
 }
 
-function verifyScryptHash(password: string, storedHash: string): boolean {
+async function hashPasswordScrypt(password: string): Promise<string> {
+  const salt = randomBytes(SCRYPT_SALT_BYTES).toString("hex");
+  const derived = await deriveScrypt(password, salt, SCRYPT_KEY_BYTES);
+  return `scrypt$${salt}$${derived.toString("hex")}`;
+}
+
+async function verifyScryptHash(password: string, storedHash: string): Promise<boolean> {
   const parts = storedHash.split("$");
   if (parts.length !== 3 || parts[0] !== "scrypt") {
     return false;
@@ -94,13 +220,51 @@ function verifyScryptHash(password: string, storedHash: string): boolean {
   }
   try {
     const expectedBuf = Buffer.from(expectedHex, "hex");
-    const derivedBuf = scryptSync(password, salt, expectedBuf.length);
+    if (expectedBuf.length === 0) {
+      return false;
+    }
+    const derivedBuf = await deriveScrypt(password, salt, expectedBuf.length);
     if (derivedBuf.length !== expectedBuf.length) {
       return false;
     }
     return timingSafeEqual(derivedBuf, expectedBuf);
   } catch {
     return false;
+  }
+}
+
+/**
+ * 环境变量初始口令的惰性 scrypt 校验器（仅存于内存，不落盘）。
+ * 替代原先的快速 SHA-256 比对：那会让未改密的实例成为可离线高速爆破的口令 oracle。
+ */
+type EnvPasswordVerifier = { salt: string; derived: Buffer };
+let envVerifier: { fingerprint: string; verifier: EnvPasswordVerifier } | null = null;
+let envVerifierPending: Promise<EnvPasswordVerifier> | null = null;
+
+function getEnvPasswordFingerprint(initialPassword: string): string {
+  return createHash("sha256").update(`hnc-env-pw:${initialPassword}`).digest("hex");
+}
+
+async function getEnvPasswordVerifier(initialPassword: string): Promise<EnvPasswordVerifier> {
+  const fingerprint = getEnvPasswordFingerprint(initialPassword);
+  if (envVerifier && envVerifier.fingerprint === fingerprint) {
+    return envVerifier.verifier;
+  }
+
+  if (!envVerifierPending) {
+    envVerifierPending = (async () => {
+      const salt = randomBytes(SCRYPT_SALT_BYTES).toString("hex");
+      const derived = await deriveScrypt(initialPassword, salt, SCRYPT_KEY_BYTES);
+      const verifier = { salt, derived: Buffer.from(derived) };
+      envVerifier = { fingerprint, verifier };
+      return verifier;
+    })();
+  }
+
+  try {
+    return await envVerifierPending;
+  } finally {
+    envVerifierPending = null;
   }
 }
 
@@ -133,6 +297,34 @@ export function isAdminPasswordConfigured(): boolean {
   return readStoredAuthRecord() !== null || getInitialAdminPassword() !== null;
 }
 
+function isEnvTruthy(name: string): boolean {
+  return process.env[name]?.trim() === "true";
+}
+
+/** 未持久化自定义密码时，必须先改密；ALLOW_FORCED_CHANGE_SKIP=true 仅供本地开发绕过。 */
+export function isForcedPasswordChangeRequired(): boolean {
+  if (readStoredAuthRecord() !== null) {
+    return false;
+  }
+  return !isEnvTruthy("ALLOW_FORCED_CHANGE_SKIP");
+}
+
+export function isWeakInitialPasswordGateActive(): boolean {
+  if (readStoredAuthRecord() !== null) {
+    return false;
+  }
+  if (isEnvTruthy("ALLOW_WEAK_INITIAL_PASSWORD")) {
+    return false;
+  }
+  const initial = getInitialAdminPassword();
+  return initial !== null && isWeakPassword(initial);
+}
+
+/** 是否启用了 MFA 逃生舱（运维在数据目录放置 MFA_DISABLED 文件）。 */
+export function isMfaBypassActive(): boolean {
+  return existsSync(join(getDataDir(), MFA_BYPASS_FILE_NAME));
+}
+
 /**
  * 获取当前管理员密码配置状态，供设置页展示。
  */
@@ -142,17 +334,23 @@ export function getAuthPasswordStatus(): AuthPasswordStatus {
     return {
       source: "custom",
       updatedAt: stored.updatedAt,
+      mustChangePassword: false,
+      weakPasswordRejected: false,
     };
   }
   if (getInitialAdminPassword()) {
     return {
       source: "initial",
       updatedAt: null,
+      mustChangePassword: isForcedPasswordChangeRequired(),
+      weakPasswordRejected: isWeakInitialPasswordGateActive(),
     };
   }
   return {
     source: "unconfigured",
     updatedAt: null,
+    mustChangePassword: false,
+    weakPasswordRejected: false,
   };
 }
 
@@ -161,7 +359,7 @@ export function getAuthPasswordStatus(): AuthPasswordStatus {
  * 绑定当前生效的密码凭证（自定义密码哈希与会话版本，或初始密码）以及可选的 AUTH_SECRET；
  * 一旦密码变更，所有旧会话将立即失效。
  */
-function getActiveSigningKey(): Buffer | null {
+export function getActiveSigningKey(): Buffer | null {
   const extraSecret = process.env.AUTH_SECRET ?? "";
   const stored = readStoredAuthRecord();
   if (stored) {
@@ -183,10 +381,31 @@ function getActiveSigningKey(): Buffer | null {
 }
 
 /**
+ * 恢复码的 HMAC 密钥。刻意不含 sessionVersion：
+ * 改密与 2FA 开关都会轮换 sessionVersion，若复用 getActiveSigningKey() 会静默作废全部恢复码。
+ */
+let recoveryKeyCache: { passwordHash: string; key: Buffer } | null = null;
+
+export function getRecoveryHmacKey(): Buffer | null {
+  const stored = readStoredAuthRecord();
+  if (!stored) {
+    return null;
+  }
+  if (recoveryKeyCache && recoveryKeyCache.passwordHash === stored.passwordHash) {
+    return recoveryKeyCache.key;
+  }
+  const key = createHmac("sha256", stored.passwordHash)
+    .update(`hnc-recovery:v1:${process.env.AUTH_SECRET ?? ""}`)
+    .digest();
+  recoveryKeyCache = { passwordHash: stored.passwordHash, key };
+  return key;
+}
+
+/**
  * 常量时间密码比对，防止计时侧信道攻击。
  * 若已在设置页修改过密码，则仅校验自定义密码哈希，初始密码不再有效。
  */
-export function verifyAdminPassword(inputPassword: string): boolean {
+export async function verifyAdminPassword(inputPassword: string): Promise<boolean> {
   if (!inputPassword) {
     return false;
   }
@@ -201,9 +420,24 @@ export function verifyAdminPassword(inputPassword: string): boolean {
     return false;
   }
 
-  const inputHash = createHash("sha256").update(inputPassword).digest();
-  const expectedHash = createHash("sha256").update(initialPassword).digest();
-  return timingSafeEqual(inputHash, expectedHash);
+  const { salt, derived } = await getEnvPasswordVerifier(initialPassword);
+  const inputBuf = await deriveScrypt(inputPassword, salt, derived.length);
+  if (inputBuf.length !== derived.length) {
+    return false;
+  }
+  return timingSafeEqual(inputBuf, derived);
+}
+
+/**
+ * 轮换会话版本：所有已签发的会话立即失效（含被窃取的旧 Cookie）。
+ */
+export function rotateSessionVersion(): boolean {
+  const stored = readStoredAuthRecord();
+  if (!stored) {
+    return false;
+  }
+  writeStoredAuthRecord({ ...stored, sessionVersion: randomBytes(16).toString("hex") });
+  return true;
 }
 
 /**
@@ -211,53 +445,256 @@ export function verifyAdminPassword(inputPassword: string): boolean {
  * 1. 校验当前密码正确；
  * 2. 校验新密码长度与有效性；
  * 3. 使用 scrypt 加盐哈希持久化至 data/auth.json，并轮换 sessionVersion 使旧会话立即失效。
+ * 自定义密码生效后，环境变量里的初始密码即刻失效，强制改密流程随之退出。
  */
-export function updateAdminPassword(
+export async function updateAdminPassword(
   currentPassword: string,
   newPassword: string,
-): AuthPasswordStatus {
+): Promise<AuthPasswordStatus> {
   if (!isAdminPasswordConfigured()) {
-    throw new Error("服务端尚未配置管理员密码，无法修改。");
+    throw new AuthError("服务端尚未配置管理员密码，无法修改。", 503);
   }
 
-  if (!verifyAdminPassword(currentPassword)) {
-    throw new Error("当前密码不正确，请核对后重试。");
+  if (!verifyInputShape(currentPassword) || !(await verifyAdminPassword(currentPassword))) {
+    throw new AuthError("当前密码不正确，请核对后重试。", 401);
   }
 
   if (newPassword.trim().length === 0) {
-    throw new Error("新密码不能为空或仅包含空白字符。");
+    throw new AuthError("新密码不能为空或仅包含空白字符。", 400);
   }
 
   if (newPassword.length < MIN_ADMIN_PASSWORD_LENGTH) {
-    throw new Error(`新密码长度至少需要 ${MIN_ADMIN_PASSWORD_LENGTH} 位。`);
+    throw new AuthError(`新密码长度至少需要 ${MIN_ADMIN_PASSWORD_LENGTH} 位。`, 400);
+  }
+
+  if (isWeakPassword(newPassword)) {
+    throw new AuthError("新密码过于常见，无法用于公网暴露的管理面板。", 400);
   }
 
   if (newPassword === currentPassword) {
-    throw new Error("新密码不能与当前密码相同。");
+    throw new AuthError("新密码不能与当前密码相同。", 400);
   }
 
   const nowIso = new Date().toISOString();
+  const previous = readStoredAuthRecord();
   const record: StoredAuthRecord = {
     version: 1,
-    passwordHash: hashPasswordScrypt(newPassword),
+    passwordHash: await hashPasswordScrypt(newPassword),
     sessionVersion: randomBytes(16).toString("hex"),
     updatedAt: nowIso,
+    // 改密不影响已注册的 2FA；若希望连 2FA 一起重置，请显式走关闭流程
+    totp: previous?.totp,
+    recoveryCodes: previous?.recoveryCodes,
   };
   writeStoredAuthRecord(record);
 
   return {
     source: "custom",
     updatedAt: nowIso,
+    mustChangePassword: false,
+    weakPasswordRejected: false,
+  };
+}
+
+function verifyInputShape(value: string): boolean {
+  return typeof value === "string" && value.length > 0 && value.length <= 1024;
+}
+
+export type MfaStatus = {
+  enabled: boolean;
+  bypassedByFile: boolean;
+  recoveryRemaining: number;
+  recoveryTotal: number;
+  enabledAt: string | null;
+};
+
+export function getMfaStatus(): MfaStatus {
+  const stored = readStoredAuthRecord();
+  const recoveryCodes = stored?.recoveryCodes ?? [];
+  return {
+    enabled: stored?.totp !== undefined,
+    bypassedByFile: isMfaBypassActive(),
+    recoveryRemaining: recoveryCodes.filter((entry) => entry.usedAt === null).length,
+    recoveryTotal: recoveryCodes.length,
+    enabledAt: stored?.totp?.enabledAt ?? null,
+  };
+}
+
+/**
+ * 登记 2FA：先验证用户确实握有 Authenticator（否则可被无成本写入），再落盘并轮换会话。
+ * 返回一次性展示用的恢复码明文，库内仅存 keyed HMAC。
+ */
+export async function enableMfa(
+  secret: string,
+  confirmCode: string,
+  recoveryCodes: string[],
+): Promise<{ recoveryCodes: string[] }> {
+  const stored = readStoredAuthRecord();
+  if (!stored) {
+    throw new AuthError("请先完成管理员密码修改，再启用两步验证。", 409);
+  }
+
+  const { verifyTotpCode } = await import("./security/totp");
+  const verification = await verifyTotpCode(secret, confirmCode);
+  if (!verification.ok) {
+    throw new AuthError("验证码不正确或已过期，请重试。", 401);
+  }
+
+  const key = getRecoveryHmacKey();
+  if (!key) {
+    throw new AuthError("无法派生恢复码密钥，请检查密码配置。", 500);
+  }
+
+  const nowIso = new Date().toISOString();
+  const { hashRecoveryCode } = await import("./security/totp");
+  const hashed = recoveryCodes
+    .map((code) => hashRecoveryCode(code, key))
+    .filter((entry): entry is string => entry !== null)
+    .map((hmac) => ({ hmac, usedAt: null }));
+
+  writeStoredAuthRecord({
+    ...stored,
+    sessionVersion: randomBytes(16).toString("hex"),
+    updatedAt: nowIso,
+    totp: { secret, enabledAt: nowIso, lastTimeStep: verification.timeStep },
+    recoveryCodes: hashed,
+  });
+
+  return { recoveryCodes };
+}
+
+export type DisableMfaInput = {
+  password: string;
+  code?: string;
+  recoveryCode?: string;
+};
+
+/**
+ * 关闭 2FA：仅凭密码不足以关闭（那会把 2FA 降级回单因素），
+ * 必须再带一个有效 TOTP 码或恢复码；文件逃生舱是唯一例外，由 isMfaBypassActive() 显式承担。
+ */
+export async function disableMfa(input: DisableMfaInput): Promise<void> {
+  const stored = readStoredAuthRecord();
+  if (!stored || !stored.totp) {
+    throw new AuthError("当前未启用两步验证。", 409);
+  }
+
+  if (!(await verifyAdminPassword(input.password))) {
+    throw new AuthError("当前密码不正确，请核对后重试。", 401);
+  }
+
+  if (!isMfaBypassActive()) {
+    const verified = await verifyStoredMfaCode({
+      code: input.code,
+      recoveryCode: input.recoveryCode,
+      consumeRecovery: false,
+    });
+    if (!verified.ok) {
+      throw new AuthError("需要提供有效的验证器动态码或恢复码才能关闭两步验证。", 401);
+    }
+  }
+
+  writeStoredAuthRecord({
+    ...stored,
+    sessionVersion: randomBytes(16).toString("hex"),
+    updatedAt: new Date().toISOString(),
+    totp: undefined,
+    recoveryCodes: undefined,
+  });
+}
+
+export type MfaVerifyInput = {
+  code?: string;
+  recoveryCode?: string;
+  consumeRecovery?: boolean;
+};
+
+export type MfaVerifyResult = {
+  ok: boolean;
+  via?: "totp" | "recovery";
+  recoveryRemaining?: number;
+};
+
+/**
+ * 校验已启用 2FA 的记录：动态码走一次性语义（afterTimeStep），恢复码用后标记消耗。
+ * 恢复码命中时若不落盘标记，则可无限复用。
+ */
+export async function verifyStoredMfaCode(input: MfaVerifyInput): Promise<MfaVerifyResult> {
+  const stored = readStoredAuthRecord();
+  if (!stored?.totp) {
+    return { ok: false };
+  }
+
+  const { verifyTotpCode } = await import("./security/totp");
+  const totpResult = await verifyTotpCode(
+    stored.totp.secret,
+    input.code ?? "",
+    stored.totp.lastTimeStep,
+  );
+  if (totpResult.ok) {
+    writeStoredAuthRecord({
+      ...stored,
+      totp: { ...stored.totp, lastTimeStep: totpResult.timeStep ?? stored.totp.lastTimeStep },
+    });
+    return { ok: true, via: "totp" };
+  }
+
+  const recoveryCode = input.recoveryCode?.trim();
+  if (!recoveryCode) {
+    return { ok: false };
+  }
+
+  const key = getRecoveryHmacKey();
+  const codes = stored.recoveryCodes ?? [];
+  if (!key || codes.length === 0) {
+    return { ok: false };
+  }
+
+  // 只在「未消耗」的条目里匹配：否则用后仍会命中，等于恢复码可无限重放
+  const { matchRecoveryCode } = await import("./security/totp");
+  const candidates: { index: number; hmac: string }[] = [];
+  for (let index = 0; index < codes.length; index += 1) {
+    if (codes[index].usedAt === null) {
+      candidates.push({ index, hmac: codes[index].hmac });
+    }
+  }
+  if (candidates.length === 0) {
+    return { ok: false };
+  }
+
+  const hit = matchRecoveryCode(
+    recoveryCode,
+    candidates.map((entry) => ({ hmac: entry.hmac })),
+    key,
+  );
+  if (hit < 0) {
+    return { ok: false };
+  }
+  const matchedIndex = candidates[hit].index;
+
+  const nextCodes = [...codes];
+  if (input.consumeRecovery !== false) {
+    nextCodes[matchedIndex] = { ...nextCodes[matchedIndex], usedAt: new Date().toISOString() };
+    writeStoredAuthRecord({ ...stored, recoveryCodes: nextCodes });
+  }
+
+  return {
+    ok: true,
+    via: "recovery",
+    recoveryRemaining: nextCodes.filter((entry) => entry.usedAt === null).length,
   };
 }
 
 /**
  * 签发无状态管理员会话 Token。
  */
-export function createSessionToken(nowMs: number = Date.now()): string {
+export function createSessionToken(
+  nowMs: number = Date.now(),
+  scope: SessionScope = "full",
+): string {
   const signingKey = getActiveSigningKey();
   if (!signingKey) {
-    throw new Error("INITIAL_ADMIN_PASSWORD (or ADMIN_PASSWORD) is not configured.");
+    throw new AuthError("INITIAL_ADMIN_PASSWORD (or ADMIN_PASSWORD) is not configured.", 503);
   }
 
   const iat = Math.floor(nowMs / 1000);
@@ -266,6 +703,7 @@ export function createSessionToken(nowMs: number = Date.now()): string {
     iat,
     exp: iat + SESSION_DURATION_SECONDS,
     nonce: randomBytes(12).toString("base64url"),
+    scope,
   };
 
   const encodedPayload = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
@@ -312,7 +750,7 @@ export function verifySessionToken(
 
   try {
     const raw = Buffer.from(encodedPayload, "base64url").toString("utf8");
-    const parsed = JSON.parse(raw) as Partial<SessionPayload>;
+    const parsed = JSON.parse(raw) as Partial<SessionPayload> & { t?: unknown };
     const nowSec = Math.floor((nowMs ?? Date.now()) / 1000);
 
     if (
@@ -320,8 +758,14 @@ export function verifySessionToken(
       typeof parsed.iat !== "number" ||
       typeof parsed.exp !== "number" ||
       typeof parsed.nonce !== "string" ||
-      parsed.exp <= nowSec
+      parsed.exp <= nowSec ||
+      // 与 MFA 挑战令牌做域分离：带 purpose 标记的 token 永远不能当会话用
+      typeof parsed.t === "string"
     ) {
+      return null;
+    }
+
+    if (parsed.scope !== undefined && parsed.scope !== "full" && parsed.scope !== "setup") {
       return null;
     }
 

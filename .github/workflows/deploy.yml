@@ -19,8 +19,47 @@ env:
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
+  quality:
+    name: Quality Gate (vp check + vp test)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # 与 Dockerfile 的 node:24-slim 基础镜像保持一致（仓库无 .nvmrc / engines 字段）
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12.28.0
+
+      # 注意：这里刻意不使用 --ignore-scripts。
+      # packages/{liquid-glass,aceternity-ui,magic-ui} 的组件源码**没有**提交进仓库
+      # （仓库里只有 package.json 与 scripts/sync.mjs），vp check / next build 都依赖
+      # postinstall 从上游 registry 拉取同步。副作用是 CI 对三个外部站点（含
+      # magicui.design）的网络可达性敏感——若某天 sync 失败导致 quality 变红，
+      # 优先排查上游可达性，或将同步产物纳入版本管理后再改用 --ignore-scripts。
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      # 生成 next-env.d.ts 与 .next 路由类型（PageProps/LayoutProps 等全局类型来源；
+      # 该文件 gitignore，缺失时 vp check 的 tsc 会直接报 TS2304）
+      - name: Generate Next.js route types
+        run: pnpm exec next typegen
+
+      - name: Type check / lint / format check
+        run: pnpm exec vp check
+
+      - name: Unit tests
+        run: pnpm exec vp test
+
   build-and-push:
     name: Build & Push x86 Docker Image
+    needs: [quality]
     runs-on: ubuntu-latest
     outputs:
       image_tag: ${{ steps.meta.outputs.tags }}
