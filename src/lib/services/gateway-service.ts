@@ -230,7 +230,7 @@ export async function deployServicesToGateways(
 
   const okCount = results.filter((r) => r.ok).length;
   onLog?.(`\n[services] 下发汇总：成功 ${okCount}/${results.length} 台节点。\n`);
-  return saveServiceDeployResults(results);
+  return await saveServiceDeployResults(results);
 }
 
 async function fetchIncrementalLogLines(
@@ -326,7 +326,7 @@ export async function collectTrafficLogsFromGateways(): Promise<ServiceLogCollec
     insertedStream,
     errors,
   };
-  saveLogCollectSummary(summary);
+  await saveLogCollectSummary(summary);
   return summary;
 }
 
@@ -515,6 +515,6 @@ export async function verifyNginxNodes(
   );
 
   const capabilities = Object.fromEntries(entries);
-  const nextState = saveNginxNodeCapabilities(capabilities);
+  const nextState = await saveNginxNodeCapabilities(capabilities);
   return { state: nextState, capabilities };
 }

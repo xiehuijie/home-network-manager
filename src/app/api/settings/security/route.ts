@@ -44,7 +44,7 @@ export async function POST(request: Request) {
   }
 
   try {
-    const status = updateAdminPassword(currentPassword, newPassword);
+    const status = await updateAdminPassword(currentPassword, newPassword);
     // 密码更新后立即刷新当前浏览器的会话 Cookie，避免当前操作者被踢出，同时其他设备旧会话全部失效
     await setServerSessionCookie();
     return NextResponse.json({ ok: true, status });

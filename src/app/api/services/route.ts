@@ -32,6 +32,6 @@ export async function PUT(request: Request) {
     ? body.targetHostIds.filter((x): x is string => typeof x === "string")
     : [];
 
-  const state = setTargetGatewayHosts(hostIds);
+  const state = await setTargetGatewayHosts(hostIds);
   return NextResponse.json(buildServicesApiPayload(state));
 }

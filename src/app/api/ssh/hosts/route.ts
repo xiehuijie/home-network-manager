@@ -75,7 +75,7 @@ export async function POST(request: Request) {
     );
   }
 
-  const created = createSshHost({
+  const created = await createSshHost({
     name,
     host,
     port,

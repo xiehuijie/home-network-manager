@@ -48,12 +48,12 @@ export async function POST(request: Request) {
       const hostIds = Array.isArray(body.hostIds)
         ? body.hostIds.filter((x): x is string => typeof x === "string")
         : [];
-      const state = syncSelectedMeshNodes(hostIds);
+      const state = await syncSelectedMeshNodes(hostIds);
       return NextResponse.json(buildWorkspaceResponse(state));
     }
 
     if (body.action === "rotate-node-key" && typeof body.hostId === "string") {
-      const state = rotateMeshNodeKeys(body.hostId);
+      const state = await rotateMeshNodeKeys(body.hostId);
       return NextResponse.json(buildWorkspaceResponse(state));
     }
 
@@ -88,7 +88,7 @@ export async function PUT(request: Request) {
   }
 
   try {
-    const state = saveMeshGlobalAndNodes({
+    const state = await saveMeshGlobalAndNodes({
       global: body.global,
       roaming: body.roaming,
       nodes: body.nodes,

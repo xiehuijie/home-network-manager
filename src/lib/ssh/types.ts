@@ -60,12 +60,12 @@ export type SshHostRecord = {
   createdAt: string;
   updatedAt: string;
   lastConnectedAt?: string;
-  /** 持久化最近一次成功采集的系统信息（主机离线或服务重启后依然可展示历史信息） */
-  lastTelemetry?: SshHostTelemetry;
 };
 
 /** 暴露给前端展示的主机配置视图（私有自托管面板，编辑时可查看与修改私钥） */
 export type SshHostPublic = Omit<SshHostRecord, "password" | "passphrase"> & {
+  /** 最近一次成功采集的系统信息（来自独立遥测存储 ssh-telemetry.json） */
+  lastTelemetry?: SshHostTelemetry;
   hasPassword: boolean;
   hasPrivateKey: boolean;
   hasPassphrase: boolean;

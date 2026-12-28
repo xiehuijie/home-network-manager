@@ -90,7 +90,7 @@ describe("auth utilities", () => {
     expect(verifySessionToken(token)).toBeNull();
   });
 
-  it("persists custom password in data/auth.json, invalidates initial password and old sessions, and falls back when auth.json is deleted", () => {
+  it("persists custom password in data/auth.json, invalidates initial password and old sessions, and falls back when auth.json is deleted", async () => {
     const oldToken = createSessionToken();
     expect(verifySessionToken(oldToken)).not.toBeNull();
 
@@ -100,7 +100,7 @@ describe("auth utilities", () => {
       "至少需要 8 位",
     );
 
-    const updated = updateAdminPassword("test-master-password-2026", "new-strong-pass-2026");
+    const updated = await updateAdminPassword("test-master-password-2026", "new-strong-pass-2026");
     expect(updated.source).toBe("custom");
     expect(updated.updatedAt).toBeTruthy();
     expect(getAuthPasswordStatus().source).toBe("custom");

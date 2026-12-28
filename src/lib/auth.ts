@@ -1,6 +1,7 @@
 import { createHash, createHmac, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+
+import { createJsonStore, type JsonStore } from "./storage/json-store";
+import { fLiteral, fOptional, fString, object, withFallback, type Field } from "./storage/schema";
 
 export const AUTH_COOKIE_NAME = "hnc_session";
 /** 默认会话有效期：7 天（秒） */
@@ -28,53 +29,17 @@ type StoredAuthRecord = {
   updatedAt: string;
 };
 
-function getDataDir(): string {
-  const custom = process.env.DATA_DIR?.trim();
-  return custom ? resolve(custom) : resolve(process.cwd(), "data");
-}
+const authRecordField: Field<StoredAuthRecord> = object({
+  version: fLiteral<1>(1),
+  passwordHash: fString({ pattern: /^scrypt\$[0-9a-f]+\$[0-9a-f]+$/ }),
+  sessionVersion: fString({ nonEmpty: true }),
+  updatedAt: withFallback(fOptional(fString()), () => new Date(0).toISOString()),
+});
 
-function getAuthFilePath(): string {
-  return join(getDataDir(), "auth.json");
-}
+const authStore: JsonStore<StoredAuthRecord> = createJsonStore("auth.json", authRecordField);
 
 function readStoredAuthRecord(): StoredAuthRecord | null {
-  const filePath = getAuthFilePath();
-  if (!existsSync(filePath)) {
-    return null;
-  }
-
-  try {
-    const raw = readFileSync(filePath, "utf8");
-    const parsed = JSON.parse(raw) as Partial<StoredAuthRecord>;
-    if (
-      parsed.version !== 1 ||
-      typeof parsed.passwordHash !== "string" ||
-      !parsed.passwordHash.startsWith("scrypt$") ||
-      typeof parsed.sessionVersion !== "string" ||
-      parsed.sessionVersion.length === 0
-    ) {
-      return null;
-    }
-
-    return {
-      version: 1,
-      passwordHash: parsed.passwordHash,
-      sessionVersion: parsed.sessionVersion,
-      updatedAt:
-        typeof parsed.updatedAt === "string" ? parsed.updatedAt : new Date(0).toISOString(),
-    };
-  } catch {
-    return null;
-  }
-}
-
-function writeStoredAuthRecord(record: StoredAuthRecord): void {
-  const dir = getDataDir();
-  mkdirSync(dir, { recursive: true });
-  const filePath = getAuthFilePath();
-  const tempPath = `${filePath}.tmp`;
-  writeFileSync(tempPath, JSON.stringify(record, null, 2), "utf8");
-  renameSync(tempPath, filePath);
+  return authStore.read();
 }
 
 function hashPasswordScrypt(password: string): string {
@@ -215,7 +180,7 @@ export function verifyAdminPassword(inputPassword: string): boolean {
 export function updateAdminPassword(
   currentPassword: string,
   newPassword: string,
-): AuthPasswordStatus {
+): Promise<AuthPasswordStatus> {
   if (!isAdminPasswordConfigured()) {
     throw new Error("服务端尚未配置管理员密码，无法修改。");
   }
@@ -243,12 +208,11 @@ export function updateAdminPassword(
     sessionVersion: randomBytes(16).toString("hex"),
     updatedAt: nowIso,
   };
-  writeStoredAuthRecord(record);
 
-  return {
-    source: "custom",
+  return authStore.write(record).then(() => ({
+    source: "custom" as const,
     updatedAt: nowIso,
-  };
+  }));
 }
 
 /**

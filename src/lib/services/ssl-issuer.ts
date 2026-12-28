@@ -417,7 +417,9 @@ export function isCertificateIssuing(certId: string): boolean {
  * 在后端异步启动 ACME 证书签发任务并立即持久化 `status: "issuing"`，
  * 浏览器刷新或切换页面后均可从后端实时获取真实签发状态。
  */
-export function startAcmeCertificateIssuance(certId: string): ServicesWorkspaceState {
+export async function startAcmeCertificateIssuance(
+  certId: string,
+): Promise<ServicesWorkspaceState> {
   const state = readServicesWorkspace();
   const certRecord = state.certificates.find((c) => c.id === certId);
   if (!certRecord) {
@@ -434,7 +436,7 @@ export function startAcmeCertificateIssuance(certId: string): ServicesWorkspaceS
     return state;
   }
 
-  const { state: nextState } = upsertCertificateRecord({
+  const { state: nextState } = await upsertCertificateRecord({
     ...certRecord,
     status: "issuing",
     lastError: undefined,
@@ -508,7 +510,7 @@ export async function issueAcmeCertificate(certId: string): Promise<SslCertifica
     writeCertFiles(certRecord.id, certPem, keyPem);
     const meta = parseX509Metadata(certPem);
 
-    const { cert } = upsertCertificateRecord({
+    const { cert } = await upsertCertificateRecord({
       ...certRecord,
       status: "valid",
       issuer: meta.issuer ?? "Let's Encrypt",
@@ -524,7 +526,7 @@ export async function issueAcmeCertificate(certId: string): Promise<SslCertifica
       if (fn) await fn();
     }
     const message = err instanceof Error ? err.message : "ACME 证书签发失败";
-    upsertCertificateRecord({
+    await upsertCertificateRecord({
       ...certRecord,
       status: "error",
       lastError: message,

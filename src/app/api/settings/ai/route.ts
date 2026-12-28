@@ -53,7 +53,7 @@ export async function POST(request: Request) {
     return NextResponse.json({ ok: false, error: "不支持的服务运营商类型。" }, { status: 400 });
   }
 
-  const { settings, profile } = upsertAiProfile({
+  const { settings, profile } = await upsertAiProfile({
     id: typeof body.id === "string" ? body.id : undefined,
     name,
     provider,
@@ -83,7 +83,7 @@ export async function PATCH(request: Request) {
     return NextResponse.json({ ok: false, error: "请求体格式无效。" }, { status: 400 });
   }
 
-  const settings = updateAiGlobalSettings({
+  const settings = await updateAiGlobalSettings({
     enabled: typeof body.enabled === "boolean" ? body.enabled : undefined,
     defaultProfileId:
       typeof body.defaultProfileId === "string" || body.defaultProfileId === null
@@ -108,6 +108,6 @@ export async function DELETE(request: Request) {
     return NextResponse.json({ ok: false, error: "缺少配置 ID。" }, { status: 400 });
   }
 
-  const settings = deleteAiProfile(id);
+  const settings = await deleteAiProfile(id);
   return NextResponse.json({ ok: true, settings });
 }

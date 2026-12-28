@@ -24,7 +24,7 @@ export async function PUT(request: Request, context: RouteContext) {
   }
 
   const fingerprint = typeof body.fingerprint === "string" ? body.fingerprint.trim() : "";
-  const updated = setSshHostTrustedFingerprint(id, fingerprint || undefined);
+  const updated = await setSshHostTrustedFingerprint(id, fingerprint || undefined);
   if (!updated) {
     return NextResponse.json({ ok: false, error: "未找到该主机配置。" }, { status: 404 });
   }
@@ -39,7 +39,7 @@ export async function DELETE(_request: Request, context: RouteContext) {
   }
 
   const { id } = await context.params;
-  const updated = setSshHostTrustedFingerprint(id, undefined);
+  const updated = await setSshHostTrustedFingerprint(id, undefined);
   if (!updated) {
     return NextResponse.json({ ok: false, error: "未找到该主机配置。" }, { status: 404 });
   }
