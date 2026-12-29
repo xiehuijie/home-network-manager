@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 
+import { pruneLanServicesForHost } from "@/lib/lan-proxy/registry";
 import { pruneOrphanedMeshHosts } from "@/lib/mesh/store";
 import { pruneOrphanedProxyHosts } from "@/lib/proxy/store";
 import { pruneOrphanedServiceHosts } from "@/lib/services/store";
@@ -132,11 +133,12 @@ export async function DELETE(_request: Request, context: RouteContext) {
     return NextResponse.json({ ok: false, error: "未找到该主机配置。" }, { status: 404 });
   }
 
-  // 同步清理组网、透明代理与服务管理工作区中对该已删除主机的引用
+  // 同步清理组网、透明代理、服务工作区与内网代理注册表中对该已删除主机的引用
   const validHostIds = new Set(listSshHostRecords().map((h) => h.id));
   pruneOrphanedMeshHosts(validHostIds);
   pruneOrphanedProxyHosts(validHostIds);
   pruneOrphanedServiceHosts(validHostIds);
+  pruneLanServicesForHost(id);
 
   return NextResponse.json({ ok: true });
 }

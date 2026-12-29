@@ -1,4 +1,5 @@
 import { withHostDeployLock } from "../deploy/host-lock";
+import { syncLanServicesFromSoftwareSnapshots } from "../lan-proxy/auto-register";
 import { runWithTaskActivity } from "../ssh/executor";
 import type { SshExecutionMeta } from "../ssh/types";
 import { JsonFileStore } from "../storage/json-store";
@@ -119,6 +120,13 @@ export class HostSoftwareService {
     const all = readAllPersistedStates();
     all[state.hostId] = state;
     writeAllPersistedStates(all);
+    // 注册表是探测结果的衍生视图，同步失败绝不能影响软件状态落盘。
+    // 与上方写入一样保持同步执行：Node 单线程下这段读-改-写不会被打断。
+    try {
+      syncLanServicesFromSoftwareSnapshots(state.hostId, state.software);
+    } catch (err) {
+      console.warn("[lan-proxy] 同步内网服务注册表失败:", err);
+    }
   }
 
   /**

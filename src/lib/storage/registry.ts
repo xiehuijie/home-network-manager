@@ -11,6 +11,7 @@ export const DATA_FILES = {
   wireguardMesh: "wireguard-mesh.json",
   transparentProxy: "transparent-proxy.json",
   servicesGateway: "services-gateway.json",
+  lanProxy: "lan-proxy.json",
   githubAccess: "github-access.json",
   aiSettings: "ai-settings.json",
   // 辅助缓存（参与备份 auxiliary 段）
@@ -28,6 +29,7 @@ export const CORE_JSON_FILES = [
   DATA_FILES.wireguardMesh,
   DATA_FILES.transparentProxy,
   DATA_FILES.servicesGateway,
+  DATA_FILES.lanProxy,
   DATA_FILES.githubAccess,
   DATA_FILES.aiSettings,
 ] as const;

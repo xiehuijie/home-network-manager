@@ -380,12 +380,16 @@ export function ProxyView() {
 
   const openVisualPanel = (host: SshHostPublic) => {
     const port = draft?.externalControllerPort ?? state?.config.externalControllerPort ?? 9090;
+    const bindHost = draft?.externalControllerBind ?? state?.config.externalControllerBind;
     const secret = draft?.secret ?? state?.config.secret ?? "";
     openServicePreview({
       title: `Mihomo 可视化面板 (Zashboard) · ${host.name}`,
       subtitle: secret
         ? `Node 后端 SSH 隧道同域转发 · 127.0.0.1:${port}/ui/ · Secret: ${secret}`
         : `Node 后端 SSH 隧道同域转发 · 127.0.0.1:${port}/ui/`,
+      lanServiceOriginKey: `software:${host.id}:mihomo`,
+      lanServiceName: `Mihomo 可视化面板 · ${host.name}`,
+      bindHost,
       mode: "ssh",
       hostId: host.id,
       targetHost: "127.0.0.1",

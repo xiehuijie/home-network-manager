@@ -160,7 +160,9 @@ export class MihomoSoftware extends ManagedSoftware {
       }
 
       if (uiOk) {
-        const portMatch = /:(\d+)$/.exec(controller || ":9090");
+        const rawController = controller || ":9090";
+        const controllerHost = /^(.*):\d+$/.exec(rawController)?.[1]?.trim() ?? "";
+        const portMatch = /:(\d+)$/.exec(rawController);
         const port = portMatch ? Number(portMatch[1]) : 9090;
         if (Number.isFinite(port) && port >= 1 && port <= 65535) {
           webPreview = {
@@ -168,6 +170,7 @@ export class MihomoSoftware extends ManagedSoftware {
             port,
             scheme: "http",
             path: "/ui/",
+            bindHost: controllerHost || undefined,
           };
         }
       }

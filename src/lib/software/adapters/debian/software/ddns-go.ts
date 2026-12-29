@@ -115,6 +115,7 @@ export class DdnsGoSoftware extends ManagedSoftware {
 
       if (!noWeb) {
         const rawListen = listenMatch?.[1] ?? ":9876";
+        const listenHost = /^(.*):\d+$/.exec(rawListen)?.[1]?.trim() ?? "";
         const portMatch = /:(\d+)$/.exec(rawListen);
         const port = portMatch ? Number(portMatch[1]) : 9876;
         if (Number.isFinite(port) && port >= 1 && port <= 65535) {
@@ -123,6 +124,7 @@ export class DdnsGoSoftware extends ManagedSoftware {
             port,
             scheme: "http",
             path: "/",
+            bindHost: listenHost || undefined,
           };
         }
       }

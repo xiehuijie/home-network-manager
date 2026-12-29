@@ -23,6 +23,8 @@ export type PreviewProxySession = {
   initialPath: string;
   /** 绑定的父域名（如 home-net.geek213.cn） */
   parentDomain?: string;
+  /** 来源的内网服务注册表记录 ID（仅用于会话去重与展示归因） */
+  serviceId?: string;
   createdAt: number;
   lastAccessAt: number;
 };
@@ -36,6 +38,7 @@ export type CreatePreviewSessionInput = {
   scheme?: PreviewProxyScheme;
   initialPath?: string;
   parentDomain?: string;
+  serviceId?: string;
 };
 
 export type PreviewAccessContext =
@@ -105,7 +108,7 @@ function pruneExpired(): void {
   }
 }
 
-function normalizeInitialPath(raw?: string): string {
+export function normalizeInitialPath(raw?: string): string {
   const trimmed = (raw ?? "/").trim();
   if (!trimmed) return "/";
   return trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
@@ -257,6 +260,7 @@ export function createSubdomainPreviewSession(
 
   for (const existing of sessions.values()) {
     if (
+      existing.serviceId === input.serviceId?.trim() &&
       existing.mode === input.mode &&
       existing.hostId === input.hostId &&
       existing.targetHost === targetHost &&
@@ -286,6 +290,7 @@ export function createSubdomainPreviewSession(
       scheme,
       initialPath,
       parentDomain,
+      serviceId: input.serviceId?.trim(),
       createdAt: now,
       lastAccessAt: now,
     };

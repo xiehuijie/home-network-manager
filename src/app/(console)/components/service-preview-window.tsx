@@ -13,14 +13,24 @@ export type ServicePreviewTarget = {
   title: string;
   /** 可选自定义副标题；未指定时自动显示实际工作模式（内网直连 / 泛域名安全隧道） */
   subtitle?: string;
+  /** 内网反向代理注册表记录 ID，优先于下面的显式目标字段 */
+  lanServiceId?: string;
+  /** 按来源标识按需注册并打开（幂等，重复打开不会产生新记录） */
+  lanServiceOriginKey?: string;
+  /** 配合 lanServiceOriginKey 注册时使用的服务名称 */
+  lanServiceName?: string;
+  /** 服务在远端主机上的真实绑定地址，用于推导上游解析策略 */
+  bindHost?: string;
+  /** 查询参数（不含前导 ?），覆盖注册表记录里的默认值 */
+  query?: string;
   /** 转发方式：ssh = 通过目标主机 SSH 隧道访问本机端口；direct = 后端直接访问内网 IP:Port */
-  mode: "ssh" | "direct";
+  mode?: "ssh" | "direct";
   /** mode=ssh 时的目标主机 ID */
   hostId?: string;
   /** 目标地址（ssh 模式默认 127.0.0.1；direct 模式为内网 IP/域名） */
   targetHost?: string;
-  /** 目标端口 */
-  targetPort: number;
+  /** 目标端口；走注册表时可省略，由记录里的端口决定 */
+  targetPort?: number;
   /** 协议（默认 http） */
   scheme?: "http" | "https";
   /** 初始访问路径（默认 "/"） */
@@ -82,12 +92,17 @@ export function ServicePreviewWindow({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           title: t.title,
+          lanServiceId: t.lanServiceId,
+          lanServiceOriginKey: t.lanServiceOriginKey,
+          lanServiceName: t.lanServiceName,
+          bindHost: t.bindHost,
+          query: t.query,
           mode: t.mode,
           hostId: t.hostId,
-          targetHost: t.targetHost ?? "127.0.0.1",
+          targetHost: t.targetHost,
           targetPort: t.targetPort,
-          scheme: t.scheme ?? "http",
-          initialPath: t.initialPath ?? "/",
+          scheme: t.scheme,
+          initialPath: t.initialPath,
         }),
       });
       const data = (await res.json().catch(() => null)) as {

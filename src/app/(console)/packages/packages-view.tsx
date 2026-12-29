@@ -506,6 +506,9 @@ export function PackagesView() {
     if (action.kind === "web-preview") {
       openServicePreview({
         title: `${item.name} · ${action.label} · ${activeHostName}`,
+        lanServiceOriginKey: `software:${selectedHostId}:${item.id}`,
+        lanServiceName: `${item.name} · ${action.label}`,
+        bindHost: action.preview.bindHost,
         mode: "ssh",
         hostId: selectedHostId,
         targetHost: "127.0.0.1",

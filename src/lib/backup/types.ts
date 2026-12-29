@@ -44,6 +44,7 @@ export type BackupModuleVersionsV1 = {
   traffic: number;
   githubAccess: number;
   aiSettings: number;
+  lanProxy: number;
 };
 
 export type BackupDocumentV1 = {
@@ -62,6 +63,7 @@ export type BackupDocumentV1 = {
     };
     githubAccess: GitHubAccessSettings;
     aiSettings: AiSettingsConfig;
+    lanProxy: import("../lan-proxy/types").LanProxyState;
   };
   auxiliary: {
     sshActivities: SshActivityBackupRow[];

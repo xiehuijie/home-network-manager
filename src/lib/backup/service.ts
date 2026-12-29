@@ -25,6 +25,7 @@ import { readMeshWorkspace } from "../mesh/store";
 import { clearAllPreviewSessions } from "../preview/proxy-session";
 import { readTransparentProxyWorkspace } from "../proxy/store";
 import { hasIssuingCertificates } from "../services/ssl-issuer";
+import { readLanProxyState } from "../lan-proxy/store";
 import { readCertFiles, readServicesWorkspace } from "../services/store";
 import {
   closeTrafficDb,
@@ -161,6 +162,7 @@ export function exportFullBackupBinary(options?: { theme?: ThemePreference }): {
       traffic: 1,
       githubAccess: 1,
       aiSettings: 1,
+      lanProxy: 1,
     },
     core: {
       auth: authRecord,
@@ -173,6 +175,7 @@ export function exportFullBackupBinary(options?: { theme?: ThemePreference }): {
       },
       githubAccess: getGitHubAccessSettings(),
       aiSettings: readAiSettings(),
+      lanProxy: readLanProxyState(),
     },
     auxiliary: {
       sshActivities: sshActivityStore.exportAllRowsForBackup(),
@@ -238,6 +241,7 @@ function buildStagedDataDir(
   writeJsonFile(join(stagingDir, DATA_FILES.servicesGateway), doc.core.services.workspace);
   writeJsonFile(join(stagingDir, DATA_FILES.githubAccess), doc.core.githubAccess);
   writeJsonFile(join(stagingDir, DATA_FILES.aiSettings), doc.core.aiSettings);
+  writeJsonFile(join(stagingDir, DATA_FILES.lanProxy), doc.core.lanProxy);
 
   // 3. SSL 证书链与私钥 PEM 文件
   const certEntries = Object.entries(doc.core.services.certFiles);

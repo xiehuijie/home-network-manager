@@ -54,6 +54,11 @@ export type SoftwareWebPreview = {
   scheme?: "http" | "https";
   /** 初始路径，默认 "/" */
   path?: string;
+  /**
+   * 服务在远端主机上的真实绑定地址（如 `127.0.0.1` / `192.168.10.20`）。
+   * 省略或全网卡写法表示监听所有地址，内网代理据此决定隧道目的地址。
+   */
+  bindHost?: string;
 };
 
 /**

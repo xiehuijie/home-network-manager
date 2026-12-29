@@ -356,6 +356,27 @@ function ProxyNavIcon({ active }: { active: boolean }) {
   );
 }
 
+function LanProxyNavIcon({ active }: { active: boolean }) {
+  return (
+    <svg
+      aria-hidden="true"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={active ? 2.1 : 1.7}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className="size-4.5"
+    >
+      <rect x="3" y="4" width="7" height="6" rx="1.6" />
+      <rect x="14" y="14" width="7" height="6" rx="1.6" />
+      <path d="M10 7h4.5a2 2 0 0 1 2 2v5" />
+      <path d="m14.6 12.6 1.9 1.9 1.9-1.9" />
+      <path d="M6.5 13v4" />
+    </svg>
+  );
+}
+
 function ConsoleNavigationInner({ children }: { children: ReactNode }) {
   const pathname = usePathname();
   const router = useRouter();
@@ -368,6 +389,7 @@ function ConsoleNavigationInner({ children }: { children: ReactNode }) {
   const isPackages = pathname.startsWith("/packages");
   const isMesh = pathname.startsWith("/mesh");
   const isServices = pathname.startsWith("/services");
+  const isLanProxy = pathname.startsWith("/lan-proxy");
   const isProxy = pathname.startsWith("/proxy");
   const isSettings = pathname.startsWith("/settings");
 
@@ -377,6 +399,7 @@ function ConsoleNavigationInner({ children }: { children: ReactNode }) {
     router.prefetch("/packages");
     router.prefetch("/mesh");
     router.prefetch("/services");
+    router.prefetch("/lan-proxy");
     router.prefetch("/proxy");
     router.prefetch("/settings");
   }, [router]);
@@ -424,11 +447,13 @@ function ConsoleNavigationInner({ children }: { children: ReactNode }) {
                       ? "WireGuard 组网管理 · 透明网桥 · 漫游 Hub"
                       : isServices
                         ? "Nginx 服务管理 · 反向代理 · SSL · 流量统计"
-                        : isProxy
-                          ? "Mihomo 透明代理 · TUN / DNS · 可视化控制面板"
-                          : isSettings
-                            ? "系统设置 · AI 助手多模型网关"
-                            : "仪表盘 · 家庭网络概览"}
+                        : isLanProxy
+                          ? "内网反向代理 · 服务注册表 · 泛域名安全隧道"
+                          : isProxy
+                            ? "Mihomo 透明代理 · TUN / DNS · 可视化控制面板"
+                            : isSettings
+                              ? "系统设置 · AI 助手多模型网关"
+                              : "仪表盘 · 家庭网络概览"}
               </p>
             </div>
           </div>
@@ -522,6 +547,21 @@ function ConsoleNavigationInner({ children }: { children: ReactNode }) {
                 onClick={() => navigateTo("/services")}
               >
                 <ServicesNavIcon active={isServices} />
+              </GlassButtonGroupItem>
+
+              <GlassButtonGroupSeparator />
+
+              <GlassButtonGroupItem
+                reveal="内网代理"
+                aria-current={isLanProxy ? "page" : undefined}
+                className={
+                  isLanProxy
+                    ? "sm:[--glass-open:1] font-medium text-sky-700 dark:text-sky-300"
+                    : undefined
+                }
+                onClick={() => navigateTo("/lan-proxy")}
+              >
+                <LanProxyNavIcon active={isLanProxy} />
               </GlassButtonGroupItem>
 
               <GlassButtonGroupSeparator />
