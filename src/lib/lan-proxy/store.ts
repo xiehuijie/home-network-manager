@@ -14,8 +14,8 @@ import {
 } from "./types";
 
 const LAN_SERVICE_HOST_FORBIDDEN = /[\s/\\@?#\0]/;
-/** 空白与控制字符会污染 :3001 用 pathname + search 拼出的 Location 响应头 */
-function hasForbiddenQueryChar(value: string): boolean {
+/** 空白、`#` 与控制字符会污染 :3001 用 pathname + search 拼出的 Location 响应头 */
+function hasForbiddenEntryChar(value: string): boolean {
   if (/[#\s]/.test(value)) return true;
   for (let index = 0; index < value.length; index += 1) {
     const code = value.charCodeAt(index);
@@ -44,7 +44,7 @@ export function isLanServiceHost(value: string): boolean {
 export function normalizeLanServiceQuery(raw?: string): string | undefined {
   const trimmed = (raw ?? "").replace(/^\?+/, "").trim();
   if (!trimmed) return undefined;
-  if (hasForbiddenQueryChar(trimmed)) return undefined;
+  if (hasForbiddenEntryChar(trimmed)) return undefined;
   return trimmed.slice(0, 512);
 }
 
@@ -104,6 +104,11 @@ export function normalizeLanServiceRecord(raw: unknown): LanServiceRecord | null
       ? value.originKey.trim().slice(0, 200)
       : undefined;
 
+  const rawInitialPath =
+    typeof value.initialPath === "string" ? value.initialPath.slice(0, 300) : "";
+  // 入口路径会原样进入 :3001 的 Location 响应头，含 `#` 或控制字符时与其他硬字段一样整条丢弃
+  if (hasForbiddenEntryChar(rawInitialPath.trim())) return null;
+
   const now = new Date().toISOString();
   const query = normalizeLanServiceQuery(typeof value.query === "string" ? value.query : undefined);
 
@@ -124,9 +129,7 @@ export function normalizeLanServiceRecord(raw: unknown): LanServiceRecord | null
     customHost: policy === "custom" ? customHost : undefined,
     port,
     scheme: value.scheme === "https" ? "https" : "http",
-    initialPath: normalizeInitialPath(
-      typeof value.initialPath === "string" ? value.initialPath.slice(0, 300) : undefined,
-    ),
+    initialPath: normalizeInitialPath(rawInitialPath),
     query,
     proxyEnabled: value.proxyEnabled !== false,
     createdAt: isoString(value.createdAt, now),

@@ -21,7 +21,7 @@ import {
 } from "./registry";
 import { normalizeLanServiceQuery, normalizeLanServiceRecord, readLanProxyState } from "./store";
 import { syncLanServicesFromSoftwareSnapshots } from "./auto-register";
-import type { LanServiceRecord } from "./types";
+import type { LanServiceCategory, LanServiceRecord } from "./types";
 
 let prevDataDir: string | undefined;
 let tempDir = "";
@@ -88,6 +88,14 @@ describe("入口路径与查询参数", () => {
   it("已编码参数原样保留，不做二次编码", () => {
     expect(normalizeLanServiceQuery("pwd=a%20b")).toBe("pwd=a%20b");
   });
+
+  it("初始路径含 # 或控制字符时抛错，与查询参数同一套防护", () => {
+    expect(() => buildLanEntryPath({ initialPath: "/ui#frag", query: undefined })).toThrow();
+    expect(() =>
+      buildLanEntryPath({ initialPath: "/\r\nSet-Cookie: x=1", query: undefined }),
+    ).toThrow();
+    expect(buildLanEntryPath({ initialPath: "/ui?tab=1", query: undefined })).toBe("/ui?tab=1");
+  });
 });
 
 describe("normalize 字段白名单", () => {
@@ -139,6 +147,31 @@ describe("normalize 字段白名单", () => {
         upstreamHostPolicy: "custom",
         customHost: "http://evil/p",
         port: 80,
+      }),
+    ).toBeNull();
+  });
+
+  it("初始路径含 # 或控制字符时整条丢弃，读取归一化不抛异常", () => {
+    expect(
+      normalizeLanServiceRecord({
+        id: "d",
+        name: "x",
+        accessMode: "direct",
+        upstreamHostPolicy: "custom",
+        customHost: "10.0.0.1",
+        port: 80,
+        initialPath: "/\r\nSet-Cookie: x=1",
+      }),
+    ).toBeNull();
+    expect(
+      normalizeLanServiceRecord({
+        id: "e",
+        name: "x",
+        accessMode: "direct",
+        upstreamHostPolicy: "custom",
+        customHost: "10.0.0.1",
+        port: 80,
+        initialPath: "/ui#frag",
       }),
     ).toBeNull();
   });
@@ -299,6 +332,31 @@ describe("注册表写入与自动注册", () => {
 
   it("查询参数含非法字符时拒绝保存", () => {
     expect(() => upsertManualLanService({ ...manualInput, query: "pwd=a b" })).toThrow(/查询参数/);
+  });
+
+  it("初始路径含 # 或控制字符时拒绝保存", () => {
+    expect(() => upsertManualLanService({ ...manualInput, initialPath: "/ui#frag" })).toThrow(
+      /初始路径/,
+    );
+    expect(() =>
+      upsertManualLanService({ ...manualInput, initialPath: "/\r\nX-Injected: 1" }),
+    ).toThrow(/初始路径/);
+  });
+
+  it("未声明的服务类别被丢弃而不是写盘后静默消失", () => {
+    const created = upsertManualLanService({
+      ...manualInput,
+      category: "not-a-category" as LanServiceCategory,
+    });
+    expect(created.category).toBeUndefined();
+    expect(listLanServices()[0]?.category).toBeUndefined();
+    expect(upsertManualLanService({ ...manualInput, category: "router" }).category).toBe("router");
+  });
+
+  it("直连模式拒绝回环策略，避免解析到控制台本机", () => {
+    expect(() =>
+      upsertManualLanService({ ...manualInput, upstreamHostPolicy: "loopback" as const }),
+    ).toThrow(/直连内网地址/);
   });
 
   it("自动注册按 originKey 幂等，且不会覆盖用户的停用选择", () => {

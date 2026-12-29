@@ -108,10 +108,24 @@ function pruneExpired(): void {
   }
 }
 
+/** `#`、空白与控制字符会污染泛域名反代用 pathname + search 拼出的 Location 响应头 */
+function hasForbiddenPathChar(path: string): boolean {
+  if (path.includes("#")) return true;
+  for (let index = 0; index < path.length; index += 1) {
+    const code = path.charCodeAt(index);
+    if (code <= 0x20 || code === 0x7f) return true;
+  }
+  return false;
+}
+
 export function normalizeInitialPath(raw?: string): string {
   const trimmed = (raw ?? "/").trim();
   if (!trimmed) return "/";
-  return trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
+  const path = trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
+  if (hasForbiddenPathChar(path)) {
+    throw new Error("初始路径不能包含 #、空格或控制字符。");
+  }
+  return path;
 }
 
 function isValidPort(port: number): boolean {

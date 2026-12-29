@@ -35,6 +35,13 @@ const POLICY_OPTIONS: Array<{ value: LanServiceUpstreamHostPolicy; label: string
   { value: "custom", label: "自定义内网地址" },
 ];
 
+/** 直连模式下 127.0.0.1 指向跑控制台的本机而非目标主机，loopback 策略不可选 */
+function policyOptionsFor(accessMode: "ssh" | "direct") {
+  return accessMode === "direct"
+    ? POLICY_OPTIONS.filter((option) => option.value !== "loopback")
+    : POLICY_OPTIONS;
+}
+
 interface LanServiceModalProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -195,7 +202,7 @@ export function LanServiceModal({
           label="上游地址策略 *"
           value={policy}
           onValueChange={(v) => setPolicy((v as LanServiceUpstreamHostPolicy) ?? "custom")}
-          options={POLICY_OPTIONS}
+          options={policyOptionsFor(accessMode)}
           className={selectClass}
         />
         {policy === "custom" ? (

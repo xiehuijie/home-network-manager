@@ -10,7 +10,7 @@ import {
   getLanService,
   upsertAutoLanService,
 } from "@/lib/lan-proxy/registry";
-import { normalizeLanServiceQuery } from "@/lib/lan-proxy/store";
+import { isLanServiceHost, normalizeLanServiceQuery } from "@/lib/lan-proxy/store";
 import type { LanServiceRecord } from "@/lib/lan-proxy/types";
 import {
   createSubdomainPreviewSession,
@@ -90,6 +90,10 @@ function registerOnDemand(body: Record<string, unknown>): LanServiceRecord | nul
   const targetHost = readOptionalString(body, "targetHost")?.trim() || "127.0.0.1";
   const bindHost = readOptionalString(body, "bindHost")?.trim();
   const existing = findLanServiceByOriginKey(originKey);
+  // 与 lanServiceId 分支同语义：用户停用了代理开关后，按需注册路径也不能绕过
+  if (existing && !existing.proxyEnabled) {
+    throw new Error("该内网服务已停用反向代理，请先在「内网代理」页面启用。");
+  }
 
   // 客户端没给出真实绑定地址时，沿用已登记记录里的策略，不擅自改写解析结果
   const upstreamHostPolicy = bindHost
@@ -202,10 +206,15 @@ export async function POST(request: Request) {
 /** 兼容尚未接入注册表的调用方：目标地址由请求体直接给出。 */
 function buildLegacyTarget(body: Record<string, unknown>): PreviewTarget {
   const targetPort = Number(body.targetPort);
+  const targetHost = readOptionalString(body, "targetHost")?.trim() || "127.0.0.1";
+  // 该地址会进入 Location 响应头与隧道目的地址，注册表路径已由记录校验，这里同样不能放行任意串
+  if (!isLanServiceHost(targetHost)) {
+    throw new Error("目标地址无效（只能是 IP 或域名，不含协议、端口、路径或用户名）。");
+  }
   return {
     mode: body.mode === "direct" ? "direct" : "ssh",
     hostId: readOptionalString(body, "hostId"),
-    targetHost: readOptionalString(body, "targetHost") ?? "127.0.0.1",
+    targetHost,
     targetPort,
     scheme: body.scheme === "https" ? "https" : "http",
     initialPath: readOptionalString(body, "initialPath") ?? "/",

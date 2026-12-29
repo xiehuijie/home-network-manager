@@ -9,6 +9,7 @@ import {
   writeLanProxyState,
 } from "./store";
 import {
+  LAN_SERVICE_CATEGORIES,
   MAX_LAN_SERVICES,
   type LanServiceAccessMode,
   type LanServiceAutoUpsertInput,
@@ -48,6 +49,10 @@ function validateFields(input: LanServiceUpsertInput | LanServiceAutoUpsertInput
   const accessMode = ACCESS_MODES.includes(input.accessMode) ? input.accessMode : null;
   if (!accessMode) throw new Error("访问方式仅支持「经主机 SSH 隧道」或「直连内网地址」。");
 
+  const category = LAN_SERVICE_CATEGORIES.includes(input.category as LanServiceCategory)
+    ? input.category
+    : undefined;
+
   const hostId = input.hostId?.trim() || "";
   if (accessMode === "ssh" && !hostId) throw new Error("选择 SSH 隧道方式时必须指定目标主机。");
   if (hostId && !getSshHostRecord(hostId)) throw new Error("未找到对应的 SSH 主机记录。");
@@ -58,6 +63,10 @@ function validateFields(input: LanServiceUpsertInput | LanServiceAutoUpsertInput
   if (!upstreamHostPolicy) throw new Error("上游地址策略无效。");
   if (upstreamHostPolicy === "endpoint" && !hostId) {
     throw new Error("上游地址策略为「首个有效连接端点」时必须关联一台 SSH 主机。");
+  }
+  // 直连模式下 127.0.0.1 指向的是跑控制台的本机而非目标主机，该组合没有意义
+  if (accessMode === "direct" && upstreamHostPolicy === "loopback") {
+    throw new Error("直连内网地址时上游策略不能选择「主机回环 127.0.0.1」。");
   }
 
   let customHost: string | undefined;
@@ -77,7 +86,7 @@ function validateFields(input: LanServiceUpsertInput | LanServiceAutoUpsertInput
   return {
     name,
     description: input.description?.trim().slice(0, 200) || undefined,
-    category: input.category,
+    category,
     accessMode,
     hostId: accessMode === "ssh" ? hostId : undefined,
     upstreamHostPolicy,
