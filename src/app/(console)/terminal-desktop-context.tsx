@@ -509,14 +509,18 @@ export function TerminalDesktopProvider({ children }: { children: ReactNode }) {
 
   const openServicePreview = useCallback(
     (target: ServicePreviewTarget) => {
-      const targetKey = [
-        target.mode,
-        target.hostId ?? "",
-        target.scheme ?? "http",
-        target.targetHost ?? "127.0.0.1",
-        target.targetPort,
-        target.initialPath ?? "/",
-      ].join("|");
+      const targetKey = target.lanServiceId
+        ? `lan-service|${target.lanServiceId}`
+        : target.lanServiceOriginKey
+          ? `lan-origin|${target.lanServiceOriginKey}`
+          : [
+              target.mode ?? "",
+              target.hostId ?? "",
+              target.scheme ?? "http",
+              target.targetHost ?? "127.0.0.1",
+              target.targetPort ?? "",
+              target.initialPath ?? "/",
+            ].join("|");
 
       zCounterRef.current += 1;
       const nextZ = zCounterRef.current;

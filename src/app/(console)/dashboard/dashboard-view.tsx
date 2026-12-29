@@ -793,6 +793,8 @@ export function DashboardView() {
                           subtitle: data.proxy.secret
                             ? `Node 后端 SSH 隧道同域转发 · 127.0.0.1:${data.proxy.controllerPort}/ui/ · Secret: ${data.proxy.secret}`
                             : `Node 后端 SSH 隧道同域转发 · 127.0.0.1:${data.proxy.controllerPort}/ui/`,
+                          lanServiceOriginKey: `software:${pn.hostId}:mihomo`,
+                          lanServiceName: `Mihomo 可视化面板 · ${pn.hostName}`,
                           mode: "ssh",
                           hostId: pn.hostId,
                           targetHost: "127.0.0.1",

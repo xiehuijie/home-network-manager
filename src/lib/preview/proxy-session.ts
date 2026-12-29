@@ -23,6 +23,8 @@ export type PreviewProxySession = {
   initialPath: string;
   /** 绑定的父域名（如 home-net.geek213.cn） */
   parentDomain?: string;
+  /** 来源的内网服务注册表记录 ID（仅用于会话去重与展示归因） */
+  serviceId?: string;
   createdAt: number;
   lastAccessAt: number;
 };
@@ -36,6 +38,7 @@ export type CreatePreviewSessionInput = {
   scheme?: PreviewProxyScheme;
   initialPath?: string;
   parentDomain?: string;
+  serviceId?: string;
 };
 
 export type PreviewAccessContext =
@@ -105,10 +108,24 @@ function pruneExpired(): void {
   }
 }
 
-function normalizeInitialPath(raw?: string): string {
+/** `#`、空白与控制字符会污染泛域名反代用 pathname + search 拼出的 Location 响应头 */
+function hasForbiddenPathChar(path: string): boolean {
+  if (path.includes("#")) return true;
+  for (let index = 0; index < path.length; index += 1) {
+    const code = path.charCodeAt(index);
+    if (code <= 0x20 || code === 0x7f) return true;
+  }
+  return false;
+}
+
+export function normalizeInitialPath(raw?: string): string {
   const trimmed = (raw ?? "/").trim();
   if (!trimmed) return "/";
-  return trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
+  const path = trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
+  if (hasForbiddenPathChar(path)) {
+    throw new Error("初始路径不能包含 #、空格或控制字符。");
+  }
+  return path;
 }
 
 function isValidPort(port: number): boolean {
@@ -257,6 +274,7 @@ export function createSubdomainPreviewSession(
 
   for (const existing of sessions.values()) {
     if (
+      existing.serviceId === input.serviceId?.trim() &&
       existing.mode === input.mode &&
       existing.hostId === input.hostId &&
       existing.targetHost === targetHost &&
@@ -286,6 +304,7 @@ export function createSubdomainPreviewSession(
       scheme,
       initialPath,
       parentDomain,
+      serviceId: input.serviceId?.trim(),
       createdAt: now,
       lastAccessAt: now,
     };

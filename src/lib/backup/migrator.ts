@@ -382,6 +382,7 @@ export function migrateAndValidateBackup(
           githubAccess: 1,
           aiSettings: 1,
           routers: 1,
+          lanProxy: 1,
         },
     core: {
       auth,
@@ -392,6 +393,10 @@ export function migrateAndValidateBackup(
       githubAccess: core.githubAccess as unknown as GitHubAccessSettings,
       aiSettings: core.aiSettings as unknown as AiSettingsConfig,
       routers,
+      // 旧备份包没有该分段，回退为空注册表而不是拒绝整包，保证可以回滚导入
+      lanProxy: isRecord(core.lanProxy)
+        ? (core.lanProxy as unknown as BackupDocumentV1["core"]["lanProxy"])
+        : { version: 1, services: [], updatedAt: new Date(0).toISOString() },
     },
     auxiliary: auxResult.auxiliary,
     ...(theme ? { clientPreferences: { theme } } : {}),
