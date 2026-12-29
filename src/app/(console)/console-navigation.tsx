@@ -467,12 +467,12 @@ function ConsoleNavigationInner({ children }: { children: ReactNode }) {
   }
 
   return (
-    <main className="relative flex min-h-dvh flex-1 flex-col overflow-x-hidden bg-linear-to-br from-sky-100 via-slate-100 to-slate-200 px-4 pt-6 pb-24 sm:px-6 dark:bg-slate-950 dark:bg-none">
+    <main className="relative flex min-h-dvh flex-1 flex-col overflow-x-hidden bg-linear-to-br from-sky-200 via-slate-200 to-slate-300 px-4 pt-6 pb-24 sm:px-6 dark:bg-slate-950 dark:bg-none">
       <RouteProgressBar triggerKey={navTrigger} />
 
       <div aria-hidden="true" className="pointer-events-none absolute inset-0 overflow-hidden">
-        <div className="absolute -top-28 left-12 size-96 rounded-full bg-sky-400/30 blur-3xl dark:bg-sky-500/20" />
-        <div className="absolute right-0 bottom-0 size-[30rem] rounded-full bg-indigo-400/25 blur-3xl dark:bg-indigo-500/15" />
+        <div className="absolute -top-28 left-12 size-96 rounded-full bg-sky-500/20 blur-3xl" />
+        <div className="absolute right-0 bottom-0 size-[30rem] rounded-full bg-indigo-500/15 blur-3xl" />
       </div>
 
       {/* 顶部全局栏 */}
