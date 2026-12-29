@@ -6,6 +6,7 @@ import {
   GlassButtonGroupItem,
   GlassButtonGroupSeparator,
 } from "@home-network/liquid-glass";
+import { GlassTabBar, type GlassTabBarItem } from "@home-network/liquid-glass/glass-tab-bar";
 import { usePathname, useRouter } from "next/navigation";
 import { Fragment, useEffect, useState, type ReactNode } from "react";
 
@@ -356,6 +357,23 @@ function ProxyNavIcon({ active }: { active: boolean }) {
   );
 }
 
+const NAV_ITEMS: readonly GlassTabBarItem<string>[] = [
+  { value: "/dashboard", label: "仪表盘", icon: <DashboardIcon active={false} /> },
+  { value: "/ssh", label: "主机管理", icon: <TerminalNavIcon active={false} /> },
+  { value: "/packages", label: "软件管理", icon: <PackageNavIcon active={false} /> },
+  { value: "/mesh", label: "组网管理", icon: <MeshNavIcon active={false} /> },
+  { value: "/services", label: "服务管理", icon: <ServicesNavIcon active={false} /> },
+  { value: "/proxy", label: "透明代理", icon: <ProxyNavIcon active={false} /> },
+  { value: "/settings", label: "系统设置", icon: <SettingsNavIcon active={false} /> },
+];
+
+function resolveActiveNav(pathname: string): string {
+  return (
+    NAV_ITEMS.find((item) => pathname === item.value || pathname.startsWith(`${item.value}/`))
+      ?.value ?? "/dashboard"
+  );
+}
+
 function ConsoleNavigationInner({ children }: { children: ReactNode }) {
   const pathname = usePathname();
   const router = useRouter();
@@ -363,13 +381,13 @@ function ConsoleNavigationInner({ children }: { children: ReactNode }) {
   const [navTrigger, setNavTrigger] = useState(0);
   const { dockWindows, focusWindow, toggleMinimize } = useTerminalDesktop();
 
-  const isDashboard = pathname === "/dashboard";
   const isSsh = pathname.startsWith("/ssh");
   const isPackages = pathname.startsWith("/packages");
   const isMesh = pathname.startsWith("/mesh");
   const isServices = pathname.startsWith("/services");
   const isProxy = pathname.startsWith("/proxy");
   const isSettings = pathname.startsWith("/settings");
+  const activeNav = resolveActiveNav(pathname);
 
   useEffect(() => {
     router.prefetch("/dashboard");
@@ -400,12 +418,12 @@ function ConsoleNavigationInner({ children }: { children: ReactNode }) {
   }
 
   return (
-    <main className="relative flex min-h-dvh flex-1 flex-col overflow-x-hidden bg-slate-100 px-4 pt-6 pb-24 sm:px-6 dark:bg-slate-950">
+    <main className="relative flex min-h-dvh flex-1 flex-col overflow-x-hidden bg-linear-to-br from-sky-100 via-slate-100 to-slate-200 px-4 pt-6 pb-24 sm:px-6 dark:bg-slate-950 dark:bg-none">
       <RouteProgressBar triggerKey={navTrigger} />
 
       <div aria-hidden="true" className="pointer-events-none absolute inset-0 overflow-hidden">
-        <div className="absolute -top-28 left-12 size-96 rounded-full bg-sky-400/25 blur-3xl dark:bg-sky-500/20" />
-        <div className="absolute right-0 bottom-0 size-[30rem] rounded-full bg-indigo-400/20 blur-3xl dark:bg-indigo-500/15" />
+        <div className="absolute -top-28 left-12 size-96 rounded-full bg-sky-400/30 blur-3xl dark:bg-sky-500/20" />
+        <div className="absolute right-0 bottom-0 size-[30rem] rounded-full bg-indigo-400/25 blur-3xl dark:bg-indigo-500/15" />
       </div>
 
       {/* 顶部全局栏 */}
@@ -443,150 +461,49 @@ function ConsoleNavigationInner({ children }: { children: ReactNode }) {
         </div>
       </div>
 
-      {/* 底部居中悬浮液态玻璃 Dock：左侧页面导航 + 右侧终端窗口区（含最小化窗口收纳） */}
+      {/* 底部居中悬浮液态玻璃 TabBar：主导航 + 独立终端窗口托盘（含最小化窗口收纳） */}
       <nav
         aria-label="主导航与窗口任务栏"
         className="pointer-events-none fixed inset-x-0 bottom-4 z-[90] flex justify-center px-4"
       >
-        <div className="pointer-events-auto overflow-visible">
-          <GlassButtonGroup aria-label="控制台 Dock" size="lg" material="clear" tint={0.6}>
-            <GlassButtonGroup>
-              <GlassButtonGroupItem
-                reveal="仪表盘"
-                aria-current={isDashboard ? "page" : undefined}
-                className={
-                  isDashboard
-                    ? "sm:[--glass-open:1] font-medium text-sky-700 dark:text-sky-300"
-                    : undefined
-                }
-                onClick={() => navigateTo("/dashboard")}
-              >
-                <DashboardIcon active={isDashboard} />
-              </GlassButtonGroupItem>
+        <div className="pointer-events-auto flex max-w-full flex-wrap items-center justify-center gap-2 overflow-visible">
+          <GlassTabBar
+            aria-label="控制台主导航"
+            items={NAV_ITEMS}
+            value={activeNav}
+            onValueChange={(next) => navigateTo(next)}
+            className="min-w-0"
+          />
 
-              <GlassButtonGroupSeparator />
-
-              <GlassButtonGroupItem
-                reveal="主机管理"
-                aria-current={isSsh ? "page" : undefined}
-                className={
-                  isSsh
-                    ? "sm:[--glass-open:1] font-medium text-sky-700 dark:text-sky-300"
-                    : undefined
-                }
-                onClick={() => navigateTo("/ssh")}
-              >
-                <TerminalNavIcon active={isSsh} />
-              </GlassButtonGroupItem>
-
-              <GlassButtonGroupSeparator />
-
-              <GlassButtonGroupItem
-                reveal="软件管理"
-                aria-current={isPackages ? "page" : undefined}
-                className={
-                  isPackages
-                    ? "sm:[--glass-open:1] font-medium text-sky-700 dark:text-sky-300"
-                    : undefined
-                }
-                onClick={() => navigateTo("/packages")}
-              >
-                <PackageNavIcon active={isPackages} />
-              </GlassButtonGroupItem>
-
-              <GlassButtonGroupSeparator />
-
-              <GlassButtonGroupItem
-                reveal="组网管理"
-                aria-current={isMesh ? "page" : undefined}
-                className={
-                  isMesh
-                    ? "sm:[--glass-open:1] font-medium text-sky-700 dark:text-sky-300"
-                    : undefined
-                }
-                onClick={() => navigateTo("/mesh")}
-              >
-                <MeshNavIcon active={isMesh} />
-              </GlassButtonGroupItem>
-
-              <GlassButtonGroupSeparator />
-
-              <GlassButtonGroupItem
-                reveal="服务管理"
-                aria-current={isServices ? "page" : undefined}
-                className={
-                  isServices
-                    ? "sm:[--glass-open:1] font-medium text-sky-700 dark:text-sky-300"
-                    : undefined
-                }
-                onClick={() => navigateTo("/services")}
-              >
-                <ServicesNavIcon active={isServices} />
-              </GlassButtonGroupItem>
-
-              <GlassButtonGroupSeparator />
-
-              <GlassButtonGroupItem
-                reveal="透明代理"
-                aria-current={isProxy ? "page" : undefined}
-                className={
-                  isProxy
-                    ? "sm:[--glass-open:1] font-medium text-sky-700 dark:text-sky-300"
-                    : undefined
-                }
-                onClick={() => navigateTo("/proxy")}
-              >
-                <ProxyNavIcon active={isProxy} />
-              </GlassButtonGroupItem>
-
-              <GlassButtonGroupSeparator />
-
-              <GlassButtonGroupItem
-                reveal="系统设置"
-                aria-current={isSettings ? "page" : undefined}
-                className={
-                  isSettings
-                    ? "sm:[--glass-open:1] font-medium text-sky-700 dark:text-sky-300"
-                    : undefined
-                }
-                onClick={() => navigateTo("/settings")}
-              >
-                <SettingsNavIcon active={isSettings} />
-              </GlassButtonGroupItem>
+          {dockWindows.length > 0 ? (
+            <GlassButtonGroup aria-label="活跃浮动窗口" size="lg" material="clear" tint={0.6}>
+              {dockWindows.map((entry, index) => (
+                <Fragment key={entry.id}>
+                  {index > 0 ? <GlassButtonGroupSeparator /> : null}
+                  <GlassButtonGroupItem
+                    reveal={entry.title}
+                    title={entry.focused ? `点击最小化 ${entry.title}` : `点击唤起 ${entry.title}`}
+                    className={
+                      entry.focused
+                        ? "font-medium text-sky-700 dark:text-sky-300"
+                        : entry.minimized
+                          ? "opacity-75"
+                          : undefined
+                    }
+                    onClick={() => {
+                      if (entry.focused) {
+                        toggleMinimize(entry.id);
+                      } else {
+                        focusWindow(entry.id);
+                      }
+                    }}
+                  >
+                    <WindowDockIcon entry={entry} />
+                  </GlassButtonGroupItem>
+                </Fragment>
+              ))}
             </GlassButtonGroup>
-
-            {dockWindows.length > 0 ? (
-              <GlassButtonGroup aria-label="活跃浮动窗口">
-                {dockWindows.map((entry, index) => (
-                  <Fragment key={entry.id}>
-                    {index > 0 ? <GlassButtonGroupSeparator /> : null}
-                    <GlassButtonGroupItem
-                      reveal={entry.title}
-                      title={
-                        entry.focused ? `点击最小化 ${entry.title}` : `点击唤起 ${entry.title}`
-                      }
-                      className={
-                        entry.focused
-                          ? "font-medium text-sky-700 dark:text-sky-300"
-                          : entry.minimized
-                            ? "opacity-75"
-                            : undefined
-                      }
-                      onClick={() => {
-                        if (entry.focused) {
-                          toggleMinimize(entry.id);
-                        } else {
-                          focusWindow(entry.id);
-                        }
-                      }}
-                    >
-                      <WindowDockIcon entry={entry} />
-                    </GlassButtonGroupItem>
-                  </Fragment>
-                ))}
-              </GlassButtonGroup>
-            ) : null}
-          </GlassButtonGroup>
+          ) : null}
         </div>
       </nav>
     </main>
