@@ -17,7 +17,7 @@ export default async function LoginPage({ searchParams }: PageProps<"/login">) {
   const passwordConfigured = isAdminPasswordConfigured();
 
   return (
-    <main className="relative flex min-h-dvh flex-1 items-center justify-center overflow-hidden bg-slate-100 px-4 py-12 dark:bg-slate-950">
+    <main className="relative flex min-h-dvh flex-1 items-center justify-center overflow-hidden bg-linear-to-br from-sky-100 via-slate-100 to-slate-200 px-4 py-12 dark:bg-slate-950 dark:bg-none">
       {/* 液态玻璃折射背景色块：为 WebGL2 玻璃边缘折射与磨砂提供层次丰富的色彩底纹 */}
       <div aria-hidden="true" className="pointer-events-none absolute inset-0 overflow-hidden">
         <div className="absolute -top-24 -left-20 size-96 rounded-full bg-sky-400/35 blur-3xl dark:bg-sky-500/25" />

@@ -40,6 +40,12 @@ export function createDefaultProxyConfig(): ProxyGlobalConfig {
     secret: randomBytes(12).toString("hex"),
     uiChoice: "zashboard",
     customRulesText: "",
+    adblockEnabled: false,
+    adblockPreset: "antiad",
+    adblockAction: "REJECT",
+    customAdblockProviders: [],
+    dnsHostEntries: [],
+    nameserverPolicyEntries: [],
     rawYamlOverrideEnabled: false,
     rawYamlOverride: "",
   };
@@ -56,29 +62,42 @@ function createDefaultWorkspace(): TransparentProxyWorkspaceState {
   };
 }
 
+/** 兼容历史数据的归一化：缺失的去广告 / 内网解析字段一律回落到空集合 */
+export function normalizeProxyWorkspace(raw: unknown): TransparentProxyWorkspaceState {
+  const parsed = (
+    raw && typeof raw === "object" ? raw : {}
+  ) as Partial<TransparentProxyWorkspaceState>;
+  const defaults = createDefaultProxyConfig();
+  const rawConfig = (
+    parsed.config && typeof parsed.config === "object" ? parsed.config : {}
+  ) as Partial<ProxyGlobalConfig>;
+  return {
+    version: typeof parsed.version === "number" ? parsed.version : 1,
+    targetHostIds: Array.isArray(parsed.targetHostIds) ? parsed.targetHostIds : [],
+    capabilities:
+      parsed.capabilities && typeof parsed.capabilities === "object" ? parsed.capabilities : {},
+    config: {
+      ...defaults,
+      ...rawConfig,
+      customAdblockProviders: Array.isArray(rawConfig.customAdblockProviders)
+        ? rawConfig.customAdblockProviders
+        : [],
+      dnsHostEntries: Array.isArray(rawConfig.dnsHostEntries) ? rawConfig.dnsHostEntries : [],
+      nameserverPolicyEntries: Array.isArray(rawConfig.nameserverPolicyEntries)
+        ? rawConfig.nameserverPolicyEntries
+        : [],
+    },
+    subscriptions: Array.isArray(parsed.subscriptions) ? parsed.subscriptions : [],
+    lastDeploy: parsed.lastDeploy,
+    deployHistory: Array.isArray(parsed.deployHistory) ? parsed.deployHistory : [],
+    updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : new Date().toISOString(),
+  };
+}
+
 const proxyStore = new JsonFileStore<TransparentProxyWorkspaceState>({
   filename: DATA_FILES.transparentProxy,
   createDefault: createDefaultWorkspace,
-  normalize: (raw) => {
-    const parsed = (
-      raw && typeof raw === "object" ? raw : {}
-    ) as Partial<TransparentProxyWorkspaceState>;
-    const defaults = createDefaultProxyConfig();
-    return {
-      version: typeof parsed.version === "number" ? parsed.version : 1,
-      targetHostIds: Array.isArray(parsed.targetHostIds) ? parsed.targetHostIds : [],
-      capabilities:
-        parsed.capabilities && typeof parsed.capabilities === "object" ? parsed.capabilities : {},
-      config: {
-        ...defaults,
-        ...(parsed.config && typeof parsed.config === "object" ? parsed.config : {}),
-      },
-      subscriptions: Array.isArray(parsed.subscriptions) ? parsed.subscriptions : [],
-      lastDeploy: parsed.lastDeploy,
-      deployHistory: Array.isArray(parsed.deployHistory) ? parsed.deployHistory : [],
-      updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : new Date().toISOString(),
-    };
-  },
+  normalize: normalizeProxyWorkspace,
 });
 
 export function readTransparentProxyWorkspace(): TransparentProxyWorkspaceState {

@@ -325,7 +325,7 @@ export async function deployTransparentProxyToNodes(
     `if [ ! -x "${MIHOMO_BIN_PATH}" ] && ! command -v mihomo >/dev/null 2>&1; then`,
     '  echo "目标主机尚未安装 Mihomo，请先前往「软件管理」一键安装" >&2; exit 1',
     "fi",
-    `mkdir -p "${MIHOMO_WORK_DIR}" "${MIHOMO_WORK_DIR}/providers" "${MIHOMO_UI_DIR}"`,
+    `mkdir -p "${MIHOMO_WORK_DIR}" "${MIHOMO_WORK_DIR}/providers" "${MIHOMO_WORK_DIR}/ruleset" "${MIHOMO_UI_DIR}"`,
     // 预拉取 GeoIP / GeoSite 数据文件（结合系统设置中的 GitHub 访问方式与镜像源）
     "download_geodata() {",
     '  FILE="$1"; NAME="$2"',

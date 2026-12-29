@@ -9,9 +9,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { DeployJobState } from "@/lib/deploy/deploy-job-manager";
 import type { DeployHistoryEntry } from "@/lib/deploy/history-types";
 import type {
+  ProxyAdblockAction,
+  ProxyAdblockPreset,
   ProxyDnsEnhancedMode,
+  ProxyDnsHostEntry,
   ProxyGlobalConfig,
   ProxyLogLevel,
+  ProxyNameserverPolicyEntry,
+  ProxyRuleProviderBehavior,
   ProxyRunMode,
   ProxySubscriptionProvider,
   ProxyTunStack,
@@ -26,7 +31,7 @@ import { DeployHistoryDialog } from "../components/deploy-history-dialog";
 import { useTerminalDesktop } from "../terminal-desktop-context";
 import { SubscriptionModal } from "./subscription-modal";
 
-type ActiveTab = "subscriptions" | "core" | "rules";
+type ActiveTab = "subscriptions" | "core" | "enhance" | "rules";
 
 function parseLines(raw: string): string[] {
   return raw
@@ -34,6 +39,17 @@ function parseLines(raw: string): string[] {
     .map((s) => s.trim())
     .filter(Boolean);
 }
+
+function makeEntryId(): string {
+  return typeof crypto !== "undefined" && "randomUUID" in crypto
+    ? crypto.randomUUID()
+    : Math.random().toString(36).slice(2, 12);
+}
+
+const FIELD_SELECT_CLASS =
+  "w-full gap-1! [&>*:first-child]:text-xs! [&>*:first-child]:font-normal! [&>*:first-child]:opacity-65! [&>button]:h-8! [&>button]:pr-3! [&>button]:pl-3.5! [&>button]:text-xs!";
+
+const ROW_LABEL_CLASS = "text-[11px] opacity-60";
 
 export function ProxyView() {
   const [hosts, setHosts] = useState<SshHostPublic[]>([]);
@@ -58,6 +74,8 @@ export function ProxyView() {
   const [draft, setDraft] = useState<ProxyGlobalConfig | null>(null);
   const [directDnsText, setDirectDnsText] = useState("");
   const [proxyDnsText, setProxyDnsText] = useState("");
+  const [hostIpsText, setHostIpsText] = useState<Record<string, string>>({});
+  const [policyServersText, setPolicyServersText] = useState<Record<string, string>>({});
   const [configDirty, setConfigDirty] = useState(false);
 
   // 订阅弹窗
@@ -89,6 +107,22 @@ export function ProxyView() {
           setDraft(data.state.config);
           setDirectDnsText(data.state.config.directNameservers.join(", "));
           setProxyDnsText(data.state.config.proxyNameservers.join(", "));
+          setHostIpsText(
+            Object.fromEntries(
+              (data.state.config.dnsHostEntries ?? []).map((entry) => [
+                entry.id,
+                entry.ips.join(", "),
+              ]),
+            ),
+          );
+          setPolicyServersText(
+            Object.fromEntries(
+              (data.state.config.nameserverPolicyEntries ?? []).map((entry) => [
+                entry.id,
+                entry.servers.join(", "),
+              ]),
+            ),
+          );
           setConfigDirty(false);
         }
       }
@@ -212,6 +246,114 @@ export function ProxyView() {
     setConfigDirty(true);
   };
 
+  const patchHostEntry = (id: string, patch: Partial<ProxyDnsHostEntry>) => {
+    if (!draft) return;
+    updateDraft({
+      dnsHostEntries: (draft.dnsHostEntries ?? []).map((entry) =>
+        entry.id === id ? { ...entry, ...patch } : entry,
+      ),
+    });
+  };
+
+  const addHostEntry = () => {
+    if (!draft) return;
+    const id = makeEntryId();
+    updateDraft({
+      dnsHostEntries: [...(draft.dnsHostEntries ?? []), { id, domain: "", ips: [], enabled: true }],
+    });
+    setHostIpsText((prev) => ({ ...prev, [id]: "" }));
+  };
+
+  const removeHostEntry = (id: string) => {
+    if (!draft) return;
+    updateDraft({
+      dnsHostEntries: (draft.dnsHostEntries ?? []).filter((entry) => entry.id !== id),
+    });
+    setHostIpsText((prev) => {
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+  };
+
+  const patchPolicyEntry = (id: string, patch: Partial<ProxyNameserverPolicyEntry>) => {
+    if (!draft) return;
+    updateDraft({
+      nameserverPolicyEntries: (draft.nameserverPolicyEntries ?? []).map((entry) =>
+        entry.id === id ? { ...entry, ...patch } : entry,
+      ),
+    });
+  };
+
+  const addPolicyEntry = () => {
+    if (!draft) return;
+    const id = makeEntryId();
+    updateDraft({
+      nameserverPolicyEntries: [
+        ...(draft.nameserverPolicyEntries ?? []),
+        { id, matcher: "", servers: [], enabled: true },
+      ],
+    });
+    setPolicyServersText((prev) => ({ ...prev, [id]: "" }));
+  };
+
+  const removePolicyEntry = (id: string) => {
+    if (!draft) return;
+    updateDraft({
+      nameserverPolicyEntries: (draft.nameserverPolicyEntries ?? []).filter(
+        (entry) => entry.id !== id,
+      ),
+    });
+    setPolicyServersText((prev) => {
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+  };
+
+  const patchAdblockProvider = (
+    id: string,
+    patch: Partial<{
+      name: string;
+      url: string;
+      enabled: boolean;
+      behavior: ProxyRuleProviderBehavior;
+    }>,
+  ) => {
+    if (!draft) return;
+    updateDraft({
+      customAdblockProviders: (draft.customAdblockProviders ?? []).map((entry) =>
+        entry.id === id ? { ...entry, ...patch } : entry,
+      ),
+    });
+  };
+
+  const addAdblockProvider = () => {
+    if (!draft) return;
+    updateDraft({
+      customAdblockProviders: [
+        ...(draft.customAdblockProviders ?? []),
+        {
+          id: makeEntryId(),
+          name: "",
+          url: "",
+          enabled: true,
+          behavior: "domain",
+          intervalSeconds: 86400,
+        },
+      ],
+    });
+  };
+
+  const removeAdblockProvider = (id: string) => {
+    if (!draft) return;
+    updateDraft({
+      customAdblockProviders: (draft.customAdblockProviders ?? []).filter(
+        (entry) => entry.id !== id,
+      ),
+    });
+  };
+
   const handleSaveAndVerifyHosts = async (runVerify: boolean): Promise<boolean> => {
     setError(null);
     setNotice(null);
@@ -294,6 +436,14 @@ export function ProxyView() {
           nextProxy.length > 0
             ? nextProxy
             : ["https://dns.cloudflare.com/dns-query", "https://dns.google/dns-query"],
+        dnsHostEntries: (draft.dnsHostEntries ?? []).map((entry) => ({
+          ...entry,
+          ips: parseLines(hostIpsText[entry.id] ?? entry.ips.join(", ")),
+        })),
+        nameserverPolicyEntries: (draft.nameserverPolicyEntries ?? []).map((entry) => ({
+          ...entry,
+          servers: parseLines(policyServersText[entry.id] ?? entry.servers.join(", ")),
+        })),
       };
       const res = await fetch("/api/proxy", {
         method: "PUT",
@@ -689,7 +839,7 @@ export function ProxyView() {
             )}
           </GlassCard>
 
-          {/* 固定左对齐三视图切换 */}
+          {/* 固定左对齐四视图切换 */}
           <div className="flex flex-wrap items-center justify-between gap-3">
             <GlassTabs
               aria-label="透明代理视图切换"
@@ -699,6 +849,7 @@ export function ProxyView() {
               options={[
                 { value: "subscriptions", label: `订阅源管理 (${subscriptions.length})` },
                 { value: "core", label: "代理与 TUN / DNS 配置" },
+                { value: "enhance", label: "去广告与内网解析" },
                 { value: "rules", label: "分流规则与高级覆写" },
               ]}
             />
@@ -1025,6 +1176,279 @@ export function ProxyView() {
           ) : null}
 
           {/* 视图三：分流规则与高级覆写 */}
+          {/* 视图三：去广告与自定义内网域名解析 */}
+          {tab === "enhance" ? (
+            <div className="flex flex-col gap-4">
+              <GlassCard className="flex flex-col gap-4 p-5">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h2 className="text-sm font-semibold">去广告规则集</h2>
+                    <p className="mt-0.5 text-xs opacity-60">
+                      以 Mihomo rule-providers
+                      下发广告域名集，命中后拒绝解析与连接；优先级低于「分流规则」中的自定义规则，可用其放行白名单域名。
+                    </p>
+                  </div>
+                  <GlassButton
+                    size="sm"
+                    material="tinted"
+                    className="bg-sky-600 text-white"
+                    disabled={savingConfig || !configDirty}
+                    onClick={() => void handleSaveConfig()}
+                  >
+                    {savingConfig ? "保存中…" : "保存配置"}
+                  </GlassButton>
+                </div>
+
+                <GlassCheckbox
+                  size="sm"
+                  checked={draft.adblockEnabled}
+                  onChange={(v) => updateDraft({ adblockEnabled: v })}
+                  label="启用去广告（下发内置规则集与已勾选的自定义规则集）"
+                />
+
+                {draft.adblockEnabled ? (
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <GlassSelect
+                      label="内置规则集"
+                      className={FIELD_SELECT_CLASS}
+                      value={draft.adblockPreset}
+                      onValueChange={(v) => {
+                        if (v) updateDraft({ adblockPreset: v as ProxyAdblockPreset });
+                      }}
+                      options={[
+                        { value: "antiad", label: "Anti-AD（域名集，约 10 万条）" },
+                        { value: "blackmatrix7", label: "blackmatrix7 AdvertisingLite" },
+                      ]}
+                    />
+                    <GlassSelect
+                      label="命中动作"
+                      className={FIELD_SELECT_CLASS}
+                      value={draft.adblockAction}
+                      onValueChange={(v) => {
+                        if (v) updateDraft({ adblockAction: v as ProxyAdblockAction });
+                      }}
+                      options={[
+                        { value: "REJECT", label: "REJECT（拒绝并返回错误）" },
+                        { value: "REJECT-DROP", label: "REJECT-DROP（静默丢弃）" },
+                      ]}
+                    />
+                  </div>
+                ) : null}
+
+                <div className="flex flex-col gap-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs opacity-65">
+                      自定义规则集（Clash 规则集链接，格式 yaml）
+                    </span>
+                    <GlassButton size="sm" onClick={addAdblockProvider}>
+                      添加规则集
+                    </GlassButton>
+                  </div>
+                  {(draft.customAdblockProviders ?? []).length === 0 ? (
+                    <p className="text-xs opacity-50">暂无自定义规则集。</p>
+                  ) : (
+                    (draft.customAdblockProviders ?? []).map((provider) => (
+                      <div
+                        key={provider.id}
+                        className="flex flex-wrap items-end gap-2.5 rounded-2xl border border-slate-900/10 bg-white/45 p-3 dark:border-white/10 dark:bg-white/[0.03]"
+                      >
+                        <div className="flex min-w-[8rem] flex-1 flex-col gap-1">
+                          <span className={ROW_LABEL_CLASS}>名称</span>
+                          <GlassInput
+                            size="sm"
+                            clearable={false}
+                            className="w-full!"
+                            value={provider.name}
+                            onValueChange={(v) => patchAdblockProvider(provider.id, { name: v })}
+                            placeholder="my-ads"
+                          />
+                        </div>
+                        <div className="flex min-w-[16rem] flex-[2] flex-col gap-1">
+                          <span className={ROW_LABEL_CLASS}>规则集 URL</span>
+                          <GlassInput
+                            size="sm"
+                            clearable={false}
+                            className="w-full!"
+                            value={provider.url}
+                            onValueChange={(v) => patchAdblockProvider(provider.id, { url: v })}
+                            placeholder="https://example.com/rules.yaml"
+                          />
+                        </div>
+                        <div className="w-[9rem]">
+                          <GlassSelect
+                            label="匹配类型"
+                            className={FIELD_SELECT_CLASS}
+                            value={provider.behavior}
+                            onValueChange={(v) => {
+                              if (v)
+                                patchAdblockProvider(provider.id, {
+                                  behavior: v as ProxyRuleProviderBehavior,
+                                });
+                            }}
+                            options={[
+                              { value: "domain", label: "domain" },
+                              { value: "ipcidr", label: "ipcidr" },
+                              { value: "classical", label: "classical" },
+                            ]}
+                          />
+                        </div>
+                        <GlassCheckbox
+                          size="sm"
+                          label="启用"
+                          checked={provider.enabled}
+                          onChange={(v) => patchAdblockProvider(provider.id, { enabled: v })}
+                        />
+                        <GlassButton
+                          size="sm"
+                          className="text-rose-600 dark:text-rose-400"
+                          onClick={() => removeAdblockProvider(provider.id)}
+                        >
+                          删除
+                        </GlassButton>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </GlassCard>
+
+              <GlassCard className="flex flex-col gap-4 p-5">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h2 className="text-sm font-semibold">内网域名静态解析 (hosts)</h2>
+                    <p className="mt-0.5 text-xs opacity-60">
+                      将域名直接解析到指定内网 IP，写入 Mihomo hosts 段并自动加入
+                      fake-ip-filter，返回真实地址。
+                    </p>
+                  </div>
+                  <GlassButton size="sm" onClick={addHostEntry}>
+                    添加条目
+                  </GlassButton>
+                </div>
+
+                {(draft.dnsHostEntries ?? []).length === 0 ? (
+                  <p className="text-xs opacity-50">
+                    暂无静态解析条目，例如{" "}
+                    <span className="font-mono">nas.home.lan → 192.168.1.10</span>。
+                  </p>
+                ) : (
+                  (draft.dnsHostEntries ?? []).map((entry) => (
+                    <div
+                      key={entry.id}
+                      className="flex flex-wrap items-end gap-2.5 rounded-2xl border border-slate-900/10 bg-white/45 p-3 dark:border-white/10 dark:bg-white/[0.03]"
+                    >
+                      <div className="flex min-w-[12rem] flex-1 flex-col gap-1">
+                        <span className={ROW_LABEL_CLASS}>域名（支持通配，如 *.home.lan）</span>
+                        <GlassInput
+                          size="sm"
+                          clearable={false}
+                          className="w-full!"
+                          value={entry.domain}
+                          onValueChange={(v) => patchHostEntry(entry.id, { domain: v })}
+                          placeholder="nas.home.lan"
+                        />
+                      </div>
+                      <div className="flex min-w-[14rem] flex-1 flex-col gap-1">
+                        <span className={ROW_LABEL_CLASS}>IP 地址（多个用逗号分隔）</span>
+                        <GlassInput
+                          size="sm"
+                          clearable={false}
+                          className="w-full!"
+                          value={hostIpsText[entry.id] ?? entry.ips.join(", ")}
+                          onValueChange={(v) =>
+                            setHostIpsText((prev) => ({ ...prev, [entry.id]: v }))
+                          }
+                          placeholder="192.168.1.10"
+                        />
+                      </div>
+                      <GlassCheckbox
+                        size="sm"
+                        label="启用"
+                        checked={entry.enabled}
+                        onChange={(v) => patchHostEntry(entry.id, { enabled: v })}
+                      />
+                      <GlassButton
+                        size="sm"
+                        className="text-rose-600 dark:text-rose-400"
+                        onClick={() => removeHostEntry(entry.id)}
+                      >
+                        删除
+                      </GlassButton>
+                    </div>
+                  ))
+                )}
+              </GlassCard>
+
+              <GlassCard className="flex flex-col gap-4 p-5">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h2 className="text-sm font-semibold">按域名指定内网 DNS</h2>
+                    <p className="mt-0.5 text-xs opacity-60">
+                      命中域名交给内网 DNS 服务器解析（nameserver-policy），适合 AD
+                      域、软路由等统一解析场景。
+                    </p>
+                  </div>
+                  <GlassButton size="sm" onClick={addPolicyEntry}>
+                    添加条目
+                  </GlassButton>
+                </div>
+
+                {(draft.nameserverPolicyEntries ?? []).length === 0 ? (
+                  <p className="text-xs opacity-50">
+                    暂无条目，例如 <span className="font-mono">+.corp.internal → 192.168.1.53</span>
+                    。
+                  </p>
+                ) : (
+                  (draft.nameserverPolicyEntries ?? []).map((entry) => (
+                    <div
+                      key={entry.id}
+                      className="flex flex-wrap items-end gap-2.5 rounded-2xl border border-slate-900/10 bg-white/45 p-3 dark:border-white/10 dark:bg-white/[0.03]"
+                    >
+                      <div className="flex min-w-[12rem] flex-1 flex-col gap-1">
+                        <span className={ROW_LABEL_CLASS}>
+                          域名匹配（支持 +. 通配、geosite:xxx、rule-set:xxx）
+                        </span>
+                        <GlassInput
+                          size="sm"
+                          clearable={false}
+                          className="w-full!"
+                          value={entry.matcher}
+                          onValueChange={(v) => patchPolicyEntry(entry.id, { matcher: v })}
+                          placeholder="+.corp.internal"
+                        />
+                      </div>
+                      <div className="flex min-w-[14rem] flex-1 flex-col gap-1">
+                        <span className={ROW_LABEL_CLASS}>DNS 服务器（多个用逗号分隔）</span>
+                        <GlassInput
+                          size="sm"
+                          clearable={false}
+                          className="w-full!"
+                          value={policyServersText[entry.id] ?? entry.servers.join(", ")}
+                          onValueChange={(v) =>
+                            setPolicyServersText((prev) => ({ ...prev, [entry.id]: v }))
+                          }
+                          placeholder="192.168.1.53"
+                        />
+                      </div>
+                      <GlassCheckbox
+                        size="sm"
+                        label="启用"
+                        checked={entry.enabled}
+                        onChange={(v) => patchPolicyEntry(entry.id, { enabled: v })}
+                      />
+                      <GlassButton
+                        size="sm"
+                        className="text-rose-600 dark:text-rose-400"
+                        onClick={() => removePolicyEntry(entry.id)}
+                      >
+                        删除
+                      </GlassButton>
+                    </div>
+                  ))
+                )}
+              </GlassCard>
+            </div>
+          ) : null}
+
           {tab === "rules" ? (
             <GlassCard className="flex flex-col gap-4 p-5">
               <div className="flex flex-wrap items-center justify-between gap-3">

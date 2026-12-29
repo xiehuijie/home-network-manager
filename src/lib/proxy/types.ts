@@ -19,6 +19,38 @@ export type ProxySubscriptionProvider = {
   updatedAt: string;
 };
 
+export type ProxyAdblockPreset = "antiad" | "blackmatrix7";
+export type ProxyAdblockAction = "REJECT" | "REJECT-DROP";
+export type ProxyRuleProviderBehavior = "domain" | "ipcidr" | "classical";
+
+/** 去广告规则集（Mihomo rule-providers） */
+export type ProxyAdblockProvider = {
+  id: string;
+  name: string;
+  url: string;
+  enabled: boolean;
+  behavior: ProxyRuleProviderBehavior;
+  /** 规则集自动更新周期（秒），默认 86400 */
+  intervalSeconds: number;
+};
+
+/** 静态内网域名解析条目（Mihomo hosts 段） */
+export type ProxyDnsHostEntry = {
+  id: string;
+  domain: string;
+  ips: string[];
+  enabled: boolean;
+};
+
+/** 按域名指定上游 DNS 服务器条目（Mihomo dns.nameserver-policy） */
+export type ProxyNameserverPolicyEntry = {
+  id: string;
+  /** 域名通配（`+.home.lan`）、精确域名或 `geosite:cn` / `rule-set:xxx` 形式 */
+  matcher: string;
+  servers: string[];
+  enabled: boolean;
+};
+
 export type ProxyGlobalConfig = {
   mode: ProxyRunMode;
   /** 本地混合代理端口（HTTP + SOCKS5），默认 7890 */
@@ -52,6 +84,16 @@ export type ProxyGlobalConfig = {
 
   /** 自定义前置分流规则（每行一条标准 Clash/Mihomo 规则） */
   customRulesText: string;
+
+  /** 去广告：内置规则集 + 自定义 rule-providers，命中规则插在自定义规则之后 */
+  adblockEnabled: boolean;
+  adblockPreset: ProxyAdblockPreset;
+  adblockAction: ProxyAdblockAction;
+  customAdblockProviders: ProxyAdblockProvider[];
+
+  /** 自定义内网域名解析：静态 hosts 映射与按域名指定上游 DNS */
+  dnsHostEntries: ProxyDnsHostEntry[];
+  nameserverPolicyEntries: ProxyNameserverPolicyEntry[];
 
   /** 高级：启用完整 YAML 覆写模式 */
   rawYamlOverrideEnabled: boolean;
