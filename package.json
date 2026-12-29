@@ -20,6 +20,7 @@
     "@ai-sdk/google": "^4.0.136",
     "@ai-sdk/openai": "^4.0.132",
     "@ai-sdk/openai-compatible": "^3.0.102",
+    "@dagrejs/dagre": "^3.1.5",
     "@home-network/liquid-glass": "workspace:*",
     "@home-network/magic-ui": "workspace:*",
     "@monaco-editor/react": "^4.7.0",

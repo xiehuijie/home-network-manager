@@ -68,6 +68,8 @@ export type DraggableGlassDialogProps = {
   bodyClassName?: string;
   /** 是否显示右上角默认「关闭」按钮，默认 true */
   showCloseButton?: boolean;
+  /** 是否在标题栏提供最大化/还原切换按钮，默认 false（不影响其它弹窗） */
+  maximizable?: boolean;
   children?: ReactNode;
 };
 
@@ -76,6 +78,7 @@ export type DraggableGlassDialogProps = {
  * - 常驻挂载 GlassDialog 以保留关闭动画
  * - 拖拽顶部标题栏即可在视口内自由移动，重新打开时自动复位居中
  * - 统一紧凑内边距与紧贴右侧边缘的内容滚动条
+ * - 可选 maximizable：展开为近全屏尺寸，再点击还原
  */
 export function DraggableGlassDialog({
   open,
@@ -89,10 +92,12 @@ export function DraggableGlassDialog({
   maxHeightClassName = "max-h-[84vh]",
   bodyClassName = "px-5 py-4",
   showCloseButton = true,
+  maximizable = false,
   children,
 }: DraggableGlassDialogProps) {
   const [offset, setOffset] = useState({ x: 0, y: 0 });
   const [dragging, setDragging] = useState(false);
+  const [maximized, setMaximized] = useState(false);
   const dragRef = useRef<{
     pointerId: number;
     startX: number;
@@ -105,6 +110,7 @@ export function DraggableGlassDialog({
     if (open) {
       setOffset({ x: 0, y: 0 });
       setDragging(false);
+      setMaximized(false);
       dragRef.current = null;
     }
   }, [open]);
@@ -119,6 +125,7 @@ export function DraggableGlassDialog({
 
   const handleHeaderPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
     if (e.button !== 0) return;
+    if (maximized) return;
     const target = e.target as HTMLElement | null;
     if (target?.closest("button, a, input, select, textarea, [data-no-drag='true']")) {
       return;
@@ -159,13 +166,13 @@ export function DraggableGlassDialog({
   return (
     <GlassDialog open={open} onOpenChange={onOpenChange}>
       <GlassDialogContent
-        className={`${widthClassName} max-w-none! gap-0! px-0! pt-0! pb-0!`}
+        className={`${maximized ? "w-[min(98vw,100rem)]" : widthClassName} max-w-none! gap-0! px-0! pt-0! pb-0!`}
         style={{
-          translate: `${offset.x}px ${offset.y}px`,
+          translate: maximized ? "0px 0px" : `${offset.x}px ${offset.y}px`,
         }}
       >
         <div
-          className={`isolate flex w-full min-w-0 ${maxHeightClassName} flex-col overflow-hidden rounded-[38px]`}
+          className={`isolate flex w-full min-w-0 ${maximized ? "max-h-[94vh]" : maxHeightClassName} flex-col overflow-hidden rounded-[38px]`}
         >
           <div
             onPointerDown={handleHeaderPointerDown}
@@ -173,7 +180,7 @@ export function DraggableGlassDialog({
             onPointerUp={handleHeaderPointerUp}
             onPointerCancel={handleHeaderPointerUp}
             className={`flex shrink-0 select-none items-center justify-between gap-3 border-b border-slate-900/10 px-5 py-4 dark:border-white/10 ${
-              dragging ? "cursor-grabbing" : "cursor-grab"
+              maximized ? "cursor-default" : dragging ? "cursor-grabbing" : "cursor-grab"
             }`}
           >
             <div className="flex min-w-0 items-center gap-2.5">
@@ -205,6 +212,18 @@ export function DraggableGlassDialog({
 
             <div className="flex shrink-0 items-center gap-2" data-no-drag="true">
               {headerActions}
+              {maximizable ? (
+                <GlassButton
+                  size="sm"
+                  onClick={() => {
+                    setMaximized((prev) => !prev);
+                    setOffset({ x: 0, y: 0 });
+                  }}
+                  title={maximized ? "还原弹窗大小" : "最大化弹窗"}
+                >
+                  {maximized ? "还原" : "最大化"}
+                </GlassButton>
+              ) : null}
               {showCloseButton ? (
                 <GlassButton size="sm" onClick={() => onOpenChange(false)}>
                   关闭
