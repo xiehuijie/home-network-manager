@@ -297,7 +297,7 @@ export function DashboardView() {
   return (
     <div className="flex flex-col gap-5">
       {/* 1. 指挥中心 Hero Banner（实时健康评分环） */}
-      <ConsoleCard className="relative overflow-hidden p-5">
+      <ConsoleCard className="p-5">
         <div className="relative z-10 flex flex-wrap items-center justify-between gap-5">
           <div className="flex items-center gap-4">
             <HealthRing score={data?.healthScore ?? 100} level={data?.healthLevel ?? "nominal"} />
@@ -734,7 +734,7 @@ export function DashboardView() {
         {/* 右侧：透明代理 (Mihomo) + 内网服务速览 */}
         <div className="flex flex-col gap-5 lg:col-span-5">
           {/* 透明代理卡 */}
-          <ConsoleCard className="relative flex flex-col gap-3 overflow-hidden p-5">
+          <ConsoleCard className="flex flex-col gap-3 p-5">
             <div className="flex items-center justify-between gap-2">
               <div>
                 <div className="flex items-center gap-2">
