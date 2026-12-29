@@ -1,3 +1,4 @@
+import { primarySshEndpoint } from "../ssh/endpoints";
 import { createHash } from "node:crypto";
 
 import { utils as ssh2Utils } from "ssh2";
@@ -470,7 +471,7 @@ export async function generateUserSshKeyPair(
 
   const algorithm = input.algorithm === "rsa-4096" ? "rsa-4096" : "ed25519";
   const dateTag = new Date().toISOString().slice(0, 10).replaceAll("-", "");
-  const hostSlug = (record.name || record.host)
+  const hostSlug = (record.name || primarySshEndpoint(record.endpoints)?.host || "host")
     .replace(/[^a-zA-Z0-9._-]+/g, "-")
     .replace(/^-+|-+$/g, "");
   const rawComment = (input.comment ?? "").replace(/[\r\n]+/g, " ").trim();

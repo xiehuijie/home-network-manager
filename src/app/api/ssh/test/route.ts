@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 
 import { getServerSession } from "@/lib/session";
 import { testSshHostConnection } from "@/lib/ssh/client";
+import { normalizeSshEndpoints, primarySshEndpoint } from "@/lib/ssh/endpoints";
 import { getSshHostRecord } from "@/lib/ssh/store";
 import type { SshAuthType, SshFingerprintPolicy, SshHostRecord } from "@/lib/ssh/types";
 
@@ -28,11 +29,65 @@ export async function POST(request: Request) {
     typeof body.hostId === "string" && body.hostId.trim() ? body.hostId.trim() : null;
   const existing = existingId ? getSshHostRecord(existingId) : null;
 
-  const host = typeof body.host === "string" ? body.host.trim() : (existing?.host ?? "");
+  const endpointId = typeof body.endpointId === "string" ? body.endpointId.trim() : "";
+  const rawFormEndpoints = Array.isArray(body.endpoints) ? body.endpoints : [];
+  const selectedFormEndpoint =
+    (typeof body.endpoint === "object" && body.endpoint !== null ? body.endpoint : undefined) ??
+    (endpointId
+      ? rawFormEndpoints.find(
+          (item) =>
+            typeof item === "object" &&
+            item !== null &&
+            (item as { id?: unknown }).id === endpointId,
+        )
+      : undefined);
+  const savedEndpoint =
+    (endpointId ? existing?.endpoints.find((endpoint) => endpoint.id === endpointId) : undefined) ??
+    (existing ? primarySshEndpoint(existing.endpoints) : undefined);
+
+  let testedEndpoints: SshHostRecord["endpoints"];
+  try {
+    if (selectedFormEndpoint && typeof selectedFormEndpoint === "object") {
+      const value = selectedFormEndpoint as Record<string, unknown>;
+      testedEndpoints = normalizeSshEndpoints([
+        {
+          id: typeof value.id === "string" ? value.id : undefined,
+          label: typeof value.label === "string" ? value.label : undefined,
+          host: typeof value.host === "string" ? value.host : "",
+          port: typeof value.port === "number" ? value.port : Number(value.port ?? 22),
+          scope: value.scope === "public" ? "public" : value.scope === "lan" ? "lan" : undefined,
+          enabled: true,
+        },
+      ]);
+    } else if (typeof body.host === "string" && body.host.trim()) {
+      testedEndpoints = normalizeSshEndpoints([
+        {
+          id: savedEndpoint?.id,
+          host: body.host,
+          port:
+            typeof body.port === "number"
+              ? body.port
+              : Number(body.port ?? savedEndpoint?.port ?? 22),
+          scope: savedEndpoint?.scope,
+          enabled: true,
+        },
+      ]);
+    } else if (savedEndpoint) {
+      testedEndpoints = [savedEndpoint];
+    } else {
+      throw new Error("请至少填写一个 SSH 入口地址。");
+    }
+  } catch (error) {
+    return NextResponse.json(
+      { ok: false, error: error instanceof Error ? error.message : "SSH 入口配置无效。" },
+      { status: 400 },
+    );
+  }
+
+  const testedEndpoint = testedEndpoints[0];
+  const host = testedEndpoint.host;
   const username =
     typeof body.username === "string" ? body.username.trim() : (existing?.username ?? "");
-  const port =
-    typeof body.port === "number" ? body.port : Number(body.port ?? existing?.port ?? 22);
   const authType: SshAuthType =
     body.authType === "privateKey"
       ? "privateKey"
@@ -54,14 +109,8 @@ export async function POST(request: Request) {
       ? body.trustedFingerprint.trim() || undefined
       : existing?.trustedFingerprint;
 
-  if (!host || !username) {
-    return NextResponse.json({ ok: false, error: "请先填写主机地址和用户名。" }, { status: 400 });
-  }
-  if (!Number.isInteger(port) || port < 1 || port > 65535) {
-    return NextResponse.json(
-      { ok: false, error: "SSH 端口必须在 1 ~ 65535 之间。" },
-      { status: 400 },
-    );
+  if (!username) {
+    return NextResponse.json({ ok: false, error: "请先填写用户名。" }, { status: 400 });
   }
 
   const password = authType === "password" ? rawPassword || existing?.password : undefined;
@@ -78,8 +127,7 @@ export async function POST(request: Request) {
   const probeRecord: SshHostRecord = {
     id: existing?.id ?? "probe",
     name: typeof body.name === "string" && body.name.trim() ? body.name.trim() : host,
-    host,
-    port,
+    endpoints: [{ ...testedEndpoint, enabled: true }],
     username,
     authType,
     password,

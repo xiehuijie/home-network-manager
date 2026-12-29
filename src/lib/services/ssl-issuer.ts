@@ -194,7 +194,7 @@ export function runAutoRenewCheck(nowMs = Date.now()): string[] {
 
     autoRenewLastAttempt.set(cert.id, nowMs);
     try {
-      startAcmeCertificateIssuance(cert.id);
+      void startAcmeCertificateIssuance(cert.id);
       triggered.push(cert.id);
     } catch {
       // 忽略单条证书配置异常，继续检查其余证书

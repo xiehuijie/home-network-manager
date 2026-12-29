@@ -10,7 +10,6 @@ import {
 } from "@home-network/liquid-glass/glass-dropdown-menu";
 import { GlassInput } from "@home-network/liquid-glass/glass-input";
 import { GlassSelect } from "@home-network/liquid-glass/glass-select";
-import { BorderBeam } from "@home-network/magic-ui/border-beam";
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
 
 import { BackupRestorePanel } from "@/app/components/backup-restore-dialog";
@@ -1003,15 +1002,6 @@ export function SettingsView() {
                     return (
                       <div key={profile.id} className="relative overflow-hidden rounded-[28px]">
                         <GlassCard className="relative flex h-full flex-col gap-3 p-5">
-                          {isDefault ? (
-                            <BorderBeam
-                              size={160}
-                              duration={9}
-                              colorFrom="#38bdf8"
-                              colorTo="#818cf8"
-                            />
-                          ) : null}
-
                           <div className="flex items-start justify-between gap-3">
                             <div className="min-w-0 flex-1">
                               <div className="flex flex-wrap items-center gap-2">

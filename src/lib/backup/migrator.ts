@@ -75,11 +75,26 @@ function validateCoreSshHosts(raw: unknown): SshHostRecord[] {
       typeof item.id !== "string" ||
       !item.id.trim() ||
       typeof item.name !== "string" ||
-      typeof item.host !== "string" ||
       typeof item.username !== "string"
     ) {
+      throw new Error(`备份包中第 ${i + 1} 条 SSH 主机记录缺少必要字段（id / name / username）。`);
+    }
+    const hasLegacyAddress = typeof item.host === "string" && item.host.trim().length > 0;
+    const hasEndpoints =
+      Array.isArray(item.endpoints) &&
+      item.endpoints.length > 0 &&
+      item.endpoints.every(
+        (endpoint) =>
+          isRecord(endpoint) &&
+          typeof endpoint.host === "string" &&
+          endpoint.host.trim().length > 0 &&
+          typeof endpoint.port === "number" &&
+          endpoint.port >= 1 &&
+          endpoint.port <= 65535,
+      );
+    if (!hasLegacyAddress && !hasEndpoints) {
       throw new Error(
-        `备份包中第 ${i + 1} 条 SSH 主机记录缺少必要字段（id / name / host / username）。`,
+        `备份包中第 ${i + 1} 条 SSH 主机记录缺少有效的连接入口（endpoints 或旧版 host）。`,
       );
     }
   }

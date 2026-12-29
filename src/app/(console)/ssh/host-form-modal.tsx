@@ -17,8 +17,24 @@ import type {
   SshAuthType,
   SshConnectionTestResult,
   SshFingerprintPolicy,
+  SshHostEndpointScope,
   SshHostPublic,
 } from "@/lib/ssh/types";
+
+type EditableEndpoint = {
+  key: string;
+  id?: string;
+  label: string;
+  host: string;
+  port: string;
+  scope?: SshHostEndpointScope;
+};
+
+const EMPTY_ENDPOINT: Omit<EditableEndpoint, "key"> = {
+  label: "局域网",
+  host: "",
+  port: "22",
+};
 
 type HostFormModalProps = {
   open: boolean;
@@ -31,8 +47,7 @@ export function HostFormModal({ open, initialHost, onClose, onSaved }: HostFormM
   const isEdit = initialHost !== null;
 
   const [name, setName] = useState("");
-  const [host, setHost] = useState("");
-  const [port, setPort] = useState("22");
+  const [endpoints, setEndpoints] = useState<EditableEndpoint[]>([]);
   const [username, setUsername] = useState("root");
   const [authType, setAuthType] = useState<SshAuthType>("password");
   const [password, setPassword] = useState("");
@@ -45,19 +60,30 @@ export function HostFormModal({ open, initialHost, onClose, onSaved }: HostFormM
   const [tagsText, setTagsText] = useState("");
   const [description, setDescription] = useState("");
 
-  const [testing, setTesting] = useState(false);
+  const [testingKey, setTestingKey] = useState<string | null>(null);
   const [testResult, setTestResult] = useState<SshConnectionTestResult | null>(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const endpointKeySeqRef = useRef(0);
 
   // 每次打开弹窗时同步表单初始值（保持组件挂载，确保关闭退场动画完整播放）
   useEffect(() => {
     if (!open) return;
     setName(initialHost?.name ?? "");
-    setHost(initialHost?.host ?? "");
-    setPort(String(initialHost?.port ?? 22));
+    setEndpoints(
+      initialHost?.endpoints.length
+        ? initialHost.endpoints.map((endpoint) => ({
+            key: endpoint.id,
+            id: endpoint.id,
+            label: endpoint.label,
+            host: endpoint.host,
+            port: String(endpoint.port),
+            scope: endpoint.scope,
+          }))
+        : [{ ...EMPTY_ENDPOINT, label: "主连接", key: "new-primary" }],
+    );
     setUsername(initialHost?.username ?? "root");
     setAuthType(initialHost?.authType ?? "password");
     setPassword(initialHost?.password ?? "");
@@ -100,16 +126,82 @@ export function HostFormModal({ open, initialHost, onClose, onSaved }: HostFormM
     }
   }
 
-  function buildAuthPayload() {
-    const parsedPort = Number(port);
+  function updateEndpoint(key: string, patch: Partial<EditableEndpoint>) {
+    setEndpoints((current) =>
+      current.map((endpoint) => (endpoint.key === key ? { ...endpoint, ...patch } : endpoint)),
+    );
+    setTestResult(null);
+  }
+
+  function addEndpoint() {
+    setEndpoints((current) => [
+      ...current,
+      {
+        ...EMPTY_ENDPOINT,
+        // 仅作为列表渲染键，不需要浏览器加密 API；局域网 HTTP 访问时 crypto.randomUUID 不可用。
+        key: `new-${Date.now()}-${endpointKeySeqRef.current++}`,
+        label: current.length === 1 ? "备用入口" : `入口 ${current.length + 1}`,
+      },
+    ]);
+    setTestResult(null);
+  }
+
+  function removeEndpoint(key: string) {
+    setEndpoints((current) => current.filter((endpoint) => endpoint.key !== key));
+    setTestResult(null);
+  }
+
+  function moveEndpoint(key: string, direction: -1 | 1) {
+    setEndpoints((current) => {
+      const index = current.findIndex((endpoint) => endpoint.key === key);
+      const targetIndex = index + direction;
+      if (index < 0 || targetIndex < 0 || targetIndex >= current.length) return current;
+      const next = [...current];
+      [next[index], next[targetIndex]] = [next[targetIndex], next[index]];
+      return next;
+    });
+    setTestResult(null);
+  }
+
+  function validatedEndpoints() {
+    if (endpoints.length === 0) return "至少需要配置一个 SSH 连接入口。";
+    const seen = new Set<string>();
+    const result = [];
+    for (const [index, endpoint] of endpoints.entries()) {
+      const host = endpoint.host.trim().replace(/^\[|\]$/g, "");
+      const port = Number(endpoint.port);
+      if (!host) return `第 ${index + 1} 个入口缺少地址。`;
+      if (/[\s/\\@?#]/.test(host) || (host.includes(":") && host.split(":").length < 3)) {
+        return `第 ${index + 1} 个入口地址格式无效，请填写 IP 或域名，不要附加协议、路径或端口。`;
+      }
+      if (!Number.isInteger(port) || port < 1 || port > 65535) {
+        return `第 ${index + 1} 个入口的 SSH 端口必须是 1 ~ 65535 之间的整数。`;
+      }
+      const key = `${host.toLowerCase()}:${port}`;
+      if (seen.has(key)) return `入口 ${host}:${port} 重复，请只保留一个。`;
+      seen.add(key);
+      result.push({
+        ...(endpoint.id ? { id: endpoint.id } : {}),
+        label: endpoint.label.trim() || host,
+        host,
+        port,
+        ...(endpoint.id && endpoint.scope ? { scope: endpoint.scope } : {}),
+        enabled: true,
+      });
+    }
+    return result;
+  }
+
+  function buildAuthPayload(validEndpoints: NonNullable<ReturnType<typeof validatedEndpoints>>) {
+    if (typeof validEndpoints === "string") return null;
     const payload: Record<string, unknown> = {
       name: name.trim(),
-      host: host.trim(),
-      port: parsedPort,
+      endpoints: validEndpoints,
       username: username.trim(),
       authType,
       fingerprintPolicy,
-      trustedFingerprint: trustedFingerprint.trim(),
+      // TOFU 不沿用旧指纹；首次认证成功后才写入新指纹并切换为严格校验。
+      trustedFingerprint: fingerprintPolicy === "tofu" ? "" : trustedFingerprint.trim(),
       tags: tagsText
         .split(/[,，]/)
         .map((item) => item.trim())
@@ -123,52 +215,56 @@ export function HostFormModal({ open, initialHost, onClose, onSaved }: HostFormM
       payload.privateKey = privateKey;
       payload.passphrase = passphrase;
     }
-
-    return { parsedPort, payload };
+    return payload;
   }
 
-  async function handleInlineTest() {
-    if (testing) return;
-    const { parsedPort, payload } = buildAuthPayload();
-
-    if (!host.trim() || !username.trim()) {
-      setError("请先填写主机地址与用户名后再执行连接测试。");
+  async function handleInlineTest(endpoint: EditableEndpoint) {
+    if (testingKey) return;
+    const validEndpoints = validatedEndpoints();
+    if (typeof validEndpoints === "string") {
+      setError(validEndpoints);
       return;
     }
-    if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
-      setError("SSH 端口必须是 1 ~ 65535 之间的整数。");
+    const payload = buildAuthPayload(validEndpoints);
+    const tested = validEndpoints.find((item) => item.id === endpoint.id && endpoint.id) ?? {
+      label: endpoint.label.trim() || endpoint.host.trim(),
+      host: endpoint.host.trim().replace(/^\[|\]$/g, ""),
+      port: Number(endpoint.port),
+      scope: endpoint.scope,
+      enabled: true,
+    };
+    if (!username.trim()) {
+      setError("请先填写 SSH 用户名后再执行连接测试。");
       return;
     }
 
-    setTesting(true);
+    setTestingKey(endpoint.key);
     setError(null);
     setTestResult(null);
-
     try {
       const response = await fetch("/api/ssh/test", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          ...payload,
-          hostId: initialHost?.id,
-        }),
+        body: JSON.stringify({ ...payload, endpoint: tested, hostId: initialHost?.id }),
       });
       const data = (await response.json().catch(() => null)) as {
         ok?: boolean;
         result?: SshConnectionTestResult;
         error?: string;
       } | null;
-
       if (!response.ok || !data?.ok || !data.result) {
         setError(data?.error ?? "连接测试失败。");
         return;
       }
-
       setTestResult(data.result);
+      if (fingerprintPolicy === "tofu" && data.result.ok && data.result.fingerprint) {
+        setTrustedFingerprint(data.result.fingerprint);
+        setFingerprintPolicy("strict");
+      }
     } catch {
       setError("连接测试请求失败，请检查网络连接。");
     } finally {
-      setTesting(false);
+      setTestingKey(null);
     }
   }
 
@@ -176,11 +272,13 @@ export function HostFormModal({ open, initialHost, onClose, onSaved }: HostFormM
     event.preventDefault();
     if (saving) return;
 
-    const { parsedPort, payload } = buildAuthPayload();
-    if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
-      setError("SSH 端口必须是 1 ~ 65535 之间的整数。");
+    const validEndpoints = validatedEndpoints();
+    if (typeof validEndpoints === "string") {
+      setError(validEndpoints);
       return;
     }
+    const payload = buildAuthPayload(validEndpoints);
+    if (!payload) return;
 
     setSaving(true);
     setError(null);
@@ -221,7 +319,7 @@ export function HostFormModal({ open, initialHost, onClose, onSaved }: HostFormM
         }
       }}
       title={isEdit ? `编辑主机 · ${initialHost.name}` : "添加 SSH 主机"}
-      widthClassName="w-[min(40rem,calc(100vw-2rem))]"
+      widthClassName="w-[min(44rem,calc(100vw-2rem))]"
       maxHeightClassName="max-h-[88dvh]"
       bodyClassName="px-5 py-3.5"
       footer={
@@ -269,43 +367,115 @@ export function HostFormModal({ open, initialHost, onClose, onSaved }: HostFormM
           </label>
 
           <label className="flex min-w-0 flex-col gap-1.5">
-            <span className="text-xs font-medium opacity-75">主机地址（IP 或域名）*</span>
+            <span className="text-xs font-medium opacity-75">SSH 用户名 *</span>
             <GlassInput
               className="w-full min-w-0"
-              placeholder="例如：192.168.1.1"
-              value={host}
-              onValueChange={setHost}
+              placeholder="root"
+              value={username}
+              onValueChange={setUsername}
+              clearable={false}
               required
             />
           </label>
+        </div>
 
-          <div className="grid min-w-0 grid-cols-12 gap-3">
-            <label className="col-span-4 flex min-w-0 flex-col gap-1.5">
-              <span className="text-xs font-medium opacity-75">端口 *</span>
-              <GlassInput
-                className="w-full min-w-0"
-                type="number"
-                min={1}
-                max={65535}
-                value={port}
-                onValueChange={setPort}
-                clearable={false}
-                required
-              />
-            </label>
-
-            <label className="col-span-8 flex min-w-0 flex-col gap-1.5">
-              <span className="text-xs font-medium opacity-75">SSH 用户名 *</span>
-              <GlassInput
-                className="w-full min-w-0"
-                placeholder="root"
-                value={username}
-                onValueChange={setUsername}
-                clearable={false}
-                required
-              />
-            </label>
+        <div className="flex min-w-0 flex-col gap-2.5 rounded-2xl border border-slate-900/10 bg-white/55 p-3 dark:border-white/10 dark:bg-white/[0.04]">
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div className="min-w-0">
+              <span className="text-xs font-medium opacity-80">连接入口与 SSH 端口</span>
+              <p className="text-[11px] opacity-60">
+                可同时配置局域网 IP、IPv6 和 DDNS
+                域名；任意入口连通即在线，最近成功的入口优先尝试。凭据与指纹由整台主机共享。
+              </p>
+            </div>
+            <GlassButton type="button" size="sm" onClick={addEndpoint}>
+              添加入口
+            </GlassButton>
           </div>
+
+          {endpoints.map((endpoint, index) => (
+            <div
+              key={endpoint.key}
+              className="flex min-w-0 flex-col gap-2 rounded-xl border border-slate-900/10 bg-white/45 p-2.5 dark:border-white/10 dark:bg-black/20"
+            >
+              <div className="flex min-w-0 items-center gap-2">
+                <div className="min-w-0 flex-1">
+                  <GlassInput
+                    size="sm"
+                    aria-label={`入口 ${index + 1} 名称`}
+                    className="w-full min-w-0"
+                    placeholder="入口名称，如局域网"
+                    value={endpoint.label}
+                    onValueChange={(value) => updateEndpoint(endpoint.key, { label: value })}
+                  />
+                </div>
+                {endpoints.length > 1 ? (
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <GlassButton
+                      type="button"
+                      size="sm"
+                      disabled={index === 0}
+                      aria-label={`上移入口 ${endpoint.label || index + 1}`}
+                      onClick={() => moveEndpoint(endpoint.key, -1)}
+                    >
+                      上移
+                    </GlassButton>
+                    <GlassButton
+                      type="button"
+                      size="sm"
+                      disabled={index === endpoints.length - 1}
+                      aria-label={`下移入口 ${endpoint.label || index + 1}`}
+                      onClick={() => moveEndpoint(endpoint.key, 1)}
+                    >
+                      下移
+                    </GlassButton>
+                    <button
+                      type="button"
+                      className="px-1.5 text-xs opacity-60 transition hover:text-rose-600 hover:opacity-100"
+                      onClick={() => removeEndpoint(endpoint.key)}
+                    >
+                      移除
+                    </button>
+                  </div>
+                ) : null}
+              </div>
+              <div className="grid min-w-0 grid-cols-[minmax(0,1fr)_5.5rem_auto] items-center gap-2">
+                <GlassInput
+                  size="sm"
+                  aria-label={`入口 ${index + 1} 地址`}
+                  className="w-full min-w-0 font-mono"
+                  placeholder="入口端点（IP / DDNS 域名 / IPv6）"
+                  value={endpoint.host}
+                  onValueChange={(value) => updateEndpoint(endpoint.key, { host: value })}
+                  required
+                />
+                <GlassInput
+                  size="sm"
+                  aria-label={`入口 ${index + 1} 端口号`}
+                  className="w-full min-w-0"
+                  type="number"
+                  min={1}
+                  max={65535}
+                  placeholder="端口号"
+                  value={endpoint.port}
+                  onValueChange={(value) => updateEndpoint(endpoint.key, { port: value })}
+                  clearable={false}
+                  required
+                />
+                <GlassButton
+                  type="button"
+                  size="sm"
+                  disabled={testingKey !== null}
+                  onClick={() => void handleInlineTest(endpoint)}
+                >
+                  {testingKey === endpoint.key ? "测试中…" : "测试"}
+                </GlassButton>
+              </div>
+            </div>
+          ))}
+          <p className="text-[11px] opacity-55">
+            上移、下移会改变入口顺序，也决定连接时的尝试先后；最近成功连通的入口仍会优先复用。
+          </p>
         </div>
 
         <div className="flex min-w-0 flex-col gap-2.5 rounded-2xl border border-slate-900/10 bg-white/55 p-3 dark:border-white/10 dark:bg-white/[0.04]">
@@ -421,7 +591,7 @@ export function HostFormModal({ open, initialHost, onClose, onSaved }: HostFormM
             <div className="min-w-0">
               <span className="text-xs font-medium opacity-80">连接测试与可信指纹</span>
               <p className="text-[11px] opacity-60">
-                可直接测试连通性并获取远端 SHA256 指纹，一键填入后保存。
+                在上方入口行内测试连通性并获取远端 SHA256 指纹，一键填入后保存。
               </p>
             </div>
             <GlassTabs
@@ -436,28 +606,25 @@ export function HostFormModal({ open, initialHost, onClose, onSaved }: HostFormM
             />
           </div>
 
-          <div className="flex min-w-0 flex-col gap-2 sm:flex-row sm:items-end">
-            <label className="flex min-w-0 flex-1 flex-col gap-1.5">
-              <span className="text-xs font-medium opacity-75">可信 SHA256 指纹</span>
-              <GlassInput
-                className="w-full min-w-0 font-mono"
-                placeholder="SHA256:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
-                value={trustedFingerprint}
-                onValueChange={setTrustedFingerprint}
-                clearable={false}
-              />
-            </label>
-
-            <GlassButton
-              type="button"
-              size="md"
-              className="shrink-0"
-              disabled={testing}
-              onClick={() => void handleInlineTest()}
-            >
-              {testing ? "测试中…" : "连接测试"}
-            </GlassButton>
-          </div>
+          {fingerprintPolicy === "tofu" ? (
+            <p className="rounded-xl border border-sky-500/25 bg-sky-500/10 px-3 py-2 text-[11px] leading-relaxed opacity-80">
+              TOFU 无需预填指纹。首次认证成功后会记录远端 SHA256
+              指纹，并自动切换为严格校验；之后的连接必须匹配该指纹。
+            </p>
+          ) : (
+            <div className="flex min-w-0 flex-col gap-2 sm:flex-row sm:items-end">
+              <label className="flex min-w-0 flex-1 flex-col gap-1.5">
+                <span className="text-xs font-medium opacity-75">可信 SHA256 指纹</span>
+                <GlassInput
+                  className="w-full min-w-0 font-mono"
+                  placeholder="SHA256:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+                  value={trustedFingerprint}
+                  onValueChange={setTrustedFingerprint}
+                  clearable={false}
+                />
+              </label>
+            </div>
+          )}
 
           {testResult ? (
             <div
@@ -469,8 +636,9 @@ export function HostFormModal({ open, initialHost, onClose, onSaved }: HostFormM
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="font-medium">
-                  {testResult.ok ? "连接测试通过" : "已收到远端响应"} · 耗时 {testResult.latencyMs}
-                  ms
+                  {testResult.ok ? "连接测试通过" : "连接测试未通过"} ·{" "}
+                  {testResult.endpointLabel ?? testResult.attempts?.at(-1)?.label} · 耗时{" "}
+                  {testResult.latencyMs} ms
                 </span>
                 {testResult.remoteInfo ? (
                   <span className="font-mono text-[11px] opacity-80">{testResult.remoteInfo}</span>
@@ -489,7 +657,9 @@ export function HostFormModal({ open, initialHost, onClose, onSaved }: HostFormM
                       {testResult.fingerprint}
                     </code>
                   </div>
-                  {trustedFingerprint.trim() !== testResult.fingerprint ? (
+                  {fingerprintPolicy === "tofu" ? (
+                    <span className="shrink-0 text-[11px] opacity-70">认证成功后自动信任</span>
+                  ) : trustedFingerprint.trim() !== testResult.fingerprint ? (
                     <GlassButton
                       type="button"
                       size="sm"

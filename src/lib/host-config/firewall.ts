@@ -343,13 +343,19 @@ export async function toggleHostFirewall(
   const record = getSshHostRecord(hostId);
   if (!record) throw new Error("未找到指定主机。");
   const snap = await getHostFirewallSnapshot(hostId);
+  const sshPorts = Array.from(
+    new Set(
+      record.endpoints.filter((endpoint) => endpoint.enabled).map((endpoint) => endpoint.port),
+    ),
+  );
+  if (sshPorts.length === 0) sshPorts.push(22);
 
   let script: string;
   if (snap.backend === "ufw") {
     script = enable
       ? [
           "set -eu",
-          `ufw allow ${record.port}/tcp comment 'HNC SSH Guard'`,
+          ...sshPorts.map((port) => `ufw allow ${port}/tcp comment 'HNC SSH Guard'`),
           "ufw --force enable",
         ].join("\n")
       : "ufw disable";
@@ -358,7 +364,7 @@ export async function toggleHostFirewall(
       ? [
           "set -eu",
           "systemctl enable --now firewalld",
-          `firewall-cmd --permanent --add-port=${record.port}/tcp || true`,
+          ...sshPorts.map((port) => `firewall-cmd --permanent --add-port=${port}/tcp || true`),
           "firewall-cmd --reload",
         ].join("\n")
       : "systemctl stop firewalld && systemctl disable firewalld";
@@ -372,7 +378,10 @@ export async function toggleHostFirewall(
           'printf \'%s\' "$CUR" | grep -q \'iifname "lo"\' || nft \'add rule inet hnc_firewall input iifname "lo" accept comment "HNC-BASE: loopback"\'',
           "printf '%s' \"$CUR\" | grep -q 'ip protocol icmp' || nft 'add rule inet hnc_firewall input ip protocol icmp accept comment \"HNC-BASE: icmp\"'",
           "printf '%s' \"$CUR\" | grep -q 'icmpv6' || nft 'add rule inet hnc_firewall input ip6 nexthdr icmpv6 accept comment \"HNC-BASE: icmpv6\"'",
-          `printf '%s' "$CUR" | grep -q 'tcp dport ${record.port} ' || nft 'add rule inet hnc_firewall input tcp dport ${record.port} accept comment "HNC SSH Guard"'`,
+          ...sshPorts.map(
+            (port) =>
+              `printf '%s' "$CUR" | grep -q 'tcp dport ${port} ' || nft 'add rule inet hnc_firewall input tcp dport ${port} accept comment "HNC SSH Guard"'`,
+          ),
           "nft 'chain inet hnc_firewall input { policy drop; }'",
           ...NFT_PERSIST_SNIPPET,
         ].join("\n")

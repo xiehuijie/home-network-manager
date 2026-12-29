@@ -4,6 +4,7 @@ import { pruneOrphanedMeshHosts } from "@/lib/mesh/store";
 import { pruneOrphanedProxyHosts } from "@/lib/proxy/store";
 import { pruneOrphanedServiceHosts } from "@/lib/services/store";
 import { getServerSession } from "@/lib/session";
+import { parseSshEndpointInputs } from "@/lib/ssh/endpoints";
 import { syncDockerDaemonProxyOnHost } from "@/lib/software/adapters/debian/software/docker";
 import { sshHostMonitor } from "@/lib/ssh/monitor";
 import { sshSessionManager } from "@/lib/ssh/session-manager";
@@ -53,6 +54,8 @@ export async function PATCH(request: Request, context: RouteContext) {
 
   const patch: Parameters<typeof updateSshHost>[1] = {};
   if (typeof body.name === "string") patch.name = body.name;
+  const endpoints = parseSshEndpointInputs(body.endpoints);
+  if (endpoints !== undefined) patch.endpoints = endpoints;
   if (typeof body.host === "string") patch.host = body.host;
   if (body.port !== undefined) {
     const port = typeof body.port === "number" ? body.port : Number(body.port);

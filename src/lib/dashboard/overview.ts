@@ -205,13 +205,14 @@ export function buildDashboardOverview(): DashboardOverview {
     const systemUpgradableCount = swState.systemUpgradable.length;
     totalUpgradablePackages += systemUpgradableCount;
 
+    const hostPublic = toPublicHost(rec);
     return {
       id: rec.id,
       name: rec.name,
-      host: rec.host,
-      port: rec.port,
+      host: hostPublic.host,
+      port: hostPublic.port,
       username: rec.username,
-      hostPublic: toPublicHost(rec),
+      hostPublic,
       status,
       osVersion: t?.osVersion,
       kernel: t?.kernel,

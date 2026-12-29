@@ -1,8 +1,8 @@
 "use client";
 
 import type { EChartsCoreOption } from "echarts/core";
-import { GlassButton, GlassCard } from "@home-network/liquid-glass";
-import { BorderBeam } from "@home-network/magic-ui/border-beam";
+import { GlassButton } from "@home-network/liquid-glass";
+import { ConsoleCard } from "../components/console-card";
 import { NumberTicker } from "@home-network/magic-ui/number-ticker";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useMemo, useState } from "react";
@@ -296,16 +296,8 @@ export function DashboardView() {
 
   return (
     <div className="flex flex-col gap-5">
-      {/* 1. 指挥中心 Hero Banner（带发光 BorderBeam 与实时健康评分环） */}
-      <GlassCard className="relative overflow-hidden p-5">
-        <BorderBeam
-          size={160}
-          duration={10}
-          colorFrom="#0ea5e9"
-          colorTo="#6366f1"
-          borderWidth={1.5}
-        />
-
+      {/* 1. 指挥中心 Hero Banner（实时健康评分环） */}
+      <ConsoleCard className="relative overflow-hidden p-5">
         <div className="relative z-10 flex flex-wrap items-center justify-between gap-5">
           <div className="flex items-center gap-4">
             <HealthRing score={data?.healthScore ?? 100} level={data?.healthLevel ?? "nominal"} />
@@ -394,7 +386,7 @@ export function DashboardView() {
             </GlassButton>
           </div>
         </div>
-      </GlassCard>
+      </ConsoleCard>
 
       {error ? (
         <div
@@ -419,7 +411,7 @@ export function DashboardView() {
 
       {/* 2. 四大核心动态 KPI 卡片 */}
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-        <GlassCard
+        <ConsoleCard
           className="group cursor-pointer p-4 transition hover:-translate-y-0.5"
           onClick={() => router.push("/ssh")}
         >
@@ -438,9 +430,9 @@ export function DashboardView() {
             <span>·</span>
             <span>磁盘均值 {data?.nodes.avgDiskPercent ?? 0}%</span>
           </div>
-        </GlassCard>
+        </ConsoleCard>
 
-        <GlassCard
+        <ConsoleCard
           className="group cursor-pointer p-4 transition hover:-translate-y-0.5"
           onClick={() => router.push("/mesh")}
         >
@@ -472,9 +464,9 @@ export function DashboardView() {
             {data?.mesh.meshCidr ?? "—"}
             {data?.mesh.hubNodeName ? ` · Hub: ${data.mesh.hubNodeName}` : ""}
           </div>
-        </GlassCard>
+        </ConsoleCard>
 
-        <GlassCard
+        <ConsoleCard
           className="group cursor-pointer p-4 transition hover:-translate-y-0.5"
           onClick={() => router.push("/services")}
         >
@@ -502,9 +494,9 @@ export function DashboardView() {
               </span>
             ) : null}
           </div>
-        </GlassCard>
+        </ConsoleCard>
 
-        <GlassCard
+        <ConsoleCard
           className="group cursor-pointer p-4 transition hover:-translate-y-0.5"
           onClick={() => router.push("/services")}
         >
@@ -525,12 +517,12 @@ export function DashboardView() {
             <span>·</span>
             <span>{data?.services.traffic24h.uniqueIps ?? 0} 独立 IP</span>
           </div>
-        </GlassCard>
+        </ConsoleCard>
       </div>
 
       {/* 3. 中部数据大屏：左 24h 流量趋势 + 状态分布，右 WireGuard 组网实时拓扑雷达 */}
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
-        <GlassCard className="flex flex-col gap-4 p-5 lg:col-span-7">
+        <ConsoleCard className="flex flex-col gap-4 p-5 lg:col-span-7">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <h2 className="text-sm font-semibold">24 小时网关流量态势</h2>
@@ -604,9 +596,9 @@ export function DashboardView() {
               </div>
             </div>
           </div>
-        </GlassCard>
+        </ConsoleCard>
 
-        <GlassCard className="flex flex-col gap-3 p-5 lg:col-span-5">
+        <ConsoleCard className="flex flex-col gap-3 p-5 lg:col-span-5">
           <div className="flex items-center justify-between gap-2">
             <div>
               <h2 className="text-sm font-semibold">WireGuard Mesh 拓扑</h2>
@@ -617,13 +609,13 @@ export function DashboardView() {
             </GlassButton>
           </div>
           {data ? <MeshRadar mesh={data.mesh} /> : null}
-        </GlassCard>
+        </ConsoleCard>
       </div>
 
       {/* 4. 底部矩阵：左 节点资源监控矩阵，右 透明代理 + 内网服务速览 */}
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
         {/* 节点资源监控矩阵 */}
-        <GlassCard className="flex flex-col gap-4 p-5 lg:col-span-7">
+        <ConsoleCard className="flex flex-col gap-4 p-5 lg:col-span-7">
           <div className="flex items-center justify-between gap-2">
             <div>
               <h2 className="text-sm font-semibold">
@@ -737,21 +729,12 @@ export function DashboardView() {
               ))}
             </div>
           )}
-        </GlassCard>
+        </ConsoleCard>
 
         {/* 右侧：透明代理 (Mihomo) + 内网服务速览 */}
         <div className="flex flex-col gap-5 lg:col-span-5">
           {/* 透明代理卡 */}
-          <GlassCard className="relative flex flex-col gap-3 overflow-hidden p-5">
-            {(data?.proxy.runningNodeCount ?? 0) > 0 ? (
-              <BorderBeam
-                size={120}
-                duration={12}
-                colorFrom="#10b981"
-                colorTo="#0ea5e9"
-                borderWidth={1.2}
-              />
-            ) : null}
+          <ConsoleCard className="relative flex flex-col gap-3 overflow-hidden p-5">
             <div className="flex items-center justify-between gap-2">
               <div>
                 <div className="flex items-center gap-2">
@@ -825,10 +808,10 @@ export function DashboardView() {
                 ))}
               </div>
             )}
-          </GlassCard>
+          </ConsoleCard>
 
           {/* 内网服务与证书速览卡 */}
-          <GlassCard className="flex flex-col gap-3 p-5">
+          <ConsoleCard className="flex flex-col gap-3 p-5">
             <div className="flex items-center justify-between gap-2">
               <div>
                 <h2 className="text-sm font-semibold">内网服务入口速览</h2>
@@ -905,7 +888,7 @@ export function DashboardView() {
                   .join("、")}
               </div>
             ) : null}
-          </GlassCard>
+          </ConsoleCard>
         </div>
       </div>
 

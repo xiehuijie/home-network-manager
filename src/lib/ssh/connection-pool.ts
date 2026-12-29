@@ -3,7 +3,8 @@ import type { Client } from "ssh2";
 import { sshActivityStore } from "./activity-store";
 import { connectSshHost } from "./client";
 import { getEffectiveHostProxy } from "./proxy-hook";
-import type { SshHostRecord } from "./types";
+import { formatEndpointHostPort } from "./endpoints";
+import type { SshEndpointAttempt, SshHostRecord } from "./types";
 
 const MAX_CONCURRENT_EXECS_PER_HOST = 4;
 
@@ -12,6 +13,8 @@ type PoolEntry = {
   hostName: string;
   client: Client | null;
   connectPromise: Promise<Client> | null;
+  endpointId: string | null;
+  lastAttempts: SshEndpointAttempt[];
   keepaliveActivityId: string | null;
   activeExecs: number;
   execWaiters: Array<() => void>;
@@ -50,6 +53,8 @@ export class SshConnectionPool {
         hostName,
         client: null,
         connectPromise: null,
+        endpointId: null,
+        lastAttempts: [],
         keepaliveActivityId: null,
         activeExecs: 0,
         execWaiters: [],
@@ -74,6 +79,14 @@ export class SshConnectionPool {
     return Boolean(this.entries.get(hostId)?.client);
   }
 
+  getActiveEndpointId(hostId: string): string | null {
+    return this.entries.get(hostId)?.endpointId ?? null;
+  }
+
+  getLastAttempts(hostId: string): SshEndpointAttempt[] {
+    return this.entries.get(hostId)?.lastAttempts ?? [];
+  }
+
   getKeepaliveActivityId(hostId: string): string | null {
     return this.entries.get(hostId)?.keepaliveActivityId ?? null;
   }
@@ -93,6 +106,7 @@ export class SshConnectionPool {
     const handleDrop = (reason: string) => {
       if (entry.client !== client) return;
       entry.client = null;
+      entry.endpointId = null;
       this.closeKeepaliveActivity(entry, reason);
       for (const cb of entry.onDisconnectCallbacks) {
         try {
@@ -119,10 +133,16 @@ export class SshConnectionPool {
         timeoutMs,
       });
       entry.client = established.client;
+      entry.endpointId = established.endpoint.id;
+      entry.lastAttempts = established.attempts;
+      const actualAddress = formatEndpointHostPort(
+        established.endpoint.host,
+        established.endpoint.port,
+      );
 
       const effectiveProxy = getEffectiveHostProxy(record.proxy);
       const header = [
-        `[${formatTimeStamp()}] === SSH 长连接已建立 (${record.username}@${record.host}:${record.port}) ===`,
+        `[${formatTimeStamp()}] === SSH 长连接已建立 (${record.username}@${actualAddress}) ===`,
         effectiveProxy
           ? `[代理 Hook] 已启用: ${effectiveProxy.url} (no_proxy: ${effectiveProxy.noProxy})`
           : "[代理 Hook] 未启用（直连）",
@@ -134,7 +154,7 @@ export class SshConnectionPool {
         hostName: record.name,
         category: "host",
         kind: "session",
-        reason: `后台长连接与保活通道 (${record.username}@${record.host}:${record.port})`,
+        reason: `后台长连接与保活通道 (${record.username}@${actualAddress})`,
         proxyUrl: effectiveProxy?.url,
         metadata: {
           action: "保活长连接",

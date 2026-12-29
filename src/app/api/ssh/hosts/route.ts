@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 
 import { getServerSession } from "@/lib/session";
 import { sshHostMonitor } from "@/lib/ssh/monitor";
+import { parseSshEndpointInputs } from "@/lib/ssh/endpoints";
 import { createSshHost, listSshHosts } from "@/lib/ssh/store";
 import type { SshAuthType, SshFingerprintPolicy } from "@/lib/ssh/types";
 
@@ -32,6 +33,7 @@ export async function POST(request: Request) {
 
   const name = typeof body.name === "string" ? body.name.trim() : "";
   const host = typeof body.host === "string" ? body.host.trim() : "";
+  const endpoints = parseSshEndpointInputs(body.endpoints);
   const username = typeof body.username === "string" ? body.username.trim() : "";
   const authType: SshAuthType = body.authType === "privateKey" ? "privateKey" : "password";
   const fingerprintPolicy: SshFingerprintPolicy =
@@ -47,14 +49,17 @@ export async function POST(request: Request) {
     ? body.tags.filter((item): item is string => typeof item === "string")
     : [];
 
-  if (!name || !host || !username) {
+  if (!name || (!host && !endpoints?.length) || !username) {
     return NextResponse.json(
-      { ok: false, error: "主机名称、地址与用户名均为必填项。" },
+      { ok: false, error: "主机名称、连接入口与用户名均为必填项。" },
       { status: 400 },
     );
   }
 
-  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+  if (
+    (!endpoints || endpoints.length === 0) &&
+    (!Number.isInteger(port) || port < 1 || port > 65535)
+  ) {
     return NextResponse.json(
       { ok: false, error: "SSH 端口必须在 1 ~ 65535 之间。" },
       { status: 400 },
@@ -75,20 +80,27 @@ export async function POST(request: Request) {
     );
   }
 
-  const created = createSshHost({
-    name,
-    host,
-    port,
-    username,
-    authType,
-    password,
-    privateKey,
-    passphrase,
-    trustedFingerprint,
-    fingerprintPolicy,
-    tags,
-    description,
-  });
+  let created;
+  try {
+    created = createSshHost({
+      name,
+      ...(endpoints && endpoints.length > 0 ? { endpoints } : { host, port }),
+      username,
+      authType,
+      password,
+      privateKey,
+      passphrase,
+      trustedFingerprint,
+      fingerprintPolicy,
+      tags,
+      description,
+    });
+  } catch (error) {
+    return NextResponse.json(
+      { ok: false, error: error instanceof Error ? error.message : "连接入口配置无效。" },
+      { status: 400 },
+    );
+  }
 
   sshHostMonitor.handleHostConfigChanged(created.id);
 

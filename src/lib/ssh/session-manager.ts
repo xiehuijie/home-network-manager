@@ -4,6 +4,7 @@ import type { Client, ClientChannel } from "ssh2";
 
 import { sshActivityStore } from "./activity-store";
 import { connectSshHost } from "./client";
+import { formatEndpointHostPort } from "./endpoints";
 import { buildInteractiveProxyInitCommand } from "./proxy-hook";
 import { getSshHostRecord } from "./store";
 import type { SshTerminalSessionInfo } from "./types";
@@ -20,6 +21,8 @@ type ManagedTerminalSession = {
   hostId: string;
   hostName: string;
   hostAddress: string;
+  endpointId?: string;
+  endpointLabel?: string;
   username: string;
   mode: "terminal" | "ai-terminal";
   activityId?: string;
@@ -124,6 +127,8 @@ class SshTerminalSessionManager {
       hostId: session.hostId,
       hostName: session.hostName,
       hostAddress: session.hostAddress,
+      endpointId: session.endpointId,
+      endpointLabel: session.endpointLabel,
       username: session.username,
       mode: session.mode,
       activityId: session.activityId,
@@ -189,6 +194,10 @@ class SshTerminalSessionManager {
       timeoutMs: 12_000,
     });
 
+    const actualAddress = formatEndpointHostPort(
+      established.endpoint.host,
+      established.endpoint.port,
+    );
     const safeCols = Math.max(20, Math.min(400, Math.floor(cols)));
     const safeRows = Math.max(6, Math.min(160, Math.floor(rows)));
 
@@ -221,8 +230,8 @@ class SshTerminalSessionManager {
       kind: "session",
       reason:
         mode === "ai-terminal"
-          ? `AI 终端会话 (${record.username}@${record.host}:${record.port})`
-          : `用户手动打开终端 (${record.username}@${record.host}:${record.port})`,
+          ? `AI 终端会话 (${record.username}@${established.endpoint.host}:${established.endpoint.port})`
+          : `用户手动打开终端 (${record.username}@${established.endpoint.host}:${established.endpoint.port})`,
       proxyUrl: proxyInit?.proxyUrl,
       metadata: {
         action: mode === "ai-terminal" ? "AI 终端" : "手动终端",
@@ -242,7 +251,9 @@ class SshTerminalSessionManager {
       id,
       hostId: record.id,
       hostName: record.name,
-      hostAddress: `${record.host}:${record.port}`,
+      hostAddress: actualAddress,
+      endpointId: established.endpoint.id,
+      endpointLabel: established.endpoint.label,
       username: record.username,
       mode,
       activityId: activity.id,

@@ -4,8 +4,14 @@ import { Client, type ConnectConfig } from "ssh2";
 
 import { sshActivityStore } from "./activity-store";
 import { wrapCommandWithHooks } from "./proxy-hook";
-import { setSshHostTrustedFingerprint, touchSshHostConnectedAt } from "./store";
-import type { SshConnectionTestResult, SshHostRecord } from "./types";
+import { formatEndpointHostPort, orderSshEndpoints } from "./endpoints";
+import { markSshHostEndpointConnected, promoteSshHostTofuAfterConnect } from "./store";
+import type {
+  SshConnectionTestResult,
+  SshEndpointAttempt,
+  SshHostEndpoint,
+  SshHostRecord,
+} from "./types";
 
 const DEFAULT_CONNECT_TIMEOUT_MS = 10_000;
 
@@ -33,17 +39,66 @@ export function formatHostKeyFingerprint(hostKey: Buffer | string): string {
 }
 
 export type ConnectOptions = {
-  /** 允许在连接测试时绕过未信任指纹拦截，以便采集远端真实指纹供用户确认信任 */
+  /** 仅采信并展示远端指纹，不写入可信指纹；用于连接测试。 */
   allowUntrustedForProbe?: boolean;
-  /** 连接超时毫秒数 */
+  /** 连接超时毫秒数（按入口分别计算）。 */
   timeoutMs?: number;
+  /** 只尝试指定入口，用于单入口测试。 */
+  endpointId?: string;
 };
+
+export type SshConnectFailureKind = SshEndpointAttempt["kind"];
 
 export type EstablishedSshConnection = {
   client: Client;
   fingerprint: string;
   fingerprintStatus: "matched" | "untrusted" | "mismatch";
+  endpoint: SshHostEndpoint;
+  attempts: SshEndpointAttempt[];
 };
+
+export type SshConnectionError = Error & {
+  code?: string;
+  attempts: SshEndpointAttempt[];
+};
+
+function createConnectionError(
+  message: string,
+  code: string,
+  attempts: SshEndpointAttempt[],
+): SshConnectionError {
+  return Object.assign(new Error(message), { code, attempts });
+}
+
+function classifyConnectError(err: unknown, fingerprintRejected: boolean): SshConnectFailureKind {
+  if (fingerprintRejected) return "fingerprint";
+  const typed = err as Error & { code?: string; level?: string };
+  const message = typed?.message ?? "";
+  if (
+    typed?.level === "client-authentication" ||
+    /authentication methods failed|authentication failed/i.test(message)
+  ) {
+    return "auth";
+  }
+  if (typed?.code === "ETIMEDOUT" || /timed out|timeout/i.test(message)) return "timeout";
+  if (
+    [
+      "ECONNREFUSED",
+      "ECONNRESET",
+      "ENOTFOUND",
+      "EAI_AGAIN",
+      "EHOSTUNREACH",
+      "ENETUNREACH",
+      "EPIPE",
+    ].includes(typed?.code ?? "") ||
+    /connect|handshake|socket|network/i.test(message)
+  ) {
+    return "network";
+  }
+  if (typed?.code === "ERR_INVALID_ARG_TYPE" || /invalid host|invalid port/i.test(message))
+    return "config";
+  return "unknown";
+}
 
 function normalizePrivateKey(raw: string): string {
   // 兼容 Windows 换行符、首尾空白及 BOM，确保 OpenSSH/PEM 解析与结尾换行完整
@@ -54,16 +109,19 @@ function normalizePrivateKey(raw: string): string {
   return `${cleaned}\n`;
 }
 
-function buildBaseConnectConfig(record: SshHostRecord, timeoutMs: number): ConnectConfig {
+function buildBaseConnectConfig(
+  record: SshHostRecord,
+  endpoint: SshHostEndpoint,
+  timeoutMs: number,
+): ConnectConfig {
   const config: ConnectConfig = {
-    host: record.host,
-    port: record.port,
+    host: endpoint.host,
+    port: endpoint.port,
     username: record.username,
     readyTimeout: timeoutMs,
     keepaliveInterval: 15_000,
     keepaliveCountMax: 4,
     // 不设置 hostHash，确保 hostVerifier 直接收到原始公钥 Buffer，精准计算标准 OpenSSH SHA256 指纹
-    // 同时补充兼容老旧嵌入式路由/NAS/OpenWrt (Dropbear / OpenSSH) 的常见密钥交换与主机密钥算法
     algorithms: {
       kex: [
         "curve25519-sha256",
@@ -89,30 +147,24 @@ function buildBaseConnectConfig(record: SshHostRecord, timeoutMs: number): Conne
   };
 
   if (record.authType === "privateKey") {
-    if (record.privateKey) {
-      config.privateKey = normalizePrivateKey(record.privateKey);
-    }
-    if (record.passphrase) {
-      config.passphrase = record.passphrase;
-    }
+    if (record.privateKey) config.privateKey = normalizePrivateKey(record.privateKey);
+    if (record.passphrase) config.passphrase = record.passphrase;
   } else {
     config.password = record.password;
     config.tryKeyboard = true;
   }
-
   return config;
 }
 
-/**
- * 基于 ssh2 建立底层 SSH 连接，执行主机指纹校验（Strict / TOFU）。
- * 这是整个项目后续所有 SSH 命令执行、状态采集、多路终端的统一连接基座。
- */
-export function connectSshHost(
+/** 建立一个入口的连接；指纹校验和 TOFU 写入都发生在这一层。 */
+function connectSshEndpoint(
   record: SshHostRecord,
-  options: ConnectOptions = {},
+  endpoint: SshHostEndpoint,
+  options: ConnectOptions,
 ): Promise<EstablishedSshConnection> {
   const timeoutMs = options.timeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
   const allowUntrustedForProbe = options.allowUntrustedForProbe ?? false;
+  const address = formatEndpointHostPort(endpoint.host, endpoint.port);
 
   return new Promise((resolve, reject) => {
     const client = new Client();
@@ -128,26 +180,46 @@ export function connectSshHost(
       reject(err);
     };
 
+    const fingerprintError = (mismatch: boolean, expected?: string) =>
+      Object.assign(
+        new Error(
+          mismatch
+            ? `入口 ${endpoint.label}（${address}）主机指纹不匹配！预期 ${expected}，实际收到 ${observedFingerprint}`
+            : `入口 ${endpoint.label}（${address}）的主机指纹尚未受信任（${observedFingerprint}）`,
+        ),
+        {
+          code: mismatch ? "FINGERPRINT_MISMATCH" : "FINGERPRINT_UNTRUSTED",
+          fingerprint: observedFingerprint,
+          fingerprintStatus: mismatch ? "mismatch" : "untrusted",
+        },
+      );
+
     client.on("ready", () => {
       if (settled) return;
-      settled = true;
-
-      // TOFU 模式：首次连接无已存指纹时自动写入可信指纹
+      // 只有完成认证的连接才能确定 TOFU 指纹；首次信任后立即切换为严格校验。
+      // 连接测试也在认证成功后执行这一步，但指纹不匹配的探测结果绝不会被信任。
       if (
-        !record.trustedFingerprint &&
+        observedStatus !== "mismatch" &&
         record.fingerprintPolicy === "tofu" &&
-        observedFingerprint &&
-        !allowUntrustedForProbe
+        observedFingerprint
       ) {
-        setSshHostTrustedFingerprint(record.id, observedFingerprint);
-        observedStatus = "matched";
+        const current = promoteSshHostTofuAfterConnect(record.id, observedFingerprint);
+        if (current && current !== observedFingerprint) {
+          observedStatus = "mismatch";
+          finishError(fingerprintError(true, current));
+          return;
+        }
+        if (current) observedStatus = "matched";
       }
 
-      touchSshHostConnectedAt(record.id);
+      settled = true;
+      markSshHostEndpointConnected(record.id, endpoint.id);
       resolve({
         client,
         fingerprint: observedFingerprint,
         fingerprintStatus: observedStatus,
+        endpoint,
+        attempts: [],
       });
     });
 
@@ -164,20 +236,7 @@ export function connectSshHost(
 
     client.on("error", (err) => {
       if (rejectedByFingerprint) {
-        const fpError = new Error(
-          observedStatus === "mismatch"
-            ? `主机指纹不匹配！预期 ${record.trustedFingerprint}，实际收到 ${observedFingerprint}`
-            : `主机指纹尚未受信任（${observedFingerprint}），请先在主机管理中信任该指纹。`,
-        ) as Error & {
-          code?: string;
-          fingerprint?: string;
-          fingerprintStatus?: "untrusted" | "mismatch";
-        };
-        fpError.code =
-          observedStatus === "mismatch" ? "FINGERPRINT_MISMATCH" : "FINGERPRINT_UNTRUSTED";
-        fpError.fingerprint = observedFingerprint;
-        fpError.fingerprintStatus = observedStatus === "mismatch" ? "mismatch" : "untrusted";
-        finishError(fpError);
+        finishError(fingerprintError(observedStatus === "mismatch", record.trustedFingerprint));
         return;
       }
 
@@ -185,7 +244,7 @@ export function connectSshHost(
       if (rawMessage.includes("Connection lost before handshake")) {
         finishError(
           new Error(
-            `SSH 握手前连接被远端断开（Connection lost before handshake）。请确认 ${record.host}:${record.port} 确为 SSH 服务端口，且远端未限制来源 IP 或并发连接数。`,
+            `SSH 握手前连接被远端断开（Connection lost before handshake）。请确认 ${address} 确为 SSH 服务端口，且远端未限制来源 IP 或并发连接数。`,
           ),
         );
         return;
@@ -196,17 +255,14 @@ export function connectSshHost(
           record.authType === "privateKey"
             ? "请检查：1) 用户名是否正确；2) 该私钥对应的公钥是否已写入远端 ~/.ssh/authorized_keys（或 OpenWrt /etc/dropbear/authorized_keys）；3) 若私钥带口令请填写 Passphrase；4) 若为 PuTTY (.ppk) 格式请先转为 OpenSSH/PEM 格式。"
             : "请检查：1) 用户名与密码是否正确；2) 远端 sshd 是否禁用了密码登录（PasswordAuthentication no）或禁止了 root 密码登录（PermitRootLogin prohibit-password）。";
-        const authError = new Error(
-          `SSH 身份认证失败（All configured authentication methods failed）。${authHint}`,
-        ) as Error & {
-          fingerprint?: string;
-          fingerprintStatus?: "matched" | "untrusted" | "mismatch";
-        };
-        if (observedFingerprint) {
-          authError.fingerprint = observedFingerprint;
-          authError.fingerprintStatus = observedStatus;
-        }
-        finishError(authError);
+        finishError(
+          Object.assign(
+            new Error(`SSH 身份认证失败（${address}）。${authHint}`),
+            observedFingerprint
+              ? { fingerprint: observedFingerprint, fingerprintStatus: observedStatus }
+              : {},
+          ),
+        );
         return;
       }
 
@@ -214,34 +270,25 @@ export function connectSshHost(
     });
 
     client.on("close", () => {
-      if (!settled) {
-        finishError(new Error("SSH 连接在握手完成前已关闭。"));
-      }
+      if (!settled) finishError(new Error(`SSH 连接在握手完成前已关闭（${address}）。`));
     });
 
-    const config = buildBaseConnectConfig(record, timeoutMs);
+    const config = buildBaseConnectConfig(record, endpoint, timeoutMs);
     config.hostVerifier = (key: Buffer | string) => {
       observedFingerprint = formatHostKeyFingerprint(key);
       const expected = record.trustedFingerprint?.trim();
-
       if (expected) {
         if (observedFingerprint === expected) {
           observedStatus = "matched";
           return true;
         }
         observedStatus = "mismatch";
-        if (allowUntrustedForProbe) {
-          return true;
-        }
+        if (allowUntrustedForProbe) return true;
         rejectedByFingerprint = true;
         return false;
       }
-
       observedStatus = "untrusted";
-      if (record.fingerprintPolicy === "tofu" || allowUntrustedForProbe) {
-        return true;
-      }
-
+      if (record.fingerprintPolicy === "tofu" || allowUntrustedForProbe) return true;
       rejectedByFingerprint = true;
       return false;
     };
@@ -252,6 +299,87 @@ export function connectSshHost(
       finishError(err instanceof Error ? err : new Error(String(err)));
     }
   });
+}
+
+/**
+ * 按「最近成功入口优先、其余保持用户顺序」建立主机连接。每次尝试都重新做
+ * 主机密钥校验；只在连接建立阶段切换入口，命令发送后绝不换入口重放。
+ */
+export async function connectSshHost(
+  record: SshHostRecord,
+  options: ConnectOptions = {},
+): Promise<EstablishedSshConnection> {
+  const candidates = options.endpointId
+    ? record.endpoints.filter((endpoint) => endpoint.enabled && endpoint.id === options.endpointId)
+    : orderSshEndpoints(record.endpoints);
+  if (candidates.length === 0) {
+    throw createConnectionError(
+      options.endpointId ? "未找到已启用的指定 SSH 入口。" : "该主机没有已启用的 SSH 连接入口。",
+      "NO_ENDPOINT",
+      [],
+    );
+  }
+
+  const attempts: SshEndpointAttempt[] = [];
+  for (const endpoint of candidates) {
+    try {
+      const established = await connectSshEndpoint(record, endpoint, options);
+      attempts.push({
+        endpointId: endpoint.id,
+        label: endpoint.label,
+        address: formatEndpointHostPort(endpoint.host, endpoint.port),
+        kind: "unknown",
+        ok: true,
+      });
+      return { ...established, attempts };
+    } catch (err) {
+      const typed = err as Error & {
+        code?: string;
+        fingerprintStatus?: string;
+        fingerprint?: string;
+      };
+      const kind = classifyConnectError(
+        err,
+        typed.code === "FINGERPRINT_MISMATCH" || typed.code === "FINGERPRINT_UNTRUSTED",
+      );
+      attempts.push({
+        endpointId: endpoint.id,
+        label: endpoint.label,
+        address: formatEndpointHostPort(endpoint.host, endpoint.port),
+        kind,
+        ok: false,
+        error: typed.message || String(err),
+      });
+      // 账号口令错误不会因换地址而改变，继续尝试可能触发账号锁定。
+      if (kind === "auth") {
+        throw createConnectionError(typed.message, "AUTH_FAILED", attempts);
+      }
+      // 尚未配置可信指纹时，其他入口也共享同一指纹策略，没有可尝试的对象。
+      if (typed.code === "FINGERPRINT_UNTRUSTED") {
+        throw createConnectionError(typed.message, "FINGERPRINT_UNTRUSTED", attempts);
+      }
+      // 指纹不匹配只拒绝该入口，继续检查其他入口是否指向可信主机。
+    }
+  }
+
+  const mismatches = attempts.filter((attempt) => attempt.kind === "fingerprint");
+  if (mismatches.length > 0) {
+    throw createConnectionError(
+      `未找到可信入口。以下入口的主机指纹不匹配：${mismatches
+        .map((attempt) => `${attempt.label}（${attempt.address}）`)
+        .join("、")}。请核实主机密钥或是否存在中间人风险。`,
+      "FINGERPRINT_MISMATCH",
+      attempts,
+    );
+  }
+  const summary = attempts
+    .map((attempt) => `${attempt.label}（${attempt.address}）：${attempt.error ?? "连接失败"}`)
+    .join("\n");
+  throw createConnectionError(
+    `所有 SSH 入口均无法连接。\n${summary}`,
+    "ALL_ENDPOINTS_FAILED",
+    attempts,
+  );
 }
 
 /**
@@ -296,8 +424,15 @@ export function execSshCommand(
  */
 export async function testSshHostConnection(
   record: SshHostRecord,
+  endpointId?: string,
 ): Promise<SshConnectionTestResult> {
   const startedAt = Date.now();
+  const preferred = endpointId
+    ? record.endpoints.find((endpoint) => endpoint.id === endpointId)
+    : orderSshEndpoints(record.endpoints)[0];
+  const attemptAddress = preferred
+    ? formatEndpointHostPort(preferred.host, preferred.port)
+    : "未配置入口";
   const { wrappedCommand, appliedProxyUrl } = wrapCommandWithHooks(
     "uname -srm 2>/dev/null || hostname",
     { proxy: record.proxy },
@@ -306,16 +441,14 @@ export async function testSshHostConnection(
     record.id && record.id !== "probe"
       ? sshActivityStore.openActivity({
           hostId: record.id,
-          hostName: record.name || record.host,
+          hostName: record.name || attemptAddress,
           category: "host",
           kind: "task",
-          reason: `SSH 连接测试 (${record.username}@${record.host}:${record.port})`,
+          reason: `SSH 连接测试 (${record.username}@${attemptAddress})`,
           commandPreview: "uname -srm 2>/dev/null || hostname",
           proxyUrl: appliedProxyUrl,
-          metadata: {
-            action: "连接测试",
-          },
-          initialTranscript: `[连接测试] ${record.username}@${record.host}:${record.port}${
+          metadata: { action: "连接测试" },
+          initialTranscript: `[连接测试] ${record.username}@${attemptAddress}${
             appliedProxyUrl ? ` [代理: ${appliedProxyUrl}]` : ""
           }\n`,
         })
@@ -325,17 +458,19 @@ export async function testSshHostConnection(
     const established = await connectSshHost(record, {
       allowUntrustedForProbe: true,
       timeoutMs: 8_000,
+      endpointId,
     });
+    const actualAddress = formatEndpointHostPort(
+      established.endpoint.host,
+      established.endpoint.port,
+    );
 
     let remoteInfo: string | undefined;
     try {
       const result = await execSshCommand(established.client, wrappedCommand);
-      if (result.stdout) {
-        remoteInfo = result.stdout;
-      }
-      if (activity && result.stdout) {
+      if (result.stdout) remoteInfo = result.stdout;
+      if (activity && result.stdout)
         sshActivityStore.appendTranscript(activity.id, `${result.stdout}\n`);
-      }
     } catch {
       // 某些精简嵌入式路由器不支持 exec 或 uname，忽略采集错误
     } finally {
@@ -346,15 +481,17 @@ export async function testSshHostConnection(
     const isFingerprintAllowed =
       established.fingerprintStatus === "matched" ||
       (established.fingerprintStatus === "untrusted" && record.fingerprintPolicy === "tofu");
-
     const errorMsg =
       established.fingerprintStatus === "mismatch"
-        ? "连接认证成功，但远端主机指纹与当前可信指纹不一致！请核实主机是否重装或存在中间人风险。"
+        ? `已连接到 ${actualAddress}，但主机指纹与当前可信指纹不一致！请核实主机是否重装或存在中间人风险。`
         : established.fingerprintStatus === "untrusted" && record.fingerprintPolicy === "strict"
-          ? "连接认证成功，但该主机尚未设置可信指纹。点击「设为可信指纹」后即可开启终端。"
+          ? `已连接到 ${actualAddress}，但该主机尚未设置可信指纹。点击「设为可信指纹」后即可开启终端。`
           : undefined;
 
     if (activity) {
+      if (actualAddress !== attemptAddress) {
+        sshActivityStore.appendTranscript(activity.id, `实际入口: ${actualAddress}\n`);
+      }
       sshActivityStore.appendTranscript(
         activity.id,
         `结果: ${isFingerprintAllowed ? "通过" : "指纹校验未通过"} (耗时 ${latencyMs}ms)\n`,
@@ -369,6 +506,9 @@ export async function testSshHostConnection(
     return {
       ok: isFingerprintAllowed,
       latencyMs,
+      endpointId: established.endpoint.id,
+      endpointLabel: established.endpoint.label,
+      attempts: established.attempts,
       fingerprint: established.fingerprint,
       expectedFingerprint: record.trustedFingerprint,
       fingerprintStatus: established.fingerprintStatus,
@@ -377,21 +517,19 @@ export async function testSshHostConnection(
     };
   } catch (err) {
     const latencyMs = Date.now() - startedAt;
-    const typedErr = err as Error & {
+    const typedErr = err as SshConnectionError & {
       fingerprint?: string;
       fingerprintStatus?: "untrusted" | "mismatch";
     };
     const errorMsg = typedErr.message || "SSH 连接测试失败。";
     if (activity) {
       sshActivityStore.appendTranscript(activity.id, `[ERROR] ${errorMsg}\n`);
-      sshActivityStore.closeActivity(activity.id, {
-        status: "failed",
-        error: errorMsg,
-      });
+      sshActivityStore.closeActivity(activity.id, { status: "failed", error: errorMsg });
     }
     return {
       ok: false,
       latencyMs,
+      attempts: typedErr.attempts,
       fingerprint: typedErr.fingerprint,
       expectedFingerprint: record.trustedFingerprint,
       fingerprintStatus: typedErr.fingerprintStatus ?? "unknown",

@@ -2,7 +2,12 @@ import { sshActivityStore } from "./activity-store";
 import { sshConnectionPool } from "./connection-pool";
 import { sshExecutor } from "./executor";
 import { getSshHostRecord, listSshHostRecords, saveSshHostTelemetry } from "./store";
-import type { SshHostRecord, SshHostRuntimeStatus, SshHostTelemetry } from "./types";
+import type {
+  SshEndpointAttempt,
+  SshHostRecord,
+  SshHostRuntimeStatus,
+  SshHostTelemetry,
+} from "./types";
 
 /**
  * 兼容标准 Linux（Debian/Ubuntu/CentOS/PVE/Synology）与精简 BusyBox/OpenWrt 的单次采集脚本。
@@ -100,6 +105,8 @@ type MonitorEntry = {
   status: SshHostRuntimeStatus["status"];
   lastCheckedAt?: string;
   error?: string;
+  errorCode?: string;
+  attempts?: SshEndpointAttempt[];
   telemetry?: SshHostTelemetry;
   inflight: Promise<SshHostRuntimeStatus> | null;
   unsubDisconnect?: () => void;
@@ -188,6 +195,8 @@ export class SshHostMonitor {
       status: entry.status,
       lastCheckedAt: entry.lastCheckedAt,
       error: entry.error,
+      errorCode: entry.errorCode,
+      attempts: entry.attempts,
       telemetry: entry.telemetry,
     };
   }
@@ -269,6 +278,8 @@ export class SshHostMonitor {
 
         entry.status = "online";
         entry.error = undefined;
+        entry.errorCode = undefined;
+        entry.attempts = sshConnectionPool.getLastAttempts(hostId);
         if (hasAnyMetric) {
           entry.telemetry = telemetry;
           saveSshHostTelemetry(record.id, telemetry);
@@ -281,6 +292,8 @@ export class SshHostMonitor {
         );
         entry.status = "offline";
         entry.error = err instanceof Error ? err.message : "无法连接到主机";
+        entry.errorCode = (err as { code?: string }).code;
+        entry.attempts = (err as { attempts?: SshEndpointAttempt[] }).attempts;
         entry.lastCheckedAt = new Date().toISOString();
       }
 

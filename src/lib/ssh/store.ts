@@ -3,8 +3,10 @@ import { randomUUID } from "node:crypto";
 import { JsonFileStore } from "../storage/json-store";
 import { DATA_FILES } from "../storage/registry";
 
+import { migrateLegacyEndpoint, normalizeSshEndpoints, suggestEndpointScope } from "./endpoints";
 import type {
   SshHostCreateInput,
+  SshHostEndpoint,
   SshHostProxyConfig,
   SshHostPublic,
   SshHostRecord,
@@ -16,12 +18,69 @@ const sshHostsStore = new JsonFileStore<SshHostRecord[]>({
   filename: DATA_FILES.sshHosts,
   createDefault: () => [],
   mode: 0o600,
-  normalize: (raw) => (Array.isArray(raw) ? (raw as SshHostRecord[]) : []),
+  normalize: (raw) => (Array.isArray(raw) ? raw.map(normalizeStoredHost) : []),
 });
 
+type LegacyHostRecord = Partial<SshHostRecord> & {
+  host?: unknown;
+  port?: unknown;
+};
+
+function normalizeStoredEndpoint(raw: unknown): SshHostEndpoint | null {
+  if (!raw || typeof raw !== "object") return null;
+  const value = raw as Partial<SshHostEndpoint>;
+  const host = typeof value.host === "string" ? value.host.trim() : "";
+  if (!host) return null;
+  const port =
+    typeof value.port === "number" &&
+    Number.isInteger(value.port) &&
+    value.port > 0 &&
+    value.port <= 65535
+      ? value.port
+      : 22;
+  return {
+    id: typeof value.id === "string" && value.id ? value.id : randomUUID(),
+    label: typeof value.label === "string" && value.label.trim() ? value.label.trim() : host,
+    host,
+    port,
+    scope:
+      value.scope === "lan" || value.scope === "public" ? value.scope : suggestEndpointScope(host),
+    enabled: value.enabled !== false,
+    ...(typeof value.lastConnectedAt === "string"
+      ? { lastConnectedAt: value.lastConnectedAt }
+      : {}),
+  };
+}
+
+/** 读入时统一成端点模型；旧字段不再参与运行，也不需要用户先手改数据。 */
+function normalizeStoredHost(raw: unknown): SshHostRecord {
+  const source = (raw ?? {}) as LegacyHostRecord;
+  const { host: legacyHost, port: legacyPort, ...record } = source;
+  const storedEndpoints = Array.isArray(source.endpoints)
+    ? source.endpoints
+        .map(normalizeStoredEndpoint)
+        .filter((item): item is SshHostEndpoint => Boolean(item))
+    : [];
+  const endpoints =
+    storedEndpoints.length > 0
+      ? storedEndpoints
+      : [
+          migrateLegacyEndpoint(
+            String(source.id ?? "host"),
+            typeof legacyHost === "string" ? legacyHost : "",
+            typeof legacyPort === "number" ? legacyPort : 22,
+            typeof source.lastConnectedAt === "string" ? source.lastConnectedAt : undefined,
+          ),
+        ];
+  return { ...(record as Omit<SshHostRecord, "endpoints">), endpoints };
+}
+
 export function toPublicHost(record: SshHostRecord): SshHostPublic {
+  const primary = record.endpoints.find((endpoint) => endpoint.enabled) ?? record.endpoints[0];
   return {
     ...record,
+    host: primary?.host ?? "",
+    port: primary?.port ?? 22,
     hasPassword: Boolean(record.password && record.password.length > 0),
     hasPrivateKey: Boolean(record.privateKey && record.privateKey.length > 0),
     hasPassphrase: Boolean(record.passphrase && record.passphrase.length > 0),
@@ -126,20 +185,30 @@ export function normalizeHostProxy(
   };
 }
 
+function endpointsFromInput(
+  input: SshHostCreateInput,
+  existing: SshHostEndpoint[] = [],
+): SshHostEndpoint[] {
+  if (Array.isArray(input.endpoints) && input.endpoints.length > 0) {
+    return normalizeSshEndpoints(input.endpoints, existing);
+  }
+  if (typeof input.host === "string" && input.host.trim()) {
+    return normalizeSshEndpoints([{ host: input.host, port: input.port }], existing);
+  }
+  if (existing.length > 0) {
+    return normalizeSshEndpoints(existing, existing);
+  }
+  throw new Error("至少需要配置一个 SSH 连接入口。");
+}
+
 export function createSshHost(input: SshHostCreateInput): SshHostPublic {
   const records = readAllHostRecords();
   const now = new Date().toISOString();
 
-  const port =
-    Number.isInteger(input.port) && (input.port ?? 22) > 0 && (input.port ?? 22) <= 65535
-      ? (input.port ?? 22)
-      : 22;
-
   const record: SshHostRecord = {
     id: randomUUID(),
     name: input.name.trim(),
-    host: input.host.trim(),
-    port,
+    endpoints: endpointsFromInput(input),
     username: input.username.trim(),
     authType: input.authType,
     password: input.authType === "password" ? input.password : undefined,
@@ -168,19 +237,32 @@ export function updateSshHost(id: string, patch: SshHostUpdateInput): SshHostPub
 
   const current = records[index];
   const nextAuthType = patch.authType ?? current.authType;
-  const nextPort =
-    patch.port !== undefined &&
-    Number.isInteger(patch.port) &&
-    patch.port > 0 &&
-    patch.port <= 65535
-      ? patch.port
-      : current.port;
+  let nextEndpoints: SshHostEndpoint[];
+  if (patch.endpoints !== undefined) {
+    nextEndpoints = normalizeSshEndpoints(patch.endpoints, current.endpoints);
+  } else if (patch.host !== undefined || patch.port !== undefined) {
+    // 旧客户端只能看到一个地址，因此只修改原默认入口，其他入口保持不变。
+    const defaultEndpoint = current.endpoints[0];
+    if (!defaultEndpoint) throw new Error("至少需要配置一个 SSH 连接入口。");
+    nextEndpoints = normalizeSshEndpoints(
+      [
+        {
+          ...defaultEndpoint,
+          host: patch.host !== undefined ? patch.host : defaultEndpoint.host,
+          port: patch.port !== undefined ? patch.port : defaultEndpoint.port,
+        },
+        ...current.endpoints.slice(1),
+      ],
+      current.endpoints,
+    );
+  } else {
+    nextEndpoints = current.endpoints;
+  }
 
   const updated: SshHostRecord = {
     ...current,
     name: patch.name !== undefined ? patch.name.trim() : current.name,
-    host: patch.host !== undefined ? patch.host.trim() : current.host,
-    port: nextPort,
+    endpoints: nextEndpoints,
     username: patch.username !== undefined ? patch.username.trim() : current.username,
     authType: nextAuthType,
     password:
@@ -220,6 +302,21 @@ export function updateSshHost(id: string, patch: SshHostUpdateInput): SshHostPub
   return toPublicHost(updated);
 }
 
+/** 只改指定入口的地址，不触碰同一主机的其他连接方式。 */
+export function updateSshHostEndpointAddress(
+  id: string,
+  endpointId: string,
+  host: string,
+  port: number,
+): SshHostPublic | null {
+  const current = getSshHostRecord(id);
+  if (!current || !current.endpoints.some((endpoint) => endpoint.id === endpointId)) return null;
+  const endpoints = current.endpoints.map((endpoint) =>
+    endpoint.id === endpointId ? { ...endpoint, host, port } : endpoint,
+  );
+  return updateSshHost(id, { endpoints });
+}
+
 export function setSshHostTrustedFingerprint(
   id: string,
   fingerprint: string | undefined,
@@ -227,6 +324,50 @@ export function setSshHostTrustedFingerprint(
   return updateSshHost(id, {
     trustedFingerprint: fingerprint ?? "",
   });
+}
+
+/**
+ * TOFU 首次连通后提升为严格校验：没有可信指纹时写入本次指纹，已有指纹时只允许相同值。
+ * 返回当前生效的指纹；并发写入的不同指纹不能被覆盖。
+ */
+export function promoteSshHostTofuAfterConnect(
+  id: string,
+  fingerprint: string,
+): string | undefined {
+  const records = readAllHostRecords();
+  const index = records.findIndex((item) => item.id === id);
+  if (index === -1) return undefined;
+  const current = records[index];
+  const existing = current.trustedFingerprint;
+  if (existing && existing !== fingerprint) return existing;
+  records[index] = {
+    ...current,
+    trustedFingerprint: existing ?? fingerprint,
+    fingerprintPolicy: "strict",
+    updatedAt: new Date().toISOString(),
+  };
+  writeAllHostRecords(records);
+  return existing ?? fingerprint;
+}
+
+export function markSshHostEndpointConnected(
+  id: string,
+  endpointId: string,
+  at = new Date().toISOString(),
+): void {
+  const records = readAllHostRecords();
+  const index = records.findIndex((item) => item.id === id);
+  if (index === -1) return;
+  const current = records[index];
+  if (!current.endpoints.some((endpoint) => endpoint.id === endpointId)) return;
+  records[index] = {
+    ...current,
+    lastConnectedAt: at,
+    endpoints: current.endpoints.map((endpoint) =>
+      endpoint.id === endpointId ? { ...endpoint, lastConnectedAt: at } : endpoint,
+    ),
+  };
+  writeAllHostRecords(records);
 }
 
 export function touchSshHostConnectedAt(id: string): void {

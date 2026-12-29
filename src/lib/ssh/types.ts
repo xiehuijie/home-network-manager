@@ -2,6 +2,29 @@ export type SshAuthType = "password" | "privateKey";
 
 export type SshFingerprintPolicy = "strict" | "tofu";
 
+/** 地址的网络范围是用户声明的用途，不用于判断主机密钥身份，也不替代实际可达性探测。 */
+export type SshHostEndpointScope = "lan" | "public";
+
+export type SshHostEndpoint = {
+  id: string;
+  label: string;
+  host: string;
+  /** 此入口的 SSH 服务端口，与主机上其他服务的端口无关。 */
+  port: number;
+  scope: SshHostEndpointScope;
+  enabled: boolean;
+  lastConnectedAt?: string;
+};
+
+export type SshHostEndpointInput = {
+  id?: string;
+  label?: string;
+  host: string;
+  port?: number;
+  scope?: SshHostEndpointScope;
+  enabled?: boolean;
+};
+
 export type SshHostProxyConfig = {
   enabled: boolean;
   /** 支持 http:// | https:// | socks5:// | socks5h:// */
@@ -128,6 +151,10 @@ export type SshHostRuntimeStatus = {
   lastCheckedAt?: string;
   /** 最近一次错误信息（离线时展示） */
   error?: string;
+  /** 指纹不匹配、认证失败等需要区别于普通网络离线的状态。 */
+  errorCode?: string;
+  /** 最近一次实际尝试的结果，成功连接时也会保留被拒绝的异常入口。 */
+  attempts?: SshEndpointAttempt[];
   /** 最新或历史成功采集的系统信息快照 */
   telemetry?: SshHostTelemetry;
 };
@@ -135,8 +162,8 @@ export type SshHostRuntimeStatus = {
 export type SshHostRecord = {
   id: string;
   name: string;
-  host: string;
-  port: number;
+  /** 有序的 SSH 入口。凭据和可信指纹由整台主机共享。 */
+  endpoints: SshHostEndpoint[];
   username: string;
   authType: SshAuthType;
   password?: string;
@@ -160,6 +187,9 @@ export type SshHostRecord = {
 
 /** 暴露给前端展示的主机配置视图（私有自托管面板，编辑时明文回显密码、私钥与口令便于复制修改） */
 export type SshHostPublic = SshHostRecord & {
+  /** 兼容旧界面和调用方的首选入口展示值；配置以 endpoints 为准。 */
+  host: string;
+  port: number;
   hasPassword: boolean;
   hasPrivateKey: boolean;
   hasPassphrase: boolean;
@@ -167,7 +197,9 @@ export type SshHostPublic = SshHostRecord & {
 
 export type SshHostCreateInput = {
   name: string;
-  host: string;
+  /** 新客户端提交端点列表；旧客户端仍可只提交 host/port。 */
+  endpoints?: SshHostEndpointInput[];
+  host?: string;
   port?: number;
   username: string;
   authType: SshAuthType;
@@ -183,9 +215,23 @@ export type SshHostCreateInput = {
 
 export type SshHostUpdateInput = Partial<SshHostCreateInput>;
 
+export type SshEndpointAttempt = {
+  endpointId: string;
+  label: string;
+  address: string;
+  kind: "network" | "timeout" | "auth" | "fingerprint" | "config" | "unknown";
+  ok: boolean;
+  error?: string;
+};
+
 export type SshConnectionTestResult = {
   ok: boolean;
   latencyMs: number;
+  /** 本次实际连通的入口（失败时为空）。 */
+  endpointId?: string;
+  endpointLabel?: string;
+  /** 本次测试中每个候选入口的结果，指纹不匹配合其他网络失败不会互相覆盖。 */
+  attempts?: SshEndpointAttempt[];
   /** 远端服务器返回的真实 SHA256 指纹 */
   fingerprint?: string;
   /** 当前存储中配置的可信指纹 */
@@ -202,6 +248,8 @@ export type SshTerminalSessionInfo = {
   hostId: string;
   hostName: string;
   hostAddress: string;
+  endpointId?: string;
+  endpointLabel?: string;
   username: string;
   mode?: "terminal" | "ai-terminal";
   activityId?: string;

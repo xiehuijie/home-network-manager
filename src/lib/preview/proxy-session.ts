@@ -1,3 +1,4 @@
+import { selectServiceEndpoint } from "../ssh/endpoints";
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 
 import { getActiveSessionVersion } from "../auth";
@@ -208,7 +209,7 @@ export function resolveDirectLanPreviewUrl(input: CreatePreviewSessionInput): {
     if (!record) {
       throw new Error("未找到对应的 SSH 主机记录。");
     }
-    targetHost = record.host.trim();
+    targetHost = selectServiceEndpoint(record.endpoints)?.host ?? "127.0.0.1";
   }
 
   const hostForUrl =

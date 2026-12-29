@@ -1,6 +1,7 @@
 "use client";
 
-import { GlassBadge, GlassButton, GlassCard } from "@home-network/liquid-glass";
+import { GlassBadge, GlassButton } from "@home-network/liquid-glass";
+import { ConsoleCard } from "../components/console-card";
 import {
   GlassDropdownMenu,
   GlassDropdownMenuContent,
@@ -122,6 +123,9 @@ export function HostCard({
   const status = refreshing ? "connecting" : (runtimeStatus?.status ?? "connecting");
   const telemetry = runtimeStatus?.telemetry ?? host.lastTelemetry;
   const isHistorical = status !== "online" && Boolean(telemetry);
+  const fingerprintRejected = Boolean(
+    runtimeStatus?.attempts?.some((attempt) => !attempt.ok && attempt.kind === "fingerprint"),
+  );
 
   async function handleDelete() {
     if (deleting) return;
@@ -150,7 +154,7 @@ export function HostCard({
   }
 
   return (
-    <GlassCard className="flex flex-col gap-4 p-5">
+    <ConsoleCard className="flex flex-col gap-4 p-5">
       {/* 头部：名称 + 在线状态 Badge + 终端/单台刷新/Dropdown Menu */}
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0 flex-1">
@@ -163,6 +167,12 @@ export function HostCard({
             ) : status === "connecting" ? (
               <GlassBadge tint={0.78} className="bg-sky-500 text-white">
                 SYNC
+              </GlassBadge>
+            ) : fingerprintRejected ||
+              runtimeStatus?.errorCode === "FINGERPRINT_MISMATCH" ||
+              runtimeStatus?.errorCode === "FINGERPRINT_UNTRUSTED" ? (
+              <GlassBadge tint={0.78} className="bg-amber-500 text-white">
+                KEY CHECK
               </GlassBadge>
             ) : (
               <GlassBadge tint={0.78} className="bg-rose-500 text-white">
@@ -179,8 +189,22 @@ export function HostCard({
             ) : null}
           </div>
 
-          <p className="mt-1 font-mono text-xs opacity-70">
-            {host.username}@{host.host}:{host.port}
+          {fingerprintRejected ? (
+            <p className="mt-1 text-[11px] font-medium text-amber-700 dark:text-amber-300">
+              已拒绝主机指纹不匹配的入口：
+              {runtimeStatus?.attempts
+                ?.filter((attempt) => !attempt.ok && attempt.kind === "fingerprint")
+                .map((attempt) => attempt.label)
+                .join("、")}
+            </p>
+          ) : null}
+
+          <p className="mt-1 truncate font-mono text-xs opacity-70">
+            {host.username} @{" "}
+            {host.endpoints
+              .filter((endpoint) => endpoint.enabled)
+              .map((endpoint) => `${endpoint.label} ${endpoint.host}:${endpoint.port}`)
+              .join(" · ") || `${host.host}:${host.port}`}
           </p>
 
           {host.description ? <p className="mt-1 text-xs opacity-75">{host.description}</p> : null}
@@ -362,6 +386,6 @@ export function HostCard({
           {actionError}
         </div>
       ) : null}
-    </GlassCard>
+    </ConsoleCard>
   );
 }

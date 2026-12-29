@@ -1,12 +1,14 @@
 import { randomBytes } from "node:crypto";
+import { isIP } from "node:net";
 import { stringify as stringifyYaml } from "yaml";
 
 import { isValidIp, isValidIpv4, isValidIpv4Cidr } from "../net/ip";
 import { connectSshHost, execSshCommand } from "../ssh/client";
+import { primarySshEndpoint, suggestEndpointScope } from "../ssh/endpoints";
 import { sshConnectionPool } from "../ssh/connection-pool";
 import { sshExecutor } from "../ssh/executor";
 import { shellQuote } from "../ssh/shell";
-import { getSshHostRecord, updateSshHost } from "../ssh/store";
+import { getSshHostRecord, updateSshHostEndpointAddress } from "../ssh/store";
 import type { SshHostRecord } from "../ssh/types";
 
 import type {
@@ -452,10 +454,19 @@ async function probeSshEndpoint(
   probePort: number,
   timeoutMs: number,
 ): Promise<{ ok: boolean; confirm?: (txId: string) => Promise<void> }> {
+  // 只探测这次配置会产生的新地址，不把候选列表中的其他入口混进结果。
   const probeRecord: SshHostRecord = {
     ...baseRecord,
-    host: probeHost,
-    port: probePort,
+    endpoints: [
+      {
+        id: `probe-${baseRecord.id}`,
+        label: "新连接地址",
+        host: probeHost,
+        port: probePort,
+        scope: "lan",
+        enabled: true,
+      },
+    ],
   };
   try {
     const established = await connectSshHost(probeRecord, {
@@ -505,7 +516,19 @@ export async function applyHostNetworkSafely(
   if (!probeHost) {
     throw new Error("请提供变更后的连通性探测地址（新 IP 或域名）。");
   }
-  const probePort = input.probePort && input.probePort > 0 ? input.probePort : record.port;
+  const originalEndpoint = primarySshEndpoint(record.endpoints);
+  const activeEndpointId = sshConnectionPool.getActiveEndpointId(hostId);
+  const activeEndpoint = record.endpoints.find((endpoint) => endpoint.id === activeEndpointId);
+  // 只有“IP 类型相同且网络范围相同”的入口才可能被这次地址变更替换。
+  // 例如通过 DDNS 域名完成配置时，绝不能用探测到的新局域网 IP 覆盖该域名。
+  const sourceEndpointId =
+    activeEndpoint &&
+    isIP(activeEndpoint.host) !== 0 &&
+    suggestEndpointScope(probeHost) === activeEndpoint.scope
+      ? activeEndpoint.id
+      : undefined;
+  const probePort =
+    input.probePort && input.probePort > 0 ? input.probePort : (originalEndpoint?.port ?? 22);
   const rollbackTimeoutSec = Math.min(
     180,
     Math.max(30, Math.floor(input.rollbackTimeoutSec ?? 60)),
@@ -605,11 +628,23 @@ export async function applyHostNetworkSafely(
       let hostAddressSynced = false;
       if (
         input.syncHostAddressOnSuccess &&
-        (probeHost !== record.host || probePort !== record.port)
+        sourceEndpointId &&
+        (probeHost !== originalEndpoint?.host || probePort !== originalEndpoint?.port)
       ) {
-        updateSshHost(hostId, { host: probeHost, port: probePort });
-        hostAddressSynced = true;
-        steps.push(`已同步更新控制台保存的主机连接地址为 ${probeHost}:${probePort}。`);
+        const updated = updateSshHostEndpointAddress(
+          hostId,
+          sourceEndpointId,
+          probeHost,
+          probePort,
+        );
+        if (updated) {
+          hostAddressSynced = true;
+          steps.push(
+            `已同步更新实际使用的 SSH 入口地址为 ${probeHost}:${probePort}，其他入口保持不变。`,
+          );
+        } else {
+          steps.push("连接已恢复，但原 SSH 入口已不在配置中，未自动改写主机地址。");
+        }
       }
 
       sshConnectionPool.invalidateHost(hostId);
@@ -635,11 +670,19 @@ export async function applyHostNetworkSafely(
 
   // 等待看门狗完成回退并尝试验证原地址恢复
   await sleep(8000);
-  const origCheck = await probeSshEndpoint(record, record.host, record.port, 5000);
+  const fallbackHost = originalEndpoint?.host ?? "";
+  const origCheck = await probeSshEndpoint(
+    record,
+    fallbackHost,
+    originalEndpoint?.port ?? 22,
+    5000,
+  );
   if (origCheck.ok) {
-    steps.push(`原地址 ${record.host}:${record.port} 已确认恢复在线。`);
+    steps.push(`原地址 ${fallbackHost}:${originalEndpoint?.port ?? 22} 已确认恢复在线。`);
   } else {
-    steps.push(`原地址 ${record.host}:${record.port} 暂未响应，请稍候片刻再刷新状态。`);
+    steps.push(
+      `原地址 ${fallbackHost}:${originalEndpoint?.port ?? 22} 暂未响应，请稍候片刻再刷新状态。`,
+    );
   }
 
   sshConnectionPool.invalidateHost(hostId);

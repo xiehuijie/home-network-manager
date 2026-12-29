@@ -1,3 +1,4 @@
+import { primarySshEndpoint } from "../ssh/endpoints";
 import { randomUUID } from "node:crypto";
 
 import {
@@ -158,7 +159,9 @@ export function syncSelectedMeshNodes(hostIds: string[]): MeshWorkspaceState {
     usedIps.push(wgAddress);
 
     const cap = state.capabilities[hostId];
-    const rawHostEndpoint = hostRecord?.host ?? "";
+    const rawHostEndpoint = hostRecord
+      ? (primarySshEndpoint(hostRecord.endpoints)?.host ?? "")
+      : "";
     const parsedHostEp = tryParseMeshEndpoint(rawHostEndpoint);
     nextNodes.push({
       hostId,
