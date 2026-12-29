@@ -3,7 +3,7 @@
 import { GlassButton } from "@home-network/liquid-glass";
 import { useEffect, useState } from "react";
 
-import type { MeshClientConfig } from "@/lib/mesh/types";
+import type { MeshClientConfig, MeshClientLinkMode } from "@/lib/mesh/types";
 
 import { DraggableGlassDialog } from "../components/draggable-glass-dialog";
 
@@ -18,6 +18,8 @@ export function ClientQrDialog({ client, onClose }: ClientQrDialogProps) {
   const [configText, setConfigText] = useState("");
   const [qrDataUrl, setQrDataUrl] = useState("");
   const [hubNodeName, setHubNodeName] = useState("");
+  const [linkMode, setLinkMode] = useState<MeshClientLinkMode>("relay");
+  const [peerNodeNames, setPeerNodeNames] = useState<string[]>([]);
   const [copied, setCopied] = useState(false);
 
   useEffect(() => {
@@ -35,6 +37,8 @@ export function ClientQrDialog({ client, onClose }: ClientQrDialogProps) {
           config?: string;
           qrDataUrl?: string;
           hubNodeName?: string;
+          linkMode?: MeshClientLinkMode;
+          peerNodeNames?: string[];
           error?: string;
         } | null;
 
@@ -46,6 +50,8 @@ export function ClientQrDialog({ client, onClose }: ClientQrDialogProps) {
         setConfigText(data.config);
         setQrDataUrl(data.qrDataUrl ?? "");
         setHubNodeName(data.hubNodeName ?? "");
+        setLinkMode(data.linkMode === "direct" ? "direct" : "relay");
+        setPeerNodeNames(Array.isArray(data.peerNodeNames) ? data.peerNodeNames : []);
       } catch {
         if (!cancelled) setError("获取客户端配置时发生网络错误。");
       } finally {
@@ -92,7 +98,13 @@ export function ClientQrDialog({ client, onClose }: ClientQrDialogProps) {
         client ? (
           <>
             隧道 IP: <span className="font-mono">{client.wgAddress}/32</span>
-            {hubNodeName ? ` · 接入 Hub: ${hubNodeName}` : ""}
+            {linkMode === "direct"
+              ? ` · 直连 ${peerNodeNames.length} 个节点${
+                  peerNodeNames.length > 0 ? `：${peerNodeNames.join("、")}` : ""
+                }`
+              : hubNodeName
+                ? ` · 经 Hub 转发: ${hubNodeName}`
+                : ""}
           </>
         ) : undefined
       }
@@ -126,6 +138,12 @@ export function ClientQrDialog({ client, onClose }: ClientQrDialogProps) {
               <p className="text-center text-xs opacity-65">
                 使用手机 / 平板上的 WireGuard 客户端扫描上方二维码即可一键导入配置。
               </p>
+              {linkMode === "direct" ? (
+                <p className="text-center text-[11px] text-amber-600 dark:text-amber-400">
+                  直连模式为每个节点各生成一条隧道，二维码可能较密；若扫码失败请改用「复制配置 /
+                  下载 .conf」导入。切换组网方式后需重新导入本配置。
+                </p>
+              ) : null}
             </div>
 
             <div className="space-y-2">

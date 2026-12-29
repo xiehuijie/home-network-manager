@@ -8,9 +8,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { DeployJobState } from "@/lib/deploy/deploy-job-manager";
 import type { ConfigFileSnapshot, DeployHistoryEntry } from "@/lib/deploy/history-types";
 import type { MeshRoamingHubPreview } from "@/lib/mesh/config-builder";
+import { usesDedicatedRoamingInterface } from "@/lib/mesh/client-link";
 import { endpointTypeLabel, tryParseMeshEndpoint } from "@/lib/mesh/endpoint";
 import type {
   MeshClientConfig,
+  MeshClientLinkMode,
   MeshClientRouteMode,
   MeshGlobalConfig,
   MeshNodeConfig,
@@ -64,6 +66,7 @@ export function MeshView() {
   const [newClientIp, setNewClientIp] = useState("");
   const [newClientDns, setNewClientDns] = useState("223.5.5.5");
   const [newClientRouteMode, setNewClientRouteMode] = useState<MeshClientRouteMode>("lan");
+  const [newClientLinkMode, setNewClientLinkMode] = useState<MeshClientLinkMode>("relay");
   const [newClientPsk, setNewClientPsk] = useState(false);
   const [savingClient, setSavingClient] = useState(false);
   const [qrClient, setQrClient] = useState<MeshClientConfig | null>(null);
@@ -472,6 +475,7 @@ export function MeshView() {
           wgAddress: newClientIp.trim() || undefined,
           dns: newClientDns.trim() || undefined,
           routeMode: newClientRouteMode,
+          linkMode: newClientLinkMode,
           usePresharedKey: newClientPsk,
         }),
       });
@@ -490,9 +494,56 @@ export function MeshView() {
       applyServerWorkspace(data.state, data.nodeConfigs, data.routeHints, dirty);
       setNewClientName("");
       setNewClientIp("");
-      setNotice(`已添加漫游客户端「${data.client?.name ?? ""}」，可点击二维码扫码接入。`);
+      setNotice(
+        newClientLinkMode === "direct"
+          ? `已添加直连客户端「${data.client?.name ?? ""}」，请重新下发全部节点配置后再扫码接入。`
+          : `已添加漫游客户端「${data.client?.name ?? ""}」，可点击二维码扫码接入。`,
+      );
     } finally {
       setSavingClient(false);
+    }
+  };
+
+  const handleToggleClientLinkMode = async (client: MeshClientConfig) => {
+    const next: MeshClientLinkMode = client.linkMode === "direct" ? "relay" : "direct";
+    const nextLabel = next === "direct" ? "与各节点直连" : "仅通过 Hub 转发";
+    if (next === "direct" && directLinkBlockers.length > 0) {
+      setError(
+        `「与各节点直连」要求所有节点都配置公网可达的 Endpoint，以下节点缺少 Endpoint：${directLinkBlockers.join("、")}。`,
+      );
+      return;
+    }
+    if (
+      !(await confirmAction(
+        `将「${client.name}」切换为「${nextLabel}」？切换后需重新下发全部节点配置并重新导入客户端配置。`,
+        { title: "切换组网方式", confirmLabel: "切换" },
+      ))
+    )
+      return;
+    setError(null);
+    try {
+      const res = await fetch("/api/mesh/clients", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: client.id, name: client.name, linkMode: next }),
+      });
+      const data = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        state?: MeshWorkspaceState;
+        nodeConfigs?: Record<string, string>;
+        routeHints?: MeshRouterRouteHint[];
+        error?: string;
+      } | null;
+      if (!res.ok || !data?.ok || !data.state) {
+        setError(data?.error ?? "切换组网方式失败。");
+        return;
+      }
+      applyServerWorkspace(data.state, data.nodeConfigs, data.routeHints, dirty);
+      setNotice(
+        `已将「${client.name}」切换为「${nextLabel}」，请重新下发全部节点配置并重新导入客户端配置。`,
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "切换组网方式失败。");
     }
   };
 
@@ -607,6 +658,15 @@ export function MeshView() {
   const capabilities = workspace?.capabilities ?? {};
   const clients = workspace?.clients ?? [];
   const busy = syncingNodes || isVerifyRunning || savingConfig || isDeployRunning || isTestRunning;
+  // 直连模式要求所有节点都有可用公网 Endpoint（Hub 可用漫游入口地址回退），与服务端校验保持一致
+  const directLinkBlockers = useMemo(() => {
+    const nodes = workspace?.nodes ?? [];
+    if (nodes.length === 0) return ["尚未配置任何组网节点"];
+    const hasRoamingEndpoint = Boolean((workspace?.roaming.endpoint ?? "").trim());
+    return nodes
+      .filter((n) => !(n.endpoint.trim() || (n.isHub && hasRoamingEndpoint)))
+      .map((n) => n.name || n.hostId);
+  }, [workspace?.nodes, workspace?.roaming.endpoint]);
 
   return (
     <div className="flex flex-col gap-6">
@@ -1338,6 +1398,21 @@ export function MeshView() {
                               ]}
                             />
                           </div>
+                          <div className="flex items-center gap-2">
+                            <span className="text-xs opacity-65">组网方式</span>
+                            <GlassTabs
+                              aria-label="客户端组网方式"
+                              size="sm"
+                              value={newClientLinkMode}
+                              onValueChange={(v) => {
+                                if (v === "relay" || v === "direct") setNewClientLinkMode(v);
+                              }}
+                              options={[
+                                { value: "relay", label: "仅 Hub 转发" },
+                                { value: "direct", label: "直连各节点" },
+                              ]}
+                            />
+                          </div>
                           <GlassCheckbox
                             size="sm"
                             checked={newClientPsk}
@@ -1356,6 +1431,20 @@ export function MeshView() {
                           {savingClient ? "添加中…" : "+ 添加客户端"}
                         </GlassButton>
                       </div>
+
+                      {newClientLinkMode === "direct" ? (
+                        directLinkBlockers.length > 0 ? (
+                          <p className="text-[11px] text-amber-600 dark:text-amber-400">
+                            直连要求所有节点都配置公网可达的 Endpoint，当前缺少：
+                            {directLinkBlockers.join("、")}。
+                          </p>
+                        ) : (
+                          <p className="text-[11px] opacity-55">
+                            直连将为每个节点生成一条隧道，要求各节点 wg0 UDP
+                            端口公网可达；保存后需重新下发全部节点配置并重新导入客户端配置。
+                          </p>
+                        )
+                      ) : null}
                     </div>
 
                     {clients.length === 0 ? (
@@ -1378,6 +1467,15 @@ export function MeshView() {
                                 <span className="text-xs opacity-60">
                                   {client.routeMode === "all" ? "全局流量" : "仅大内网网段"}
                                 </span>
+                                <span
+                                  className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                                    client.linkMode === "direct"
+                                      ? "bg-indigo-500/12 text-indigo-700 dark:text-indigo-300"
+                                      : "bg-emerald-500/12 text-emerald-700 dark:text-emerald-300"
+                                  }`}
+                                >
+                                  {client.linkMode === "direct" ? "直连各节点" : "经 Hub 转发"}
+                                </span>
                                 {!client.enabled ? (
                                   <span className="rounded-full bg-slate-900/10 px-2 py-0.5 text-[10px] opacity-70 dark:bg-white/10">
                                     已停用
@@ -1398,6 +1496,12 @@ export function MeshView() {
                                 onClick={() => setQrClient(client)}
                               >
                                 二维码 / 配置
+                              </GlassButton>
+                              <GlassButton
+                                size="sm"
+                                onClick={() => void handleToggleClientLinkMode(client)}
+                              >
+                                {client.linkMode === "direct" ? "切换为 Hub 转发" : "切换为直连"}
                               </GlassButton>
                               <GlassButton
                                 size="sm"
@@ -1525,6 +1629,9 @@ export function MeshView() {
         clients={clients}
         interfaceName={workspace?.global.interfaceName ?? "wg0"}
         report={workspace?.lastTest ?? null}
+        dedicatedRoaming={
+          workspace ? usesDedicatedRoamingInterface(workspace.global, workspace.roaming) : false
+        }
         testing={isTestRunning}
         onRetest={() => void handleTestConnectivity()}
       />
