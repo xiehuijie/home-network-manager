@@ -356,6 +356,28 @@ function ProxyNavIcon({ active }: { active: boolean }) {
   );
 }
 
+function RouterNavIcon({ active }: { active: boolean }) {
+  return (
+    <svg
+      aria-hidden="true"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={active ? 2.1 : 1.7}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className="size-4.5"
+    >
+      <rect x="3" y="13" width="18" height="6.5" rx="2" />
+      <path d="M6.5 16.2h.01M9.5 16.2h.01" />
+      <path d="M18 16.2h.01" />
+      <path d="M12 13V9.5" />
+      <path d="M9 7.5a4.2 4.2 0 0 1 6 0" />
+      <path d="M6.8 5.2a7.4 7.4 0 0 1 10.4 0" />
+    </svg>
+  );
+}
+
 function ConsoleNavigationInner({ children }: { children: ReactNode }) {
   const pathname = usePathname();
   const router = useRouter();
@@ -369,6 +391,7 @@ function ConsoleNavigationInner({ children }: { children: ReactNode }) {
   const isMesh = pathname.startsWith("/mesh");
   const isServices = pathname.startsWith("/services");
   const isProxy = pathname.startsWith("/proxy");
+  const isRouter = pathname.startsWith("/router");
   const isSettings = pathname.startsWith("/settings");
 
   useEffect(() => {
@@ -378,6 +401,7 @@ function ConsoleNavigationInner({ children }: { children: ReactNode }) {
     router.prefetch("/mesh");
     router.prefetch("/services");
     router.prefetch("/proxy");
+    router.prefetch("/router");
     router.prefetch("/settings");
   }, [router]);
 
@@ -424,11 +448,13 @@ function ConsoleNavigationInner({ children }: { children: ReactNode }) {
                       ? "WireGuard 组网管理 · 透明网桥 · 漫游 Hub"
                       : isServices
                         ? "Nginx 服务管理 · 反向代理 · SSL · 流量统计"
-                        : isProxy
-                          ? "Mihomo 透明代理 · TUN / DNS · 可视化控制面板"
-                          : isSettings
-                            ? "系统设置 · AI 助手多模型网关"
-                            : "仪表盘 · 家庭网络概览"}
+                        : isRouter
+                          ? "路由管理 · iKuai 主路由 · 静态路由 / DHCP 绑定"
+                          : isProxy
+                            ? "Mihomo 透明代理 · TUN / DNS · 可视化控制面板"
+                            : isSettings
+                              ? "系统设置 · AI 助手多模型网关"
+                              : "仪表盘 · 家庭网络概览"}
               </p>
             </div>
           </div>
@@ -477,6 +503,21 @@ function ConsoleNavigationInner({ children }: { children: ReactNode }) {
                 onClick={() => navigateTo("/ssh")}
               >
                 <TerminalNavIcon active={isSsh} />
+              </GlassButtonGroupItem>
+
+              <GlassButtonGroupSeparator />
+
+              <GlassButtonGroupItem
+                reveal="路由管理"
+                aria-current={isRouter ? "page" : undefined}
+                className={
+                  isRouter
+                    ? "sm:[--glass-open:1] font-medium text-sky-700 dark:text-sky-300"
+                    : undefined
+                }
+                onClick={() => navigateTo("/router")}
+              >
+                <RouterNavIcon active={isRouter} />
               </GlassButtonGroupItem>
 
               <GlassButtonGroupSeparator />

@@ -6,5 +6,8 @@ export async function register() {
 
     const { ensureCertAutoRenewSchedulerStarted } = await import("@/lib/services/ssl-issuer");
     ensureCertAutoRenewSchedulerStarted();
+
+    const { routerMonitor } = await import("@/lib/router/monitor");
+    routerMonitor.ensureStarted();
   }
 }

@@ -8,7 +8,7 @@ import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useMemo, useState } from "react";
 
 import type { DashboardOverview } from "@/lib/dashboard/overview";
-import { formatBytes, formatUptime } from "@/lib/format";
+import { formatBytes, formatBytesShort, formatUptime } from "@/lib/format";
 
 import { EChartsBox, useIsDarkMode } from "../components/echarts-box";
 import { useTerminalDesktop } from "../terminal-desktop-context";
@@ -891,6 +891,98 @@ export function DashboardView() {
           </ConsoleCard>
         </div>
       </div>
+
+      {/* 5. 路由管理（iKuai）速览：仅当后端 overview 携带 routers 字段时渲染 */}
+      {data?.routers ? (
+        <ConsoleCard className="flex flex-col gap-4 p-5">
+          <div className="flex items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-semibold">
+                路由管理速览 ({data.routers.online}/{data.routers.total} 在线)
+              </h2>
+              <p className="text-[11px] opacity-60">iKuai 主路由器实时状态 · 在线终端与 WAN 出口</p>
+            </div>
+            <GlassButton size="sm" onClick={() => router.push("/router")}>
+              路由器管理
+            </GlassButton>
+          </div>
+
+          {data.routers.items.length === 0 ? (
+            <div className="rounded-2xl border border-dashed border-slate-900/12 p-8 text-center text-xs opacity-60 dark:border-white/15">
+              尚未纳管任何路由器，前往「路由管理」添加第一台 iKuai 路由器。
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              {data.routers.items.map((r) => (
+                <div
+                  key={r.id}
+                  className="flex flex-col justify-between gap-2 rounded-2xl border border-slate-900/10 bg-white/50 p-3.5 transition hover:border-sky-500/40 dark:border-white/10 dark:bg-white/[0.04]"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex min-w-0 items-center gap-2">
+                      <span
+                        className={`size-2 shrink-0 rounded-full ${
+                          r.status === "online"
+                            ? "bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.75)]"
+                            : r.status === "connecting"
+                              ? "animate-pulse bg-amber-500"
+                              : "bg-rose-500"
+                        }`}
+                      />
+                      <span className="truncate text-sm font-semibold">{r.name}</span>
+                      {r.version ? (
+                        <span className="shrink-0 font-mono text-[10px] opacity-55">
+                          {r.version}
+                        </span>
+                      ) : null}
+                    </div>
+                    <span
+                      className={`shrink-0 rounded-full px-2 py-0.5 font-mono text-[10px] font-medium ${
+                        r.status === "online"
+                          ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                          : r.status === "connecting"
+                            ? "bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                            : "bg-rose-500/15 text-rose-700 dark:text-rose-300"
+                      }`}
+                    >
+                      {r.status === "online"
+                        ? "ONLINE"
+                        : r.status === "connecting"
+                          ? "SYNC"
+                          : r.status === "unknown"
+                            ? "未采集"
+                            : "OFFLINE"}
+                    </span>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[11px] opacity-60">
+                    <span className="truncate">{r.baseUrl}</span>
+                    {r.wanIp ? <span>· WAN {r.wanIp}</span> : null}
+                    {r.uptimeSeconds ? <span>· 运行 {formatUptime(r.uptimeSeconds)}</span> : null}
+                    {r.onlineClientCount !== undefined ? (
+                      <span>· {r.onlineClientCount} 台在线终端</span>
+                    ) : null}
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-900/8 pt-1.5 font-mono text-[11px] opacity-65 dark:border-white/10">
+                    <span>
+                      ↓ {formatBytesShort(r.downBps)}/s · ↑ {formatBytesShort(r.upBps)}/s
+                    </span>
+                    {r.error && r.status !== "online" ? (
+                      <span
+                        className="max-w-[55%] truncate text-rose-600 dark:text-rose-300"
+                        title={r.error}
+                      >
+                        {r.error}
+                      </span>
+                    ) : null}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </ConsoleCard>
+      ) : null}
 
       {/* 通用服务预览弹窗（从仪表盘一键打开 Mihomo 面板） */}
     </div>

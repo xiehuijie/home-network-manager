@@ -3,6 +3,7 @@ import type { AiSettingsConfig } from "../ai/types";
 import type { GitHubAccessSettings } from "../github/access";
 import type { MeshWorkspaceState } from "../mesh/types";
 import type { TransparentProxyWorkspaceState } from "../proxy/types";
+import type { RouterRecord } from "../router/types";
 import type { TrafficBackupData } from "../services/traffic-db";
 import type { ServicesWorkspaceState } from "../services/types";
 import type { SshActivityBackupRow } from "../ssh/activity-store";
@@ -23,7 +24,18 @@ import {
  * 当前系统以 v1 为首个基线版本；未来业务结构发生不兼容升级时，
  * 递增 `CURRENT_BACKUP_SCHEMA_VERSION` 并在下方登记 `fromVersion -> fromVersion + 1` 的纯迁移步骤即可。
  */
-export const BACKUP_MIGRATIONS: Record<number, BackupMigrationStep> = {};
+export const BACKUP_MIGRATIONS: Record<number, BackupMigrationStep> = {
+  1: {
+    fromVersion: 1,
+    toVersion: 2,
+    note: "新增 iKuai 路由器配置分段（core.routers）",
+    migrate: (rawDoc) => {
+      const core = isRecord(rawDoc.core) ? { ...rawDoc.core } : {};
+      if (!Array.isArray(core.routers)) core.routers = [];
+      return { ...rawDoc, core };
+    },
+  },
+};
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value && typeof value === "object" && !Array.isArray(value));
@@ -99,6 +111,24 @@ function validateCoreSshHosts(raw: unknown): SshHostRecord[] {
     }
   }
   return raw as SshHostRecord[];
+}
+
+/**
+ * iKuai 路由器分段：旧版 v1 备份包无此段，一律容错回退空数组（仅剔除缺关键字段的脏记录），
+ * 绝不因缺失而阻断导入或回滚。
+ */
+function validateCoreRouters(raw: unknown): RouterRecord[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.filter(
+    (item) =>
+      isRecord(item) &&
+      typeof item.id === "string" &&
+      item.id.trim() &&
+      typeof item.baseUrl === "string" &&
+      item.baseUrl.trim() &&
+      typeof item.token === "string" &&
+      item.token.trim(),
+  ) as RouterRecord[];
 }
 
 function validateCoreServices(raw: unknown): {
@@ -232,6 +262,7 @@ export function buildBackupContentSummary(doc: BackupDocumentV1): BackupContentS
     aiProfileCount: Array.isArray(doc.core.aiSettings.profiles)
       ? doc.core.aiSettings.profiles.length
       : 0,
+    routerCount: Array.isArray(doc.core.routers) ? doc.core.routers.length : 0,
     theme: doc.clientPreferences?.theme,
   };
 }
@@ -307,6 +338,7 @@ export function migrateAndValidateBackup(
   const core = currentDoc.core;
   const auth = validateCoreAuth(core.auth);
   const sshHosts = validateCoreSshHosts(core.sshHosts);
+  const routers = validateCoreRouters(core.routers);
   if (!isRecord(core.mesh)) {
     throw new Error("备份包缺少有效的 WireGuard 组网配置（core.mesh）。");
   }
@@ -349,6 +381,7 @@ export function migrateAndValidateBackup(
           traffic: 1,
           githubAccess: 1,
           aiSettings: 1,
+          routers: 1,
         },
     core: {
       auth,
@@ -358,6 +391,7 @@ export function migrateAndValidateBackup(
       services,
       githubAccess: core.githubAccess as unknown as GitHubAccessSettings,
       aiSettings: core.aiSettings as unknown as AiSettingsConfig,
+      routers,
     },
     auxiliary: auxResult.auxiliary,
     ...(theme ? { clientPreferences: { theme } } : {}),

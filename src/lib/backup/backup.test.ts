@@ -38,12 +38,14 @@ import {
 import { getSqliteUserVersion, runSqliteMigrations } from "../sqlite-migrator";
 import { sshActivityStore } from "../ssh/activity-store";
 import { createSshHost, listSshHostRecords } from "../ssh/store";
+import { createRouter, listRouterRecords } from "../router/store";
 
 import { decodeBackupBinary, encodeBackupBinary, inspectBackupBinaryHeader } from "./binary-codec";
 import { migrateAndValidateBackup } from "./migrator";
 import { exportFullBackupBinary, importFullBackupBinary, inspectBackupBinary } from "./service";
 import {
   BACKUP_HEADER_BYTES,
+  CURRENT_BACKUP_SCHEMA_VERSION,
   MAX_BACKUP_UNCOMPRESSED_BYTES,
   type BackupMigrationStep,
 } from "./types";
@@ -211,6 +213,12 @@ describe("Full configuration binary backup & restore (*.bin)", () => {
   it("exports *.bin and atomically wipes + restores all configs, certs, and SQLite tables", async () => {
     const sourcePassword = "SourcePassword#2026";
     const { host, cert, liveAct } = await seedSourceData(sourcePassword);
+    const router = createRouter({
+      name: "主路由",
+      baseUrl: "https://192.168.9.1/",
+      token: "tok-xyz",
+      tags: ["核心"],
+    });
 
     const exported = exportFullBackupBinary({ theme: "dark" });
     expect(exported.filename).toMatch(/^hnc-backup-\d{8}-\d{6}\.bin$/);
@@ -225,6 +233,7 @@ describe("Full configuration binary backup & restore (*.bin)", () => {
     expect(inspection.summary.trafficHttpLogCount).toBe(1);
     expect(inspection.summary.trafficStreamLogCount).toBe(1);
     expect(inspection.summary.trafficOffsetCount).toBe(1);
+    expect(inspection.summary.routerCount).toBe(1);
     expect(inspection.summary.theme).toBe("dark");
 
     // 切换到已有旧脏数据的目标 DATA_DIR
@@ -306,6 +315,11 @@ describe("Full configuration binary backup & restore (*.bin)", () => {
     expect(readCertFiles(cert.id)?.keyPem).toContain("KEY-DATA");
     expect(getGitHubAccessSettings().mode).toBe("mirror");
     expect(readAiSettings().profiles[0]?.apiKey).toBe("sk-test-secret");
+    const restoredRouters = listRouterRecords();
+    expect(restoredRouters).toHaveLength(1);
+    expect(restoredRouters[0]?.id).toBe(router.id);
+    expect(restoredRouters[0]?.token).toBe("tok-xyz");
+    expect(restoredRouters[0]?.baseUrl).toBe("https://192.168.9.1");
 
     // 双 SQLite 全表完整还原（且原 active 会话安全归档为 closed，log_offsets 完整保留）
     const acts = sshActivityStore.listHostActivities(host.id, { limit: 20 });
@@ -378,31 +392,32 @@ describe("Full configuration binary backup & restore (*.bin)", () => {
     const { buffer } = exportFullBackupBinary();
     const { header, rawJson } = decodeBackupBinary(buffer);
 
+    const start = header.schemaVersion;
     const mockMigrations: Record<number, BackupMigrationStep> = {
-      1: {
-        fromVersion: 1,
-        toVersion: 2,
-        note: "补齐 v2 默认字段",
-        migrate: (doc) => ({ ...doc, v2Marker: true }),
+      [start]: {
+        fromVersion: start,
+        toVersion: start + 1,
+        note: `补齐 v${start + 1} 默认字段`,
+        migrate: (doc) => ({ ...doc, marker: true }),
       },
-      2: {
-        fromVersion: 2,
-        toVersion: 3,
-        note: "标准化 v3 主题偏好",
+      [start + 1]: {
+        fromVersion: start + 1,
+        toVersion: start + 2,
+        note: `标准化 v${start + 2} 主题偏好`,
         migrate: (doc) => ({ ...doc, clientPreferences: { theme: "light" } }),
       },
     };
 
-    const migrated = migrateAndValidateBackup(rawJson, header.schemaVersion, {
-      targetVersion: 3,
+    const migrated = migrateAndValidateBackup(rawJson, start, {
+      targetVersion: start + 2,
       migrations: mockMigrations,
     });
     expect(migrated.migrated).toBe(true);
-    expect(migrated.sourceSchemaVersion).toBe(1);
-    expect(migrated.targetSchemaVersion).toBe(3);
+    expect(migrated.sourceSchemaVersion).toBe(start);
+    expect(migrated.targetSchemaVersion).toBe(start + 2);
     expect(migrated.migrationNotes).toEqual([
-      "v1 → v2：补齐 v2 默认字段",
-      "v2 → v3：标准化 v3 主题偏好",
+      `v${start} → v${start + 1}：补齐 v${start + 1} 默认字段`,
+      `v${start + 1} → v${start + 2}：标准化 v${start + 2} 主题偏好`,
     ]);
     expect(migrated.document.clientPreferences?.theme).toBe("light");
 
@@ -415,6 +430,23 @@ describe("Full configuration binary backup & restore (*.bin)", () => {
     };
     const evilBin = encodeBackupBinary(evilDoc as never);
     expect(() => inspectBackupBinary(evilBin)).toThrow(/路径穿越/);
+  });
+
+  it("migrates legacy v1 backups that lack core.routers into an empty segment", async () => {
+    await seedSourceData("LegacyRouters#2026");
+    const { rawJson } = decodeBackupBinary(exportFullBackupBinary().buffer);
+
+    // 模拟旧版 v1 备份：schemaVersion 回退为 1 且不含 core.routers 分段
+    const doc = structuredClone(rawJson) as Record<string, unknown>;
+    doc.schemaVersion = 1;
+    delete (doc.core as Record<string, unknown>).routers;
+
+    const migrated = migrateAndValidateBackup(doc, 1);
+    expect(migrated.migrated).toBe(true);
+    expect(migrated.sourceSchemaVersion).toBe(1);
+    expect(migrated.targetSchemaVersion).toBe(CURRENT_BACKUP_SCHEMA_VERSION);
+    expect(migrated.migrationNotes).toEqual(["v1 → v2：新增 iKuai 路由器配置分段（core.routers）"]);
+    expect(migrated.document.core.routers).toEqual([]);
   });
 
   it("executes SQLite PRAGMA user_version migrations idempotently", () => {

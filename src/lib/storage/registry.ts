@@ -13,6 +13,7 @@ export const DATA_FILES = {
   servicesGateway: "services-gateway.json",
   githubAccess: "github-access.json",
   aiSettings: "ai-settings.json",
+  routers: "routers.json",
   // 辅助缓存（参与备份 auxiliary 段）
   hostSoftwareState: "host-software-state.json",
   // SQLite 数据库

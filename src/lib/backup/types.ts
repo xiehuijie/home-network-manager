@@ -3,6 +3,7 @@ import type { StoredAuthRecord } from "../auth";
 import type { GitHubAccessSettings } from "../github/access";
 import type { MeshWorkspaceState } from "../mesh/types";
 import type { TransparentProxyWorkspaceState } from "../proxy/types";
+import type { RouterRecord } from "../router/types";
 import type { TrafficBackupData } from "../services/traffic-db";
 import type { ServicesWorkspaceState } from "../services/types";
 import type { HostSoftwareState } from "../software/types";
@@ -18,8 +19,8 @@ export const BACKUP_HEADER_BYTES = 64;
 export const BACKUP_WIRE_VERSION = 1;
 /** 标志位 bit 0：Gzip (node:zlib) 压缩 */
 export const BACKUP_FLAG_GZIP = 0x0001;
-/** 当前业务数据 Schema 版本（首个基线版本） */
-export const CURRENT_BACKUP_SCHEMA_VERSION = 1;
+/** 当前业务数据 Schema 版本（v2：新增 iKuai 路由器配置分段 core.routers） */
+export const CURRENT_BACKUP_SCHEMA_VERSION = 2;
 
 /** 最大允许上传的备份文件大小（128 MB） */
 export const MAX_BACKUP_UPLOAD_BYTES = 128 * 1024 * 1024;
@@ -44,6 +45,7 @@ export type BackupModuleVersionsV1 = {
   traffic: number;
   githubAccess: number;
   aiSettings: number;
+  routers: number;
 };
 
 export type BackupDocumentV1 = {
@@ -62,6 +64,7 @@ export type BackupDocumentV1 = {
     };
     githubAccess: GitHubAccessSettings;
     aiSettings: AiSettingsConfig;
+    routers: RouterRecord[];
   };
   auxiliary: {
     sshActivities: SshActivityBackupRow[];
@@ -103,6 +106,7 @@ export type BackupContentSummary = {
   trafficOffsetCount: number;
   githubMode: GitHubAccessSettings["mode"];
   aiProfileCount: number;
+  routerCount: number;
   theme?: ThemePreference;
 };
 

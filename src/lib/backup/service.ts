@@ -36,6 +36,8 @@ import { sshActivityStore, writeSshActivityDatabaseForRestore } from "../ssh/act
 import { sshHostMonitor } from "../ssh/monitor";
 import { sshSessionManager } from "../ssh/session-manager";
 import { listSshHostRecords } from "../ssh/store";
+import { routerMonitor } from "../router/monitor";
+import { listRouterRecords } from "../router/store";
 import { getDataDir } from "../storage/data-dir";
 import { DATA_FILES } from "../storage/registry";
 import type { ThemePreference } from "../theme";
@@ -161,6 +163,7 @@ export function exportFullBackupBinary(options?: { theme?: ThemePreference }): {
       traffic: 1,
       githubAccess: 1,
       aiSettings: 1,
+      routers: 1,
     },
     core: {
       auth: authRecord,
@@ -173,6 +176,7 @@ export function exportFullBackupBinary(options?: { theme?: ThemePreference }): {
       },
       githubAccess: getGitHubAccessSettings(),
       aiSettings: readAiSettings(),
+      routers: listRouterRecords(),
     },
     auxiliary: {
       sshActivities: sshActivityStore.exportAllRowsForBackup(),
@@ -238,6 +242,7 @@ function buildStagedDataDir(
   writeJsonFile(join(stagingDir, DATA_FILES.servicesGateway), doc.core.services.workspace);
   writeJsonFile(join(stagingDir, DATA_FILES.githubAccess), doc.core.githubAccess);
   writeJsonFile(join(stagingDir, DATA_FILES.aiSettings), doc.core.aiSettings);
+  writeJsonFile(join(stagingDir, DATA_FILES.routers), doc.core.routers);
 
   // 3. SSL 证书链与私钥 PEM 文件
   const certEntries = Object.entries(doc.core.services.certFiles);
@@ -345,6 +350,7 @@ export function importFullBackupBinary(
     sshSessionManager.closeAllSessions("系统正在导入备份配置，终端会话已自动关闭。");
     clearAllPreviewSessions();
     sshHostMonitor.resetForRestore();
+    routerMonitor.resetForRestore();
     sshActivityStore.prepareForRestore();
     closeTrafficDb();
 
@@ -377,6 +383,7 @@ export function importFullBackupBinary(
     // 6. 后台异步向新导入的主机建立保活探活连接
     if (!options.skipPostRestoreProbe) {
       void sshHostMonitor.refreshAllHosts(true);
+      void routerMonitor.refreshAllRouters();
     }
 
     return {

@@ -6,6 +6,9 @@ import { hostSoftwareService } from "../software/service";
 import { sshHostMonitor } from "../ssh/monitor";
 import { listSshHostRecords, toPublicHost } from "../ssh/store";
 import type { SshHostPublic } from "../ssh/types";
+import { routerMonitor } from "../router/monitor";
+import { listRouterRecords } from "../router/store";
+import type { RouterStatus } from "../router/types";
 
 export type DashboardNodeSummary = {
   id: string;
@@ -150,6 +153,26 @@ export type DashboardOverview = {
       uiInstalled: boolean;
       ok: boolean;
       message: string;
+    }>;
+  };
+  routers: {
+    total: number;
+    online: number;
+    offline: number;
+    items: Array<{
+      id: string;
+      name: string;
+      baseUrl: string;
+      status: "online" | "offline" | "connecting" | "unknown";
+      version?: string;
+      model?: string;
+      wanIp?: string;
+      uptimeSeconds?: number;
+      onlineClientCount?: number;
+      upBps?: number;
+      downBps?: number;
+      error?: string;
+      lastCheckedAt?: string;
     }>;
   };
 };
@@ -323,6 +346,34 @@ export function buildDashboardOverview(): DashboardOverview {
   const proxyReadyCount = proxyNodes.filter((n) => n.ok).length;
   const proxyRunningCount = proxyNodes.filter((n) => n.serviceActive).length;
 
+  // 4b. iKuai 路由器状态摘要
+  const routerRecords = listRouterRecords();
+  const routerStatuses = routerMonitor.getStatusesSnapshot();
+  let routerOnline = 0;
+  let routerOffline = 0;
+  const routerItems = routerRecords.map((rec) => {
+    const st: RouterStatus | undefined = routerStatuses[rec.id] ?? rec.lastStatus;
+    const status = st?.status ?? "unknown";
+    if (status === "online") routerOnline += 1;
+    else if (status === "offline") routerOffline += 1;
+    const sys = st?.system;
+    return {
+      id: rec.id,
+      name: rec.name,
+      baseUrl: rec.baseUrl,
+      status,
+      version: sys?.version,
+      model: sys?.model,
+      wanIp: st?.wanIp ?? sys?.wanIp,
+      uptimeSeconds: st?.uptimeSeconds,
+      onlineClientCount: st?.onlineClientCount,
+      upBps: st?.traffic?.upBps,
+      downBps: st?.traffic?.downBps,
+      error: st?.error,
+      lastCheckedAt: st?.lastCheckedAt,
+    };
+  });
+
   // 5. 综合健康评分与告警汇总
   const alerts: DashboardOverview["alerts"] = [];
   let score = 100;
@@ -369,6 +420,15 @@ export function buildDashboardOverview(): DashboardOverview {
       level: "warn",
       module: "网关流量",
       message: "过去 24h 网关 4xx/5xx 异常率偏高",
+    });
+  }
+
+  if (routerRecords.length > 0 && routerOffline > 0) {
+    score -= Math.min(20, routerOffline * 10);
+    alerts.push({
+      level: "error",
+      module: "路由管理",
+      message: `${routerOffline} 台路由器当前离线或无法连接`,
     });
   }
 
@@ -455,6 +515,12 @@ export function buildDashboardOverview(): DashboardOverview {
       enabledSubscriptions: proxy.subscriptions.filter((s) => s.enabled).length,
       totalSubscriptions: proxy.subscriptions.length,
       nodes: proxyNodes,
+    },
+    routers: {
+      total: routerRecords.length,
+      online: routerOnline,
+      offline: routerOffline,
+      items: routerItems,
     },
   };
 }
