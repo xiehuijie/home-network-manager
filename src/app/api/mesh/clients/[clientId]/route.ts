@@ -29,11 +29,12 @@ export async function GET(_request: Request, context: RouteContext) {
   }
 
   try {
-    const { config, hubNode } = buildClientWireGuardConfig(
+    const { config, hubNode, linkMode, peerNodes } = buildClientWireGuardConfig(
       state.global,
       state.roaming,
       state.nodes,
       client,
+      state.clients,
     );
     const qrDataUrl = await QRCode.toDataURL(config, {
       errorCorrectionLevel: "M",
@@ -49,6 +50,8 @@ export async function GET(_request: Request, context: RouteContext) {
       ok: true,
       client,
       hubNodeName: hubNode.name,
+      linkMode,
+      peerNodeNames: peerNodes.map((node) => node.name || node.hostId),
       config,
       qrDataUrl,
     });

@@ -1,12 +1,20 @@
 import { getDeployJobState } from "../deploy/deploy-job-manager";
+import {
+  getClientLinkMode,
+  partitionEnabledClients,
+  usesDedicatedRoamingInterface,
+} from "./client-link";
 import { formatWireGuardEndpoint } from "./endpoint";
 import type {
   MeshClientConfig,
+  MeshClientLinkMode,
   MeshGlobalConfig,
   MeshNodeConfig,
   MeshRoamingConfig,
   MeshRouterRouteHint,
 } from "./types";
+
+export { usesDedicatedRoamingInterface };
 
 /** 从 `10.10.0.0/24` 提取前缀长度（默认 24） */
 export function extractCidrPrefix(cidr: string, fallback = 24): number {
@@ -38,15 +46,88 @@ function dedupeCidrs(list: Array<string | undefined>): string[] {
   return out;
 }
 
-/** 判断漫游是否使用独立接口（与 Mesh 接口名不同） */
-export function usesDedicatedRoamingInterface(
+/**
+ * 直连模式下客户端连接指定节点时使用的 Endpoint：
+ * - 普通节点：节点自身公网 Endpoint + 节点 wg0 监听端口
+ * - Hub 节点自身未填 Endpoint 时回退漫游入口地址的 host，但端口仍用 Hub 的 wg0 监听端口（不能打到 wg-roam 端口）
+ */
+export function formatNodeClientEndpoint(
+  node: MeshNodeConfig,
   global: MeshGlobalConfig,
   roaming: MeshRoamingConfig,
-): boolean {
-  if (!roaming.enabled) return false;
-  const meshIface = global.interfaceName.trim() || "wg0";
-  const roamIface = roaming.interfaceName.trim() || "wg-roam";
-  return roamIface !== meshIface;
+): string | null {
+  const port = node.listenPort || global.listenPort;
+  const directInput = node.parsedEndpoint ?? node.endpoint.trim();
+  if (directInput) {
+    const formatted = formatWireGuardEndpoint(directInput, port);
+    if (formatted) return formatted;
+  }
+  if (node.isHub) {
+    const roamingInput = roaming.endpoint.trim()
+      ? (roaming.parsedEndpoint ?? roaming.endpoint.trim())
+      : "";
+    if (roamingInput) {
+      const formatted = formatWireGuardEndpoint(roamingInput, port);
+      if (formatted) return formatted;
+    }
+  }
+  return null;
+}
+
+/** 列出无法直连的节点名称：直连要求每个节点都有可用公网 Endpoint（Hub 可回退漫游入口地址） */
+export function getDirectClientEndpointIssues(state: {
+  global: MeshGlobalConfig;
+  roaming: MeshRoamingConfig;
+  nodes: MeshNodeConfig[];
+}): string[] {
+  if (state.nodes.length === 0) {
+    return ["尚未配置任何组网节点"];
+  }
+  return state.nodes
+    .filter((node) => !formatNodeClientEndpoint(node, state.global, state.roaming))
+    .map((node) => node.name || node.hostId);
+}
+
+/** 保存/下发/预览直连客户端配置前校验节点 Endpoint 完整性，缺失时抛出中文错误 */
+export function assertDirectClientsConfigurable(state: {
+  global: MeshGlobalConfig;
+  roaming: MeshRoamingConfig;
+  nodes: MeshNodeConfig[];
+}): void {
+  const issues = getDirectClientEndpointIssues(state);
+  if (issues.length > 0) {
+    throw new Error(
+      `「与各节点直连」要求所有节点都配置公网可达的 Endpoint，以下节点缺少 Endpoint：${issues.join("、")}。`,
+    );
+  }
+}
+
+/** 追加一个 [Peer] 块（统一字段顺序，空字段自动省略） */
+function appendClientPeer(
+  lines: string[],
+  peer: {
+    comment: string;
+    publicKey: string;
+    presharedKey?: string;
+    endpoint?: string;
+    allowedIps: string[];
+    keepalive?: number;
+  },
+): void {
+  lines.push("");
+  lines.push(`# ${peer.comment}`);
+  lines.push("[Peer]");
+  lines.push(`PublicKey = ${peer.publicKey}`);
+  if (peer.presharedKey?.trim()) {
+    lines.push(`PresharedKey = ${peer.presharedKey.trim()}`);
+  }
+  if (peer.endpoint) {
+    lines.push(`Endpoint = ${peer.endpoint}`);
+  }
+  lines.push(`AllowedIPs = ${peer.allowedIps.join(", ")}`);
+  if (peer.keepalive !== undefined && peer.keepalive > 0) {
+    lines.push(`PersistentKeepalive = ${peer.keepalive}`);
+  }
 }
 
 /**
@@ -123,7 +204,7 @@ export function buildNodeWireGuardConfig(
     lines.push(`PostDown = ${cmd}`);
   }
 
-  const enabledClients = clients.filter((c) => c.enabled);
+  const { relay: relayClients, direct: directClients } = partitionEnabledClients(clients);
 
   // 1. 生成其他 Mesh 节点 Peer
   for (const peer of nodes) {
@@ -134,12 +215,20 @@ export function buildNodeWireGuardConfig(
       peer.lanCidr.trim() || undefined,
     ];
 
-    // 若对端是漫游 Hub 且启用了漫游，则自动放行漫游网段（独立接口）或客户端 IP（复用接口）
+    // 若对端是漫游 Hub 且启用了漫游，则自动放行漫游网段（独立接口）或中继客户端 IP（复用接口）
     if (peer.isHub && roaming.enabled) {
       if (dedicatedRoaming && roaming.roamingCidr.trim()) {
-        peerAllowed.push(roaming.roamingCidr.trim());
+        if (directClients.length > 0) {
+          // 存在直连客户端时不能用整段 roamingCidr（会与直连客户端的 /32 重叠），改为逐个放行中继客户端
+          for (const client of relayClients) {
+            peerAllowed.push(`${stripCidrMask(client.wgAddress)}/32`);
+          }
+        } else {
+          peerAllowed.push(roaming.roamingCidr.trim());
+        }
       } else {
-        for (const client of enabledClients) {
+        // 复用接口：直连客户端在每个节点上都有独立 Peer，这里只放行中继客户端
+        for (const client of relayClients) {
           peerAllowed.push(`${stripCidrMask(client.wgAddress)}/32`);
         }
       }
@@ -163,9 +252,9 @@ export function buildNodeWireGuardConfig(
     }
   }
 
-  // 2. 若复用同一接口且当前节点是漫游 Hub，写入所有启用的漫游客户端 Peer
+  // 2. 若复用同一接口且当前节点是漫游 Hub，写入启用的中继漫游客户端 Peer
   if (targetNode.isHub && roaming.enabled && !dedicatedRoaming) {
-    for (const client of enabledClients) {
+    for (const client of relayClients) {
       lines.push("");
       lines.push(`# Roaming Client: ${client.name}`);
       lines.push("[Peer]");
@@ -174,6 +263,18 @@ export function buildNodeWireGuardConfig(
         lines.push(`PresharedKey = ${client.presharedKey.trim()}`);
       }
       lines.push(`AllowedIPs = ${stripCidrMask(client.wgAddress)}/32`);
+    }
+  }
+
+  // 3. 直连模式的漫游客户端：每个节点（含 Hub）的 wg0 直接作为其 Peer
+  if (roaming.enabled) {
+    for (const client of directClients) {
+      appendClientPeer(lines, {
+        comment: `Direct Roaming Client: ${client.name}`,
+        publicKey: client.publicKey,
+        presharedKey: client.presharedKey,
+        allowedIps: [`${stripCidrMask(client.wgAddress)}/32`],
+      });
     }
   }
 
@@ -199,7 +300,8 @@ export function buildHubRoamingWireGuardConfig(
   const iface = roaming.interfaceName.trim() || "wg-roam";
   const roamPrefix = extractCidrPrefix(roaming.roamingCidr, 24);
   const lanDev = hubNode.remoteInterface.trim();
-  const enabledClients = clients.filter((c) => c.enabled);
+  // 仅中继模式的客户端挂在 wg-roam 上；直连模式的客户端挂在各节点 wg0 上
+  const { relay: relayClients } = partitionEnabledClients(clients);
 
   const postUpCmds: string[] = [
     "sysctl -w net.ipv4.ip_forward=1 >/dev/null",
@@ -247,7 +349,7 @@ export function buildHubRoamingWireGuardConfig(
   for (const cmd of postUpCmds) lines.push(`PostUp = ${cmd}`);
   for (const cmd of postDownCmds) lines.push(`PostDown = ${cmd}`);
 
-  for (const client of enabledClients) {
+  for (const client of relayClients) {
     lines.push("");
     lines.push(`# Roaming Client: ${client.name}`);
     lines.push("[Peer]");
@@ -265,21 +367,106 @@ export function buildHubRoamingWireGuardConfig(
   };
 }
 
+export type MeshClientConfigBuildResult = {
+  config: string;
+  hubNode: MeshNodeConfig;
+  linkMode: MeshClientLinkMode;
+  /** 客户端连接的对端节点：relay 仅 Hub；direct 为所有节点（Hub 优先） */
+  peerNodes: MeshNodeConfig[];
+};
+
 /**
  * 生成外部漫游客户端（手机 / 平板 / 笔记本）的 WireGuard `.conf` 配置文本（可直接生成二维码扫码导入）。
+ * - relay 模式：单 Peer 指向 Hub（独立漫游接口或复用接口）
+ * - direct 模式：为每个节点生成一个 Peer，客户端与各节点直接建立隧道
  */
 export function buildClientWireGuardConfig(
   global: MeshGlobalConfig,
   roaming: MeshRoamingConfig,
   nodes: MeshNodeConfig[],
   client: MeshClientConfig,
-): { config: string; hubNode: MeshNodeConfig } {
+  allClients: MeshClientConfig[] = [],
+): MeshClientConfigBuildResult {
   const hubNode = nodes.find((n) => n.isHub) ?? nodes[0];
   if (!hubNode) {
     throw new Error("请先在组网中至少配置一个节点并指定漫游 Hub。");
   }
 
   const dedicated = usesDedicatedRoamingInterface(global, roaming);
+  const mtu = roaming.mtu || global.mtu;
+  const keepalive = roaming.persistentKeepalive ?? global.persistentKeepalive;
+  const dnsValue =
+    client.dns.trim() ||
+    roaming.defaultDns.trim() ||
+    [hubNode.dnsPrimary, hubNode.dnsSecondary].filter(Boolean).join(", ");
+  const linkMode = getClientLinkMode(client);
+  const interfaceLines: string[] = [
+    "[Interface]",
+    `PrivateKey = ${client.privateKey}`,
+    `Address = ${stripCidrMask(client.wgAddress)}/32`,
+    ...(dnsValue ? [`DNS = ${dnsValue}`] : []),
+    `MTU = ${mtu}`,
+  ];
+
+  if (linkMode === "direct") {
+    const orderedNodes = [
+      ...nodes.filter((n) => n.hostId === hubNode.hostId),
+      ...nodes.filter((n) => n.hostId !== hubNode.hostId),
+    ];
+    const missingNodes: string[] = [];
+    const otherClientCidrs = allClients
+      .filter((c) => c.enabled && c.id !== client.id)
+      .map((c) => `${stripCidrMask(c.wgAddress)}/32`);
+
+    const lines: string[] = [
+      `# Home Network Roaming Client: ${client.name} (Direct)`,
+      ...interfaceLines,
+    ];
+
+    for (const node of orderedNodes) {
+      const endpoint = formatNodeClientEndpoint(node, global, roaming);
+      if (!endpoint) {
+        missingNodes.push(node.name || node.hostId);
+        continue;
+      }
+      const isHub = node.hostId === hubNode.hostId;
+      const allowedIps = isHub
+        ? client.routeMode === "all"
+          ? ["0.0.0.0/0", "::/0"]
+          : dedupeCidrs([
+              `${stripCidrMask(node.wgAddress)}/32`,
+              node.lanCidr,
+              // 保留漫游客户端互访：独立接口走漫游网段（经 Hub），复用接口逐个放行其他客户端
+              dedicated ? roaming.roamingCidr : undefined,
+              ...(dedicated ? [] : otherClientCidrs),
+              client.customAllowedIps,
+            ])
+        : dedupeCidrs([`${stripCidrMask(node.wgAddress)}/32`, node.lanCidr]);
+
+      appendClientPeer(lines, {
+        comment: `${isHub ? "Hub" : "Site"}: ${node.name}`,
+        publicKey: node.publicKey,
+        presharedKey: client.presharedKey,
+        endpoint,
+        allowedIps,
+        keepalive,
+      });
+    }
+
+    if (missingNodes.length > 0) {
+      throw new Error(
+        `「与各节点直连」要求所有节点都配置公网可达的 Endpoint，以下节点缺少 Endpoint：${missingNodes.join("、")}。`,
+      );
+    }
+
+    return {
+      config: `${lines.join("\n")}\n`,
+      hubNode,
+      linkMode,
+      peerNodes: orderedNodes,
+    };
+  }
+
   const endpointInput = roaming.endpoint.trim()
     ? (roaming.parsedEndpoint ?? roaming.endpoint.trim())
     : (hubNode.parsedEndpoint ?? hubNode.endpoint.trim());
@@ -288,9 +475,6 @@ export function buildClientWireGuardConfig(
   if (!formattedEndpoint) {
     throw new Error(`漫游 Hub 节点「${hubNode.name}」及漫游配置均未填写公网接入地址（Endpoint）。`);
   }
-
-  const mtu = roaming.mtu || global.mtu;
-  const keepalive = roaming.persistentKeepalive ?? global.persistentKeepalive;
 
   const allowedIps =
     client.routeMode === "all"
@@ -302,18 +486,9 @@ export function buildClientWireGuardConfig(
           client.customAllowedIps,
         ]);
 
-  const dnsValue =
-    client.dns.trim() ||
-    roaming.defaultDns.trim() ||
-    [hubNode.dnsPrimary, hubNode.dnsSecondary].filter(Boolean).join(", ");
-
   const lines: string[] = [
     `# Home Network Roaming Client: ${client.name}`,
-    "[Interface]",
-    `PrivateKey = ${client.privateKey}`,
-    `Address = ${stripCidrMask(client.wgAddress)}/32`,
-    ...(dnsValue ? [`DNS = ${dnsValue}`] : []),
-    `MTU = ${mtu}`,
+    ...interfaceLines,
     "",
     `# Roaming Hub: ${hubNode.name}${dedicated ? ` (${roaming.interfaceName})` : ""}`,
     "[Peer]",
@@ -324,7 +499,12 @@ export function buildClientWireGuardConfig(
     ...(keepalive > 0 ? [`PersistentKeepalive = ${keepalive}`] : []),
   ];
 
-  return { config: `${lines.join("\n")}\n`, hubNode };
+  return {
+    config: `${lines.join("\n")}\n`,
+    hubNode,
+    linkMode,
+    peerNodes: [hubNode],
+  };
 }
 
 /**

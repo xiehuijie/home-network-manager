@@ -84,6 +84,9 @@ export type MeshNodeConfig = {
 
 export type MeshClientRouteMode = "lan" | "all";
 
+/** 漫游客户端组网方式：relay（仅经 Hub 转发）| direct（与各节点直连） */
+export type MeshClientLinkMode = "relay" | "direct";
+
 export type MeshClientConfig = {
   id: string;
   name: string;
@@ -94,6 +97,8 @@ export type MeshClientConfig = {
   dns: string;
   /** 路由模式：lan（仅回连 Mesh + 所有站点局域网）| all（全局流量走 Hub） */
   routeMode: MeshClientRouteMode;
+  /** 组网方式：relay（仅经 Hub 转发，缺省）| direct（与各节点直连） */
+  linkMode?: MeshClientLinkMode;
   /** 可选额外自定义 AllowedIPs（逗号分隔） */
   customAllowedIps?: string;
   privateKey: string;
@@ -185,6 +190,12 @@ export type MeshRoamingNodeLatency = {
   latencyMs?: number;
   packetLoss?: string;
   error?: string;
+  /** 直连模式下该节点与客户端的链路运行态（relay 模式仅 Hub 有值） */
+  endpoint?: string;
+  latestHandshakeSec?: number;
+  handshakeOnline?: boolean;
+  rxBytes?: number;
+  txBytes?: number;
 };
 
 export type MeshRoamingClientStatus = {
@@ -192,6 +203,8 @@ export type MeshRoamingClientStatus = {
   name: string;
   wgAddress: string;
   routeMode: MeshClientRouteMode;
+  /** 组网方式（旧报告可能缺省，按客户端配置兜底） */
+  linkMode?: MeshClientLinkMode;
   endpoint?: string;
   latestHandshakeSec?: number;
   rxBytes: number;

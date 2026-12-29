@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 
 import { buildMeshApiPayload } from "@/lib/mesh/config-builder";
 import { upsertMeshClient } from "@/lib/mesh/store";
-import type { MeshClientRouteMode } from "@/lib/mesh/types";
+import type { MeshClientLinkMode, MeshClientRouteMode } from "@/lib/mesh/types";
 import { getServerSession } from "@/lib/session";
 
 export const runtime = "nodejs";
@@ -22,6 +22,13 @@ export async function POST(request: Request) {
   }
 
   try {
+    if (body.linkMode !== undefined && body.linkMode !== "relay" && body.linkMode !== "direct") {
+      return NextResponse.json(
+        { ok: false, error: "组网方式参数无效，仅支持 relay 或 direct。" },
+        { status: 400 },
+      );
+    }
+
     const { state, client } = upsertMeshClient({
       id: typeof body.id === "string" ? body.id : undefined,
       name: typeof body.name === "string" ? body.name : "",
@@ -31,6 +38,10 @@ export async function POST(request: Request) {
       routeMode:
         body.routeMode === "all" || body.routeMode === "lan"
           ? (body.routeMode as MeshClientRouteMode)
+          : undefined,
+      linkMode:
+        body.linkMode === "relay" || body.linkMode === "direct"
+          ? (body.linkMode as MeshClientLinkMode)
           : undefined,
       customAllowedIps:
         typeof body.customAllowedIps === "string" ? body.customAllowedIps : undefined,

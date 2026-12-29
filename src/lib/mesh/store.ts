@@ -10,11 +10,17 @@ import { getSshHostRecord } from "../ssh/store";
 import { JsonFileStore } from "../storage/json-store";
 import { DATA_FILES } from "../storage/registry";
 
-import { stripCidrMask, usesDedicatedRoamingInterface } from "./config-builder";
+import { getClientLinkMode } from "./client-link";
+import {
+  assertDirectClientsConfigurable,
+  stripCidrMask,
+  usesDedicatedRoamingInterface,
+} from "./config-builder";
 import { generateWireGuardKeyPair, generateWireGuardPresharedKey } from "./crypto";
 import { parseMeshEndpoint, tryParseMeshEndpoint } from "./endpoint";
 import type {
   MeshClientConfig,
+  MeshClientLinkMode,
   MeshClientRouteMode,
   MeshConnectivityReport,
   MeshGlobalConfig,
@@ -291,6 +297,15 @@ export function saveMeshGlobalAndNodes(input: {
     }
   }
 
+  // 已存在启用的直连客户端时，禁止通过保存全局/节点配置把节点 Endpoint 清空
+  if (state.clients.some((c) => c.enabled && getClientLinkMode(c) === "direct")) {
+    assertDirectClientsConfigurable({
+      global: nextGlobal,
+      roaming: nextRoaming,
+      nodes: nextNodes,
+    });
+  }
+
   const next: MeshWorkspaceState = {
     ...state,
     version: state.version + 1,
@@ -331,6 +346,7 @@ export function upsertMeshClient(input: {
   wgAddress?: string;
   dns?: string;
   routeMode?: MeshClientRouteMode;
+  linkMode?: MeshClientLinkMode;
   customAllowedIps?: string;
   usePresharedKey?: boolean;
   rotateKeys?: boolean;
@@ -358,6 +374,19 @@ export function upsertMeshClient(input: {
       usedIps,
       dedicatedRoaming ? 2 : 101,
     );
+  const normalizedWgAddress = stripCidrMask(wgAddress);
+  if (!/^\d{1,3}(?:\.\d{1,3}){3}$/.test(normalizedWgAddress)) {
+    throw new Error("隧道 IP 格式无效，请填写 IPv4 地址。");
+  }
+  if (usedIps.some((ip) => stripCidrMask(ip) === normalizedWgAddress)) {
+    throw new Error(`隧道 IP ${normalizedWgAddress} 已被其他节点或客户端占用，请更换。`);
+  }
+
+  const linkMode: MeshClientLinkMode = input.linkMode ?? existing?.linkMode ?? "relay";
+  if (linkMode === "direct") {
+    // 直连模式要求每个节点都有公网可达 Endpoint，缺失时拒绝保存并列出节点名
+    assertDirectClientsConfigurable(state);
+  }
 
   const keyPair =
     !existing || input.rotateKeys
@@ -377,10 +406,14 @@ export function upsertMeshClient(input: {
     id: existing?.id ?? randomUUID(),
     name,
     enabled: input.enabled ?? existing?.enabled ?? true,
-    wgAddress: stripCidrMask(wgAddress),
+    wgAddress: normalizedWgAddress,
     dns: input.dns?.trim() ?? existing?.dns ?? "223.5.5.5",
     routeMode: input.routeMode ?? existing?.routeMode ?? "lan",
-    customAllowedIps: input.customAllowedIps?.trim() || undefined,
+    linkMode,
+    customAllowedIps:
+      input.customAllowedIps !== undefined
+        ? input.customAllowedIps.trim() || undefined
+        : existing?.customAllowedIps,
     privateKey: keyPair.privateKey,
     publicKey: keyPair.publicKey,
     presharedKey,

@@ -332,7 +332,7 @@ describe("WireGuard mesh module", () => {
       },
     ];
 
-    const summary = summarizeRoamingClients(nodes, clients, hubRuntime, true, pings);
+    const summary = summarizeRoamingClients(nodes, clients, [hubRuntime], true, pings);
     expect(summary).toHaveLength(2);
 
     expect(summary[0].name).toBe("iPhone");

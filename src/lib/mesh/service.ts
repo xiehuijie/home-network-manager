@@ -9,11 +9,13 @@ import { withHostDeployLock } from "../deploy/host-lock";
 import { sshExecutor } from "../ssh/executor";
 
 import {
+  assertDirectClientsConfigurable,
   buildHubRoamingWireGuardConfig,
   buildNodeWireGuardConfig,
   stripCidrMask,
   usesDedicatedRoamingInterface,
 } from "./config-builder";
+import { summarizeRoamingClients } from "./roaming-status";
 import {
   readMeshWorkspace,
   saveMeshCapabilities,
@@ -22,7 +24,6 @@ import {
 } from "./store";
 import { computeIpv4NetworkCidr as computeIpv4NetworkCidrStrict } from "../net/ip";
 import type {
-  MeshClientConfig,
   MeshConnectivityReport,
   MeshNodeCapability,
   MeshNodeConfig,
@@ -30,11 +31,11 @@ import type {
   MeshNodeRuntimePeer,
   MeshNodeRuntimeStatus,
   MeshPingCheckItem,
-  MeshRoamingClientStatus,
   MeshRoamingInterfaceRuntime,
-  MeshRoamingNodeLatency,
   MeshWorkspaceState,
 } from "./types";
+
+export { summarizeRoamingClients };
 
 /** 根据 IPv4 CIDR（如 `192.168.10.10/24`）计算网络段地址（如 `192.168.10.0/24`） */
 export function computeIpv4NetworkCidr(ipWithPrefix: string): string | undefined {
@@ -334,6 +335,7 @@ export async function previewMeshDeployDiff(hostIds?: string[]): Promise<ConfigD
   if (state.nodes.length === 0) {
     throw new Error("当前组网没有任何节点，请先完成节点配置。");
   }
+  assertDirectClientsConfigurable(state);
 
   const targetNodes =
     hostIds && hostIds.length > 0
@@ -415,6 +417,7 @@ export async function deployMeshConfig(
   if (state.nodes.length === 0) {
     throw new Error("当前组网没有任何节点，请先完成节点配置。");
   }
+  assertDirectClientsConfigurable(state);
 
   const targetNodes =
     hostIds && hostIds.length > 0
@@ -581,57 +584,6 @@ async function collectWgInterfaceDump(
   }
 }
 
-export function summarizeRoamingClients(
-  nodes: MeshNodeConfig[],
-  enabledClients: MeshClientConfig[],
-  hubRuntime: MeshNodeRuntimeStatus | undefined,
-  dedicatedRoaming: boolean,
-  pings: MeshPingCheckItem[],
-): MeshRoamingClientStatus[] {
-  const roamingPeers = dedicatedRoaming
-    ? (hubRuntime?.roamingInterface?.peers ?? [])
-    : (hubRuntime?.peers ?? []);
-  const peerByPubKey = new Map(roamingPeers.map((p) => [p.publicKey, p]));
-  const sortedNodes = [...nodes].sort((a, b) => Number(b.isHub) - Number(a.isHub));
-
-  return enabledClients.map((client) => {
-    const peer = peerByPubKey.get(client.publicKey);
-    const handshakeOnline = Boolean(
-      peer?.latestHandshakeSec !== undefined && peer.latestHandshakeSec < 300,
-    );
-    const toClientId = `client-${client.id}`;
-    const nodeLatencies: MeshRoamingNodeLatency[] = sortedNodes.map((node) => {
-      const ping = pings.find(
-        (p) =>
-          p.targetType === "roaming" && p.fromHostId === node.hostId && p.toHostId === toClientId,
-      );
-      return {
-        fromHostId: node.hostId,
-        fromName: node.name,
-        isHub: node.isHub,
-        ok: Boolean(ping?.ok),
-        latencyMs: ping?.latencyMs,
-        packetLoss: ping?.packetLoss,
-        error: ping?.error,
-      };
-    });
-
-    return {
-      clientId: client.id,
-      name: client.name,
-      wgAddress: stripCidrMask(client.wgAddress),
-      routeMode: client.routeMode,
-      endpoint: peer?.endpoint,
-      latestHandshakeSec: peer?.latestHandshakeSec,
-      rxBytes: peer?.rxBytes ?? 0,
-      txBytes: peer?.txBytes ?? 0,
-      handshakeOnline,
-      reachable: nodeLatencies.some((n) => n.ok),
-      nodeLatencies,
-    };
-  });
-}
-
 /**
  * 步骤 4b：全网互联互通测试 —— 并发采集各节点（含 Hub 漫游接口）`wg show` 状态，
  * 并在节点间交叉测试隧道 IP、局域网互通，以及各节点到已启用漫游设备的连通性与延迟。
@@ -789,12 +741,10 @@ export async function testMeshConnectivity(): Promise<MeshWorkspaceState> {
 
   const pings = await Promise.all(pingTasks);
 
-  const hubNode = state.nodes.find((n) => n.isHub) ?? state.nodes[0];
-  const hubRuntime = hubNode ? nodeStatuses.find((n) => n.hostId === hubNode.hostId) : undefined;
   const roamingClients = summarizeRoamingClients(
     state.nodes,
     enabledClients,
-    hubRuntime,
+    nodeStatuses,
     dedicatedRoaming,
     pings,
   );
