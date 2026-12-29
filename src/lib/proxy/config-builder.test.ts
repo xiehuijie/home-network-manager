@@ -1,8 +1,13 @@
 // 注意：vp test 不解析 tsconfig 路径别名，测试文件必须使用相对导入。
-import { parse as parseYaml } from "yaml";
-import { describe, expect, it } from "vite-plus/test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
-import { buildMihomoConfigYaml } from "./config-builder";
+import { parse as parseYaml } from "yaml";
+import { afterEach, beforeEach, describe, expect, it } from "vite-plus/test";
+
+import { saveGitHubAccessSettings } from "../github/access";
+import { AD_BLOCK_PRESETS, buildMihomoConfigYaml } from "./config-builder";
 import { createDefaultProxyConfig, normalizeProxyWorkspace } from "./store";
 import type { ProxyGlobalConfig, TransparentProxyWorkspaceState } from "./types";
 
@@ -251,5 +256,37 @@ describe("buildMihomoConfigYaml 自定义内网域名解析", () => {
     expect(doc["rule-providers"]).toBeUndefined();
     expect(doc.hosts).toBeUndefined();
     expect(doc.rules).toContain("MATCH,🐟 漏网之鱼");
+  });
+});
+
+describe("buildMihomoConfigYaml 去广告规则集走 GitHub 镜像", () => {
+  const originalDataDir = process.env.DATA_DIR;
+  let tempDir: string;
+
+  beforeEach(() => {
+    tempDir = mkdtempSync(join(tmpdir(), "hnc-proxy-adblock-"));
+    process.env.DATA_DIR = tempDir;
+  });
+
+  afterEach(() => {
+    if (originalDataDir === undefined) {
+      delete process.env.DATA_DIR;
+    } else {
+      process.env.DATA_DIR = originalDataDir;
+    }
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  it("blackmatrix7 预设（raw.githubusercontent.com）按前缀镜像改写 URL", () => {
+    saveGitHubAccessSettings({ mode: "mirror", mirrorPreset: "gh-proxy" });
+    const doc = buildDoc(makeState({ adblockEnabled: true, adblockPreset: "blackmatrix7" }));
+    const provider = doc["rule-providers"]?.bm7_advertising_lite;
+    expect(provider?.url).toBe(`https://gh-proxy.com/${AD_BLOCK_PRESETS.blackmatrix7.url}`);
+  });
+
+  it("非 GitHub 主机的 Anti-AD 预设 URL 不受镜像影响", () => {
+    saveGitHubAccessSettings({ mode: "mirror", mirrorPreset: "gh-proxy" });
+    const doc = buildDoc(makeState({ adblockEnabled: true, adblockPreset: "antiad" }));
+    expect(doc["rule-providers"]?.anti_ad?.url).toBe("https://anti-ad.net/clash.yaml");
   });
 });

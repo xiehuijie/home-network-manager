@@ -151,9 +151,9 @@ export function buildMihomoConfigYaml(state: TransparentProxyWorkspaceState): st
       type: "http",
       format: "yaml",
       behavior: preset.behavior,
-      url: preset.url.includes("github.com")
-        ? resolveGitHubUrl(preset.url, ghSettings)
-        : preset.url,
+      // resolveGitHubUrl 对非 GitHub 主机原样返回，可无条件调用；
+      // blackmatrix7 预设托管在 raw.githubusercontent.com，同样需走镜像改写
+      url: resolveGitHubUrl(preset.url, ghSettings),
       interval: 86400,
       proxy: "DIRECT",
     });
