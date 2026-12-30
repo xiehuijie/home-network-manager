@@ -2,15 +2,15 @@ import { NextResponse } from "next/server";
 
 import {
   buildLanEntryPath,
+  resolveAutoServiceHost,
   resolveLanServiceUpstream,
-  upstreamPolicyFromBindHost,
 } from "@/lib/lan-proxy/resolve";
 import {
   findLanServiceByOriginKey,
   getLanService,
   upsertAutoLanService,
 } from "@/lib/lan-proxy/registry";
-import { isLanServiceHost, normalizeLanServiceQuery } from "@/lib/lan-proxy/store";
+import { isLanServiceHost } from "@/lib/lan-proxy/store";
 import type { LanServiceRecord } from "@/lib/lan-proxy/types";
 import {
   createSubdomainPreviewSession,
@@ -42,8 +42,8 @@ function readOptionalString(body: Record<string, unknown>, key: string): string 
 }
 
 /**
- * 把注册表记录换算成一次预览转发目标。
- * 上游地址完全由注册表的上游策略决定，客户端只能覆盖端口、协议、路径与标题。
+ * 把注册表记录换算成一次转发目标。内网地址只来自注册表，
+ * 客户端最多覆盖端口、协议、路径与标题，不能指定任意上游。
  */
 function toTargetFromRecord(
   record: LanServiceRecord,
@@ -64,8 +64,8 @@ function toTargetFromRecord(
       : upstream.entryPath;
 
   return {
-    mode: upstream.accessMode,
-    hostId: upstream.hostId,
+    // 注册表里的服务由面板进程直连内网地址，不存在 SSH 隧道这一层
+    mode: "direct",
     targetHost: upstream.targetHost,
     targetPort,
     scheme,
@@ -79,15 +79,14 @@ const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1"]);
 
 /**
  * 「各处按需注册」的落地点：调用方带上来源标识即可幂等登记一条内网服务，
- * 随后按注册表解析上游，而不是接受客户端任意指定的地址。
+ * 随后按注册表解析内网地址，而不是接受客户端任意指定的地址。
  */
 function registerOnDemand(body: Record<string, unknown>): LanServiceRecord | null {
   const originKey = readOptionalString(body, "lanServiceOriginKey")?.trim();
   if (!originKey) return null;
 
-  const mode: PreviewProxyMode = body.mode === "direct" ? "direct" : "ssh";
   const hostId = readOptionalString(body, "hostId")?.trim();
-  const targetHost = readOptionalString(body, "targetHost")?.trim() || "127.0.0.1";
+  const targetHost = readOptionalString(body, "targetHost")?.trim() ?? "";
   const bindHost = readOptionalString(body, "bindHost")?.trim();
   const existing = findLanServiceByOriginKey(originKey);
   // 与 lanServiceId 分支同语义：用户停用了代理开关后，按需注册路径也不能绕过
@@ -95,12 +94,12 @@ function registerOnDemand(body: Record<string, unknown>): LanServiceRecord | nul
     throw new Error("该内网服务已停用反向代理，请先在「内网代理」页面启用。");
   }
 
-  // 客户端没给出真实绑定地址时，沿用已登记记录里的策略，不擅自改写解析结果
-  const upstreamHostPolicy = bindHost
-    ? upstreamPolicyFromBindHost(bindHost)
-    : (existing?.upstreamHostPolicy ??
-      (LOOPBACK_HOSTS.has(targetHost.toLowerCase()) ? "endpoint" : "custom"));
-  const customHost = upstreamHostPolicy === "custom" ? bindHost || targetHost : undefined;
+  // 探测到的绑定地址优先；调用方给了具体非回环地址时沿用；否则留空跟随主机端点
+  const concreteTarget =
+    targetHost && !LOOPBACK_HOSTS.has(targetHost.toLowerCase()) && isLanServiceHost(targetHost)
+      ? targetHost
+      : "";
+  const host = resolveAutoServiceHost(bindHost) || concreteTarget || (existing?.host ?? "");
 
   return upsertAutoLanService({
     originKey,
@@ -108,14 +107,11 @@ function registerOnDemand(body: Record<string, unknown>): LanServiceRecord | nul
       readOptionalString(body, "lanServiceName")?.trim() ||
       readOptionalString(body, "title")?.trim() ||
       "内网服务",
-    accessMode: mode,
+    host,
     hostId,
-    upstreamHostPolicy,
-    customHost,
     port: Number(body.targetPort),
     scheme: body.scheme === "https" ? "https" : "http",
     initialPath: readOptionalString(body, "initialPath") ?? "/",
-    query: normalizeLanServiceQuery(readOptionalString(body, "query")),
   });
 }
 

@@ -3,15 +3,7 @@ import { isIP } from "node:net";
 import { normalizeInitialPath } from "../preview/proxy-session";
 import { JsonFileStore } from "../storage/json-store";
 import { DATA_FILES } from "../storage/registry";
-import {
-  LAN_SERVICE_CATEGORIES,
-  type LanProxyState,
-  type LanServiceAccessMode,
-  type LanServiceCategory,
-  type LanServiceRecord,
-  type LanServiceSource,
-  type LanServiceUpstreamHostPolicy,
-} from "./types";
+import type { LanProxyState, LanServiceRecord, LanServiceSource } from "./types";
 
 const LAN_SERVICE_HOST_FORBIDDEN = /[\s/\\@?#\0]/;
 /** 空白、`#` 与控制字符会污染 :3001 用 pathname + search 拼出的 Location 响应头 */
@@ -24,8 +16,6 @@ function hasForbiddenEntryChar(value: string): boolean {
   return false;
 }
 
-const UPSTREAM_POLICIES: LanServiceUpstreamHostPolicy[] = ["endpoint", "loopback", "custom"];
-const ACCESS_MODES: LanServiceAccessMode[] = ["ssh", "direct"];
 const SOURCES: LanServiceSource[] = ["auto", "manual"];
 
 /** 与 `normalizeEndpointHost` 同规则但不抛异常，供读取归一化使用。 */
@@ -48,19 +38,14 @@ export function normalizeLanServiceQuery(raw?: string): string | undefined {
   return trimmed.slice(0, 512);
 }
 
-function normalizeCategory(raw: unknown): LanServiceCategory | undefined {
-  return LAN_SERVICE_CATEGORIES.includes(raw as LanServiceCategory)
-    ? (raw as LanServiceCategory)
-    : undefined;
-}
-
 function isoString(raw: unknown, fallback: string): string {
   return typeof raw === "string" && raw.trim() ? raw : fallback;
 }
 
 /**
- * 逐字段白名单归一化。`JsonFileStore` 在读取时调用本函数，因此绝不抛异常：
- * 无法回退的硬字段（标识、端口、上游地址）非法时整条丢弃，其余字段退化为默认值。
+ * 逐字段白名单归一化，并顺带完成旧结构迁移。
+ * `JsonFileStore` 在读取时调用本函数，因此绝不抛异常：
+ * 无法回退的硬字段（标识、端口、内网地址、入口路径）非法时整条丢弃。
  */
 export function normalizeLanServiceRecord(raw: unknown): LanServiceRecord | null {
   if (!raw || typeof raw !== "object") return null;
@@ -75,26 +60,15 @@ export function normalizeLanServiceRecord(raw: unknown): LanServiceRecord | null
   const port = Math.trunc(Number(value.port));
   if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
 
-  const accessMode = ACCESS_MODES.includes(value.accessMode as LanServiceAccessMode)
-    ? (value.accessMode as LanServiceAccessMode)
-    : null;
-  if (!accessMode) return null;
-
   const hostId = typeof value.hostId === "string" && value.hostId.trim() ? value.hostId.trim() : "";
-  if (accessMode === "ssh" && !hostId) return null;
-
-  const policy = UPSTREAM_POLICIES.includes(
-    value.upstreamHostPolicy as LanServiceUpstreamHostPolicy,
-  )
-    ? (value.upstreamHostPolicy as LanServiceUpstreamHostPolicy)
-    : null;
-  if (!policy) return null;
-
-  const customHost =
-    typeof value.customHost === "string" && value.customHost.trim()
-      ? value.customHost.replace(/^\[|\]$/g, "").trim()
-      : "";
-  if (policy === "custom" && !isLanServiceHost(customHost)) return null;
+  // 旧记录把地址放在 customHost，并用 upstreamHostPolicy 表达 loopback/endpoint；
+  // 这两种策略在新模型里统一表现为「地址留空 → 跟随主机端点」。
+  const legacyHost = typeof value.customHost === "string" ? value.customHost : "";
+  const rawHost = (typeof value.host === "string" && value.host.trim() ? value.host : legacyHost)
+    .replace(/^\[|\]$/g, "")
+    .trim();
+  if (rawHost && !isLanServiceHost(rawHost)) return null;
+  if (!rawHost && !hostId) return null;
 
   const source = SOURCES.includes(value.source as LanServiceSource)
     ? (value.source as LanServiceSource)
@@ -119,14 +93,11 @@ export function normalizeLanServiceRecord(raw: unknown): LanServiceRecord | null
       typeof value.description === "string" && value.description.trim()
         ? value.description.trim().slice(0, 200)
         : undefined,
-    category: normalizeCategory(value.category),
     source,
     originKey: source === "auto" ? originKey : undefined,
     customized: value.customized === true,
-    accessMode,
-    hostId: accessMode === "ssh" ? hostId : undefined,
-    upstreamHostPolicy: policy,
-    customHost: policy === "custom" ? customHost : undefined,
+    hostId: hostId || undefined,
+    host: rawHost || undefined,
     port,
     scheme: value.scheme === "https" ? "https" : "http",
     initialPath: normalizeInitialPath(rawInitialPath),

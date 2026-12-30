@@ -4,12 +4,7 @@ import { GlassBadge, GlassButton, GlassCard, GlassTabs } from "@home-network/liq
 import { Checkbox as GlassCheckbox } from "@home-network/liquid-glass/controls/Checkbox";
 import { useCallback, useEffect, useMemo, useState } from "react";
 
-import {
-  LAN_SERVICE_CATEGORY_LABELS,
-  type LanProxyAccessContext,
-  type LanServiceUpstreamHostPolicy,
-  type LanServiceView,
-} from "@/lib/lan-proxy/types";
+import type { LanProxyAccessContext, LanServiceView } from "@/lib/lan-proxy/types";
 import type { SshHostPublic } from "@/lib/ssh/types";
 
 import { confirmAction } from "../components/console-feedback";
@@ -17,12 +12,6 @@ import { useTerminalDesktop } from "../terminal-desktop-context";
 import { LanServiceModal, type LanProxyPayload } from "./lan-service-modal";
 
 type ActiveTab = "all" | "auto" | "manual";
-
-const POLICY_LABELS: Record<LanServiceUpstreamHostPolicy, string> = {
-  endpoint: "首个有效端点",
-  loopback: "主机回环",
-  custom: "自定义地址",
-};
 
 /** 默认遮蔽查询参数的值，避免面板地址与凭据在列表里一览无余 */
 function maskEntryUrl(url: string, revealed: boolean): string {
@@ -300,11 +289,6 @@ export function LanProxyView() {
                             已定制
                           </GlassBadge>
                         ) : null}
-                        {item.category ? (
-                          <GlassBadge className="bg-black/6 text-[10px] text-neutral-700 dark:bg-white/10 dark:text-neutral-200">
-                            {LAN_SERVICE_CATEGORY_LABELS[item.category]}
-                          </GlassBadge>
-                        ) : null}
                         {!item.proxyEnabled ? (
                           <GlassBadge className="bg-rose-500/15 text-rose-700 dark:text-rose-300">
                             已停用
@@ -313,11 +297,10 @@ export function LanProxyView() {
                       </div>
                       <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] opacity-70">
                         <span>
-                          {item.accessMode === "ssh"
-                            ? `SSH 隧道 · ${item.hostName ?? "主机已删除"}`
-                            : "内网直连"}
+                          {item.host
+                            ? "独立内网地址"
+                            : `跟随主机端点 · ${item.hostName ?? "主机已删除"}`}
                         </span>
-                        <span>{POLICY_LABELS[item.upstreamHostPolicy]}</span>
                         {item.endpointLabel ? <span>端点 {item.endpointLabel}</span> : null}
                       </div>
                       <div className="mt-1 flex items-center gap-1.5">
