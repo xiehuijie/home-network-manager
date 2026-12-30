@@ -8,10 +8,51 @@ import {
   GlassDialogFooter,
   GlassDialogTitle,
 } from "@home-network/liquid-glass/glass-dialog";
-import { GlassToaster, toast } from "@home-network/liquid-glass/glass-toast";
+import {
+  GlassToaster,
+  GlassToast,
+  GlassToastAction,
+  GlassToastClose,
+  GlassToastDescription,
+  GlassToastTitle,
+  toast,
+} from "@home-network/liquid-glass/glass-toast";
 import { useEffect, useState } from "react";
 
 export { toast };
+
+/**
+ * 高危通知：不自动消失（无倒计时进度条），保留到用户手动关闭。
+ * 底层等价于 `toast.error(msg, { duration: Infinity })`。
+ */
+export function notifyCritical(
+  message: string,
+  options: { description?: string; variant?: "error" | "warning" } = {},
+): string {
+  const { description, variant = "error" } = options;
+  const show = variant === "warning" ? toast.warning : toast.error;
+  return show(message, { description, duration: Infinity });
+}
+
+/**
+ * 通知底部的倒计时进度条：按 toast 自身 duration 线性收缩；
+ * 指针悬停或焦点进入通知栈时暂停（与 UI-SDK 计时器的暂停规则一致），
+ * 离开后由 CSS 动画继续。toast 被更新（version 变化）时整条重建、重新计时。
+ */
+function ToastCountdown({ durationMs, version }: { durationMs: number; version: number }) {
+  return (
+    <span
+      key={version}
+      aria-hidden
+      className="pointer-events-none absolute inset-x-4 bottom-1 h-[3px] overflow-hidden rounded-full bg-current/10"
+    >
+      <span
+        className="toast-countdown-bar block h-full w-full rounded-full bg-neutral-400/70 group-data-[type=success]/toast:bg-emerald-500/90 group-data-[type=info]/toast:bg-sky-500/90 group-data-[type=warning]/toast:bg-amber-400/90 group-data-[type=error]/toast:bg-red-500/90"
+        style={{ animationDuration: `${durationMs}ms` }}
+      />
+    </span>
+  );
+}
 
 export interface ConfirmActionOptions {
   title?: string;
@@ -99,7 +140,23 @@ export function ConsoleFeedbackHost() {
         gather={false}
         side="top"
         align="end"
-      />
+      >
+        {(item) => (
+          <GlassToast>
+            <div className="flex min-w-0 flex-1 flex-col gap-0.5 py-0.5">
+              <GlassToastTitle />
+              <GlassToastDescription />
+            </div>
+            {item.cancel && (
+              <GlassToastClose action={item.cancel.onCancel}>{item.cancel.label}</GlassToastClose>
+            )}
+            <GlassToastAction />
+            {Number.isFinite(item.duration) && (
+              <ToastCountdown durationMs={item.duration} version={item.version} />
+            )}
+          </GlassToast>
+        )}
+      </GlassToaster>
 
       <GlassDialog
         alert

@@ -114,3 +114,32 @@ body {
 .console-page-enter {
   animation: console-page-enter 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
+
+/* 通知倒计时进度条：按 toast 的 duration 线性收缩到空 */
+@keyframes toast-countdown {
+  from {
+    transform: scaleX(1);
+  }
+  to {
+    transform: scaleX(0);
+  }
+}
+
+.toast-countdown-bar {
+  transform-origin: left center;
+  animation-name: toast-countdown;
+  animation-timing-function: linear;
+  animation-fill-mode: forwards;
+}
+
+/* 与 UI-SDK 计时器同步暂停：指针在通知栈上、或焦点进入通知栈时 */
+.group\/toaster:hover .toast-countdown-bar,
+.group\/toaster:focus-within .toast-countdown-bar {
+  animation-play-state: paused;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .toast-countdown-bar {
+    will-change: auto;
+  }
+}
