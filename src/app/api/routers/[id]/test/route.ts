@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 
 import { guardSession, probeConnection, resolveRouter } from "@/lib/router/http";
+import { targetOf } from "@/lib/router/ikuai-client";
 
 export const runtime = "nodejs";
 
@@ -15,9 +16,6 @@ export async function POST(_request: Request, context: RouteContext) {
   const resolved = resolveRouter(id);
   if (!resolved.ok) return resolved.response;
 
-  const result = await probeConnection({
-    baseUrl: resolved.record.baseUrl,
-    token: resolved.record.token,
-  });
+  const result = await probeConnection(targetOf(resolved.record));
   return NextResponse.json(result);
 }

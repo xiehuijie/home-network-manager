@@ -25,7 +25,8 @@ export async function POST(request: Request) {
     const created = createRouter({
       name: typeof body.name === "string" ? body.name : "",
       baseUrl: typeof body.baseUrl === "string" ? body.baseUrl : "",
-      token: typeof body.token === "string" ? body.token : "",
+      username: typeof body.username === "string" ? body.username : "",
+      password: typeof body.password === "string" ? body.password : "",
       tags: Array.isArray(body.tags)
         ? body.tags.filter((item): item is string => typeof item === "string")
         : [],

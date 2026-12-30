@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 
 import { guardSession, resolveRouter, toErrorResponse } from "@/lib/router/http";
-import { kickClient } from "@/lib/router/ikuai-client";
+import { kickClient, targetOf } from "@/lib/router/ikuai-client";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -15,10 +15,7 @@ export async function POST(_request: Request, context: RouteContext) {
   const resolved = resolveRouter(id);
   if (!resolved.ok) return resolved.response;
   try {
-    const result = await kickClient(
-      { baseUrl: resolved.record.baseUrl, token: resolved.record.token },
-      decodeURIComponent(sessionId),
-    );
+    const result = await kickClient(targetOf(resolved.record), decodeURIComponent(sessionId));
     return NextResponse.json({ ok: true, result });
   } catch (error) {
     return toErrorResponse(error, "踢下线失败。");

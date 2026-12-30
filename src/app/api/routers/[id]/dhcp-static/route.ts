@@ -8,7 +8,7 @@ import {
   resolveRouter,
   toErrorResponse,
 } from "@/lib/router/http";
-import { createDhcpStatic, listDhcpStatic } from "@/lib/router/ikuai-client";
+import { createDhcpStatic, listDhcpStatic, targetOf } from "@/lib/router/ikuai-client";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -22,10 +22,7 @@ export async function GET(_request: Request, context: RouteContext) {
   const resolved = resolveRouter(id);
   if (!resolved.ok) return resolved.response;
   try {
-    const result = await listDhcpStatic({
-      baseUrl: resolved.record.baseUrl,
-      token: resolved.record.token,
-    });
+    const result = await listDhcpStatic(targetOf(resolved.record));
     return NextResponse.json({ ok: true, bindings: result.items, total: result.total });
   } catch (error) {
     return toErrorResponse(error, "读取 DHCP 静态绑定失败。");
@@ -43,10 +40,7 @@ export async function POST(request: Request, context: RouteContext) {
   try {
     const input = parseDhcpStaticInput(body);
     assertDhcpStaticInput(input);
-    const result = await createDhcpStatic(
-      { baseUrl: resolved.record.baseUrl, token: resolved.record.token },
-      input,
-    );
+    const result = await createDhcpStatic(targetOf(resolved.record), input);
     return NextResponse.json({ ok: true, result });
   } catch (error) {
     return toErrorResponse(error, "创建 DHCP 静态绑定失败。");

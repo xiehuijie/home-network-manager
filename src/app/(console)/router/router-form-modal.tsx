@@ -20,7 +20,8 @@ export function RouterFormModal({ open, initialRouter, onClose, onSaved }: Route
 
   const [name, setName] = useState("");
   const [baseUrl, setBaseUrl] = useState("");
-  const [token, setToken] = useState("");
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
   const [tagsText, setTagsText] = useState("");
   const [description, setDescription] = useState("");
 
@@ -34,7 +35,8 @@ export function RouterFormModal({ open, initialRouter, onClose, onSaved }: Route
     if (!open) return;
     setName(initialRouter?.name ?? "");
     setBaseUrl(initialRouter?.baseUrl ?? "");
-    setToken(initialRouter?.token ?? "");
+    setUsername(initialRouter?.username ?? "");
+    setPassword(initialRouter?.password ?? "");
     setTagsText(initialRouter?.tags.join(", ") ?? "");
     setDescription(initialRouter?.description ?? "");
     setTestResult(null);
@@ -56,8 +58,8 @@ export function RouterFormModal({ open, initialRouter, onClose, onSaved }: Route
       setError("请先填写管理地址后再执行连接测试。");
       return;
     }
-    if (!token.trim()) {
-      setError("请先填写 API Token 后再执行连接测试。");
+    if (!username.trim() || !password) {
+      setError("请先填写登录用户名与密码后再执行连接测试。");
       return;
     }
 
@@ -65,11 +67,15 @@ export function RouterFormModal({ open, initialRouter, onClose, onSaved }: Route
     setError(null);
     setTestResult(null);
     try {
-      // 始终以当前表单值测试，编辑场景下也能验证新填入的地址与 Token
+      // 始终以当前表单值测试，编辑场景下也能验证新填入的地址与凭据
       const response = await fetch("/api/routers/test", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ baseUrl: url, token: token.trim() }),
+        body: JSON.stringify({
+          baseUrl: url,
+          username: username.trim(),
+          password,
+        }),
       });
       const data = (await response.json().catch(() => null)) as RouterConnectionTestResult | null;
       if (!data) {
@@ -94,11 +100,15 @@ export function RouterFormModal({ open, initialRouter, onClose, onSaved }: Route
       return;
     }
     if (!url) {
-      setError("请填写管理地址，例如 https://192.168.9.1。");
+      setError("请填写管理地址，例如 http://192.168.9.1。");
       return;
     }
-    if (!isEdit && !token.trim()) {
-      setError("请填写 API Token。");
+    if (!username.trim()) {
+      setError("请填写登录用户名。");
+      return;
+    }
+    if (!isEdit && !password) {
+      setError("请填写登录密码。");
       return;
     }
     if (!/^https?:\/\//i.test(url)) {
@@ -112,11 +122,12 @@ export function RouterFormModal({ open, initialRouter, onClose, onSaved }: Route
     const payload: Record<string, unknown> = {
       name: name.trim(),
       baseUrl: url,
+      username: username.trim(),
       tags: parseTags(),
       description: description.trim(),
     };
-    // 编辑时留空表示保持原 Token 不变
-    if (token.trim() || !isEdit) payload.token = token.trim();
+    // 编辑时留空表示保持原密码不变
+    if (password || !isEdit) payload.password = password;
 
     try {
       const endpoint = isEdit ? `/api/routers/${initialRouter.id}` : "/api/routers";
@@ -149,7 +160,7 @@ export function RouterFormModal({ open, initialRouter, onClose, onSaved }: Route
         if (!nextOpen) onClose();
       }}
       title={isEdit ? `编辑路由器 · ${initialRouter.name}` : "添加路由器"}
-      subtitle={isEdit ? initialRouter.baseUrl : "纳管 iKuai 路由器的 API 连接凭证"}
+      subtitle={isEdit ? initialRouter.baseUrl : "使用 iKuai 路由器 Web 后台的登录账号纳管"}
       widthClassName="w-[min(44rem,calc(100vw-2rem))]"
       maxHeightClassName="max-h-[88dvh]"
       bodyClassName="px-5 py-3.5"
@@ -215,10 +226,10 @@ export function RouterFormModal({ open, initialRouter, onClose, onSaved }: Route
         <div className="flex min-w-0 flex-col gap-2.5 rounded-2xl border border-slate-900/10 bg-white/55 p-3 dark:border-white/10 dark:bg-white/[0.04]">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="min-w-0">
-              <span className="text-xs font-medium opacity-80">API Token</span>
+              <span className="text-xs font-medium opacity-80">后台登录凭据</span>
               <p className="text-[11px] opacity-60">
-                在路由器 Web 管理界面的「高级设置 → 系统设置 → API
-                Token」中生成并复制；自托管面板将明文保存便于编辑。
+                填写你登录 iKuai Web 管理后台所用的用户名与密码；控制台将通过 /Action/login
+                自动登录并调用后台接口，自托管面板将明文保存便于编辑。
               </p>
             </div>
             <GlassButton
@@ -232,16 +243,30 @@ export function RouterFormModal({ open, initialRouter, onClose, onSaved }: Route
           </div>
 
           <label className="flex min-w-0 flex-col gap-1.5">
+            <span className="text-xs font-medium opacity-75">登录用户名 *</span>
+            <GlassInput
+              className="w-full min-w-0 font-mono"
+              placeholder="例如：admin"
+              value={username}
+              onValueChange={(value) => {
+                setUsername(value);
+                setTestResult(null);
+              }}
+              required
+            />
+          </label>
+
+          <label className="flex min-w-0 flex-col gap-1.5">
             <span className="text-xs font-medium opacity-75">
-              {isEdit ? "API Token（留空则保持不变）*" : "API Token *"}
+              {isEdit ? "登录密码（留空则保持不变）*" : "登录密码 *"}
             </span>
             <GlassInput
               type="password"
               className="w-full min-w-0 font-mono"
-              placeholder={isEdit ? "留空则保持不变" : "输入 iKuai API Token"}
-              value={token}
+              placeholder={isEdit ? "留空则保持不变" : "输入 iKuai 后台登录密码"}
+              value={password}
               onValueChange={(value) => {
-                setToken(value);
+                setPassword(value);
                 setTestResult(null);
               }}
               required={!isEdit}

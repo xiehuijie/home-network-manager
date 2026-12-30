@@ -32,7 +32,8 @@ export async function PATCH(request: Request, context: RouteContext) {
   const patch: Parameters<typeof updateRouter>[1] = {};
   if (typeof body.name === "string") patch.name = body.name;
   if (typeof body.baseUrl === "string") patch.baseUrl = body.baseUrl;
-  if (typeof body.token === "string") patch.token = body.token;
+  if (typeof body.username === "string") patch.username = body.username;
+  if (typeof body.password === "string") patch.password = body.password;
   if (Array.isArray(body.tags)) {
     patch.tags = body.tags.filter((item): item is string => typeof item === "string");
   }
