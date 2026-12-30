@@ -31,7 +31,10 @@ export function buildServicesApiPayload(state: ServicesWorkspaceState) {
       ...state,
       certificates: publicCerts,
     },
-    httpConfig: buildNginxHttpConfig(state.proxies, validCertIds),
+    httpConfig: buildNginxHttpConfig(state.proxies, validCertIds, {
+      defaultSite: state.defaultSite,
+      fallbackCertId: state.certificates.find((c) => validCertIds.has(c.id))?.id,
+    }),
     streamConfig: buildNginxStreamConfig(state.streams),
     deployJob: getDeployJobState("services"),
     verifyJob: getDeployJobState("services:verify"),

@@ -48,6 +48,8 @@ export async function POST(request: Request) {
         typeof body.clientMaxBodySize === "string" ? body.clientMaxBodySize : undefined,
       customNginxConfig:
         typeof body.customNginxConfig === "string" ? body.customNginxConfig : undefined,
+      // 必须透传：启用/停用开关以 {...proxy} 整体 POST，缺失会清空访问控制
+      accessControl: body.accessControl,
     });
 
     return NextResponse.json({ ...buildServicesApiPayload(state), proxy });

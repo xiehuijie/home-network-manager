@@ -35,6 +35,8 @@ export async function POST(request: Request) {
       upstreamHost: typeof body.upstreamHost === "string" ? body.upstreamHost : "",
       upstreamPort: Number(body.upstreamPort),
       proxyTimeout: typeof body.proxyTimeout === "string" ? body.proxyTimeout : undefined,
+      // 必须透传：启用/停用开关以 {...stream} 整体 POST，缺失会清空访问控制
+      accessControl: body.accessControl,
     });
 
     return NextResponse.json({ ...buildServicesApiPayload(state), stream });

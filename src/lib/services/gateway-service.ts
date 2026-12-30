@@ -10,13 +10,17 @@ import { getSshHostRecord } from "../ssh/store";
 
 import {
   NGINX_CERT_DIR,
+  NGINX_DEFAULT_PAGE_PATH,
+  NGINX_FORBIDDEN_PAGE_PATH,
   NGINX_HTTP_CONF_PATH,
   NGINX_HTTP_LOG_PATH,
+  NGINX_PAGES_DIR,
   NGINX_STREAM_CONF_PATH,
   NGINX_STREAM_LOG_PATH,
   buildNginxHttpConfig,
   buildNginxStreamConfig,
 } from "./nginx-builder";
+import { buildDefaultPageHtml, buildForbiddenPageHtml } from "./nginx-pages";
 import {
   hasCertFiles,
   readCertFiles,
@@ -133,7 +137,10 @@ export async function previewServicesDeployDiff(hostIds?: string[]): Promise<Con
   const validCertIds = new Set(
     state.certificates.filter((c) => hasCertFiles(c.id)).map((c) => c.id),
   );
-  const httpConf = buildNginxHttpConfig(state.proxies, validCertIds);
+  const httpConf = buildNginxHttpConfig(state.proxies, validCertIds, {
+    defaultSite: state.defaultSite,
+    fallbackCertId: state.certificates.find((c) => validCertIds.has(c.id))?.id,
+  });
   const streamConf = buildNginxStreamConfig(state.streams);
   const hasActiveStreams = state.streams.some((s) => s.enabled);
 
@@ -147,6 +154,16 @@ export async function previewServicesDeployDiff(hostIds?: string[]): Promise<Con
       path: NGINX_STREAM_CONF_PATH,
       content: streamConf,
       description: `Nginx Stream TCP/UDP 转发配置（${state.streams.length} 条规则）`,
+    },
+    {
+      path: NGINX_DEFAULT_PAGE_PATH,
+      content: buildDefaultPageHtml(state.defaultSite),
+      description: "默认站点页面（IP 访问与未匹配域名的兜底）",
+    },
+    {
+      path: NGINX_FORBIDDEN_PAGE_PATH,
+      content: buildForbiddenPageHtml(),
+      description: "403 禁止访问友好页（IP 访问控制越界时展示）",
     },
   ];
 
@@ -218,12 +235,19 @@ export async function deployServicesToGateways(
   onLog?.(
     `[services] 已生成全局 Nginx 配置（${state.proxies.length} 条反代、${state.streams.length} 条端口转发、${validCertIds.size} 份有效 SSL 证书），准备推送至 ${targets.length} 台节点...\n`,
   );
-  const httpConf = buildNginxHttpConfig(state.proxies, validCertIds);
+  const httpConf = buildNginxHttpConfig(state.proxies, validCertIds, {
+    defaultSite: state.defaultSite,
+    fallbackCertId: state.certificates.find((c) => validCertIds.has(c.id))?.id,
+  });
   const streamConf = buildNginxStreamConfig(state.streams);
   const hasActiveStreams = state.streams.some((s) => s.enabled);
 
   const httpB64 = Buffer.from(httpConf, "utf8").toString("base64");
   const streamB64 = Buffer.from(streamConf, "utf8").toString("base64");
+  const defaultPageHtml = buildDefaultPageHtml(state.defaultSite);
+  const forbiddenPageHtml = buildForbiddenPageHtml();
+  const defaultPageB64 = Buffer.from(defaultPageHtml, "utf8").toString("base64");
+  const forbiddenPageB64 = Buffer.from(forbiddenPageHtml, "utf8").toString("base64");
 
   // 准备需要同步推送的证书文件指令
   const certUploadLines: string[] = [`mkdir -p ${NGINX_CERT_DIR}`, `chmod 750 ${NGINX_CERT_DIR}`];
@@ -245,7 +269,27 @@ export async function deployServicesToGateways(
     "set -eu",
     "if ! command -v nginx >/dev/null 2>&1; then echo '[ERROR] 目标主机未安装 Nginx，请先在软件管理中安装 Nginx。' >&2; exit 1; fi",
     ...certUploadLines,
+    // 内置页面（默认页 / 403 页）恒写，幂等；页面内容只走文件，不进 conf 文本
+    `mkdir -p ${NGINX_PAGES_DIR}`,
+    `printf '%s' '${defaultPageB64}' | base64 -d > ${NGINX_DEFAULT_PAGE_PATH}`,
+    `printf '%s' '${forbiddenPageB64}' | base64 -d > ${NGINX_FORBIDDEN_PAGE_PATH}`,
+    `chmod 644 ${NGINX_DEFAULT_PAGE_PATH} ${NGINX_FORBIDDEN_PAGE_PATH}`,
+    // 发行版默认站点（Debian/Ubuntu sites-enabled/default 等）自带 default_server，
+    // 会与本应用默认站点冲突导致 nginx -t 失败，主动让位
+    ...(state.defaultSite.enabled
+      ? [
+          "for f in /etc/nginx/sites-enabled/default /etc/nginx/conf.d/default.conf; do",
+          '  if [ -f "$f" ] && grep -Eq \'listen[^;]*default_server\' "$f" 2>/dev/null; then',
+          '    mv "$f" "$f.hnc-disabled"',
+          '    echo "[services] 已禁用发行版默认站点 $f（避免 default_server 冲突）"',
+          "  fi",
+          "done",
+        ]
+      : []),
     "mkdir -p /etc/nginx/conf.d /var/log/nginx",
+    // 覆写前备份，nginx -t 失败时回滚，避免坏配置残留磁盘
+    `if [ -f ${NGINX_HTTP_CONF_PATH} ]; then cp -a ${NGINX_HTTP_CONF_PATH} ${NGINX_HTTP_CONF_PATH}.hnc-bak; fi`,
+    `if [ -f ${NGINX_STREAM_CONF_PATH} ]; then cp -a ${NGINX_STREAM_CONF_PATH} ${NGINX_STREAM_CONF_PATH}.hnc-bak; fi`,
     `printf '%s' '${httpB64}' | base64 -d > ${NGINX_HTTP_CONF_PATH}`,
     ...(hasActiveStreams
       ? [
@@ -263,6 +307,9 @@ export async function deployServicesToGateways(
           "    DEBIAN_FRONTEND=noninteractive apt-get install -y libnginx-mod-stream",
           "  else",
           '    echo "[ERROR] 目标节点缺少 Nginx stream 模块且无法自动安装，请手动安装 ngx_stream_module（如 libnginx-mod-stream）。" >&2',
+          // 此退出路径同样已覆写 conf，需回滚避免坏配置残留磁盘
+          `    if [ -f ${NGINX_HTTP_CONF_PATH}.hnc-bak ]; then mv -f ${NGINX_HTTP_CONF_PATH}.hnc-bak ${NGINX_HTTP_CONF_PATH}; fi`,
+          `    if [ -f ${NGINX_STREAM_CONF_PATH}.hnc-bak ]; then mv -f ${NGINX_STREAM_CONF_PATH}.hnc-bak ${NGINX_STREAM_CONF_PATH}; fi`,
           "    exit 1",
           "  fi",
           "fi",
@@ -283,7 +330,13 @@ export async function deployServicesToGateways(
           "fi",
         ]
       : [`printf '%s' '${streamB64}' | base64 -d > ${NGINX_STREAM_CONF_PATH}`]),
-    "nginx -t",
+    "if ! nginx -t; then",
+    `  if [ -f ${NGINX_HTTP_CONF_PATH}.hnc-bak ]; then mv -f ${NGINX_HTTP_CONF_PATH}.hnc-bak ${NGINX_HTTP_CONF_PATH}; fi`,
+    `  if [ -f ${NGINX_STREAM_CONF_PATH}.hnc-bak ]; then mv -f ${NGINX_STREAM_CONF_PATH}.hnc-bak ${NGINX_STREAM_CONF_PATH}; fi`,
+    '  echo "[ERROR] Nginx 配置校验失败，已回滚到上一版配置，未执行重载。" >&2',
+    "  exit 1",
+    "fi",
+    `rm -f ${NGINX_HTTP_CONF_PATH}.hnc-bak ${NGINX_STREAM_CONF_PATH}.hnc-bak`,
     "if systemctl is-active --quiet nginx.service 2>/dev/null; then systemctl reload nginx.service; else systemctl enable --now nginx.service || nginx; fi",
     'echo "[OK] Nginx 配置已校验并重载生效"',
   ].join("\n");
@@ -323,6 +376,20 @@ export async function deployServicesToGateways(
       path: NGINX_STREAM_CONF_PATH,
       language: "nginx",
       content: streamConf,
+    },
+    {
+      id: "hnc-default.html",
+      label: "默认站点页面",
+      path: NGINX_DEFAULT_PAGE_PATH,
+      language: "html",
+      content: defaultPageHtml,
+    },
+    {
+      id: "hnc-403.html",
+      label: "403 禁止访问页",
+      path: NGINX_FORBIDDEN_PAGE_PATH,
+      language: "html",
+      content: forbiddenPageHtml,
     },
   ]);
 }

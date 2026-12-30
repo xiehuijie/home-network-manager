@@ -9,6 +9,8 @@ import { useEffect, useState } from "react";
 import { apiFetch } from "@/lib/client/api";
 import type { DeployHistoryEntry } from "@/lib/deploy/history-types";
 import type {
+  DefaultSiteSettings,
+  IpAccessControl,
   NginxHostCapability,
   ProxyServiceConfig,
   ServiceNodeDeployResult,
@@ -17,6 +19,7 @@ import type {
 } from "@/lib/services/types";
 
 import { DraggableGlassDialog } from "../components/draggable-glass-dialog";
+import { IpAccessControlFields } from "./ip-access-control-fields";
 
 export type ServicesPublicState = {
   version: number;
@@ -25,6 +28,7 @@ export type ServicesPublicState = {
   proxies: ProxyServiceConfig[];
   streams: StreamForwardConfig[];
   certificates: SslCertificatePublic[];
+  defaultSite: DefaultSiteSettings;
   lastDeploy?: {
     deployedAt: string;
     overallOk: boolean;
@@ -74,6 +78,7 @@ export function ReverseProxyModal({
   const [hsts, setHsts] = useState(false);
   const [maxBody, setMaxBody] = useState("100m");
   const [customNginx, setCustomNginx] = useState("");
+  const [accessControl, setAccessControl] = useState<IpAccessControl>({ mode: "off", rules: [] });
 
   useEffect(() => {
     if (!open) return;
@@ -91,6 +96,7 @@ export function ReverseProxyModal({
     setHsts(editingProxy?.hsts ?? false);
     setMaxBody(editingProxy?.clientMaxBodySize ?? "100m");
     setCustomNginx(editingProxy?.customNginxConfig ?? "");
+    setAccessControl(editingProxy?.accessControl ?? { mode: "off", rules: [] });
   }, [open, editingProxy, defaultCertId]);
 
   const handleSave = async () => {
@@ -117,6 +123,7 @@ export function ReverseProxyModal({
             hsts,
             clientMaxBodySize: maxBody,
             customNginxConfig: customNginx,
+            accessControl,
           }),
         },
       );
@@ -278,6 +285,8 @@ export function ReverseProxyModal({
         </div>
       ) : null}
 
+      <IpAccessControlFields value={accessControl} onChange={setAccessControl} />
+
       <div className="flex min-w-0 flex-col gap-1">
         <span className="text-xs opacity-65">自定义 Nginx location 指令（可选）</span>
         <textarea
@@ -287,6 +296,9 @@ export function ReverseProxyModal({
           placeholder="例如 proxy_read_timeout 300s;"
           className="w-full rounded-2xl border border-slate-900/12 bg-white/60 p-2.5 font-mono text-xs outline-none focus:border-sky-500 dark:border-white/15 dark:bg-white/8"
         />
+        <span className="text-[11px] opacity-55">
+          注意：在 location 内自定义 allow/deny 会覆盖上方访问控制。
+        </span>
       </div>
     </DraggableGlassDialog>
   );

@@ -10,7 +10,14 @@ import {
 import { resolveDataPath } from "../storage/data-dir";
 import { atomicWriteFileSync, JsonFileStore } from "../storage/json-store";
 import { DATA_FILES } from "../storage/registry";
+import {
+  normalizeDefaultSite,
+  normalizeIpAccessControl,
+  validateDefaultSite,
+  validateIpAccessControl,
+} from "./access-control";
 import type {
+  DefaultSiteSettings,
   DnsProviderCredentials,
   DnsProviderId,
   NginxHostCapability,
@@ -63,6 +70,7 @@ function createDefaultWorkspace(): ServicesWorkspaceState {
     proxies: [],
     streams: [],
     certificates: [],
+    defaultSite: { enabled: true, mode: "built-in" },
     updatedAt: new Date().toISOString(),
   };
 }
@@ -77,9 +85,20 @@ const servicesStore = new JsonFileStore<ServicesWorkspaceState>({
       targetHostIds: Array.isArray(parsed.targetHostIds) ? parsed.targetHostIds : [],
       capabilities:
         parsed.capabilities && typeof parsed.capabilities === "object" ? parsed.capabilities : {},
-      proxies: Array.isArray(parsed.proxies) ? parsed.proxies : [],
-      streams: Array.isArray(parsed.streams) ? parsed.streams : [],
+      proxies: Array.isArray(parsed.proxies)
+        ? parsed.proxies.map((p) => ({
+            ...p,
+            accessControl: normalizeIpAccessControl(p?.accessControl),
+          }))
+        : [],
+      streams: Array.isArray(parsed.streams)
+        ? parsed.streams.map((s) => ({
+            ...s,
+            accessControl: normalizeIpAccessControl(s?.accessControl),
+          }))
+        : [],
       certificates: Array.isArray(parsed.certificates) ? parsed.certificates : [],
+      defaultSite: normalizeDefaultSite(parsed.defaultSite),
       lastDeploy: parsed.lastDeploy,
       deployHistory: Array.isArray(parsed.deployHistory) ? parsed.deployHistory : [],
       lastCollect: parsed.lastCollect,
@@ -150,6 +169,17 @@ export function setTargetGatewayHosts(hostIds: string[]): ServicesWorkspaceState
   });
 }
 
+export function updateDefaultSiteSettings(input: unknown): ServicesWorkspaceState {
+  const state = readServicesWorkspace();
+  const defaultSite: DefaultSiteSettings = validateDefaultSite(input, state.certificates);
+  return writeServicesWorkspace({
+    ...state,
+    version: state.version + 1,
+    defaultSite,
+    updatedAt: new Date().toISOString(),
+  });
+}
+
 export function upsertProxyService(input: {
   id?: string;
   name: string;
@@ -167,6 +197,7 @@ export function upsertProxyService(input: {
   hsts?: boolean;
   clientMaxBodySize?: string;
   customNginxConfig?: string;
+  accessControl?: unknown;
 }): { state: ServicesWorkspaceState; proxy: ProxyServiceConfig } {
   const state = readServicesWorkspace();
   const name = input.name.trim();
@@ -203,6 +234,7 @@ export function upsertProxyService(input: {
     hsts: input.hsts ?? existing?.hsts ?? false,
     clientMaxBodySize: input.clientMaxBodySize?.trim() || existing?.clientMaxBodySize || "100m",
     customNginxConfig: input.customNginxConfig?.trim() || undefined,
+    accessControl: validateIpAccessControl(input.accessControl ?? existing?.accessControl),
     createdAt: existing?.createdAt ?? now,
     updatedAt: now,
   };
@@ -240,6 +272,7 @@ export function upsertStreamForward(input: {
   upstreamHost: string;
   upstreamPort: number;
   proxyTimeout?: string;
+  accessControl?: unknown;
 }): { state: ServicesWorkspaceState; stream: StreamForwardConfig } {
   const state = readServicesWorkspace();
   const name = input.name.trim();
@@ -267,6 +300,7 @@ export function upsertStreamForward(input: {
     upstreamHost,
     upstreamPort,
     proxyTimeout: input.proxyTimeout?.trim() || existing?.proxyTimeout || "300s",
+    accessControl: validateIpAccessControl(input.accessControl ?? existing?.accessControl),
     createdAt: existing?.createdAt ?? now,
     updatedAt: now,
   };
@@ -391,6 +425,10 @@ export function deleteCertificateRecord(id: string): ServicesWorkspaceState {
     proxies: state.proxies.map((p) =>
       p.sslCertId === id ? { ...p, sslEnabled: false, sslCertId: undefined } : p,
     ),
+    defaultSite:
+      state.defaultSite.sslCertId === id
+        ? { ...state.defaultSite, sslCertId: undefined }
+        : state.defaultSite,
     updatedAt: new Date().toISOString(),
   });
 }

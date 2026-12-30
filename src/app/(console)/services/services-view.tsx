@@ -17,6 +17,8 @@ import type { DeployHistoryEntry } from "@/lib/deploy/history-types";
 
 import { getDnsProviderLabel } from "@/lib/services/dns-provider-meta";
 import type {
+  DefaultSiteSettings,
+  IpAccessControl,
   NginxHostCapability,
   ProxyServiceConfig,
   ServiceNodeDeployResult,
@@ -30,6 +32,7 @@ import { ConfigPreviewDialog } from "../components/config-preview-dialog";
 import { confirmAction } from "../components/console-feedback";
 import { DeployHistoryDialog } from "../components/deploy-history-dialog";
 import { useTerminalDesktop } from "../terminal-desktop-context";
+import { DefaultSiteModal } from "./default-site-modal";
 import { ReverseProxyModal } from "./reverse-proxy-modal";
 import { SslCertModal } from "./ssl-cert-modal";
 import { StreamForwardModal } from "./stream-forward-modal";
@@ -42,6 +45,7 @@ type ServicesPublicState = {
   proxies: ProxyServiceConfig[];
   streams: StreamForwardConfig[];
   certificates: SslCertificatePublic[];
+  defaultSite: DefaultSiteSettings;
   lastDeploy?: {
     deployedAt: string;
     overallOk: boolean;
@@ -52,6 +56,13 @@ type ServicesPublicState = {
 };
 
 type ActiveTab = "proxies" | "streams" | "certs" | "traffic";
+
+function accessControlBadge(ac?: IpAccessControl): string | null {
+  if (!ac || ac.mode === "off") return null;
+  if (ac.mode === "lan-only") return "内网限定";
+  const count = ac.rules.filter((r) => r.trim()).length;
+  return ac.mode === "allowlist" ? `白名单·${count}` : `黑名单·${count}`;
+}
 
 export function ServicesView() {
   const [hosts, setHosts] = useState<SshHostPublic[]>([]);
@@ -81,6 +92,7 @@ export function ServicesView() {
   const [editingStream, setEditingStream] = useState<StreamForwardConfig | null>(null);
   const [certDialogOpen, setCertDialogOpen] = useState(false);
   const [editingCert, setEditingCert] = useState<SslCertificatePublic | null>(null);
+  const [defaultSiteDialogOpen, setDefaultSiteDialogOpen] = useState(false);
   const [deployDiffOpen, setDeployDiffOpen] = useState(false);
   const [issuingCertId, setIssuingCertId] = useState<string | null>(null);
   const [togglingAutoRenewId, setTogglingAutoRenewId] = useState<string | null>(null);
@@ -526,6 +538,9 @@ export function ServicesView() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <GlassButton size="sm" onClick={() => setDefaultSiteDialogOpen(true)}>
+            默认站点
+          </GlassButton>
           <GlassButton size="sm" onClick={() => setPreviewOpen(true)}>
             预览配置
           </GlassButton>
@@ -776,6 +791,11 @@ export function ServicesView() {
                                 WS
                               </span>
                             ) : null}
+                            {accessControlBadge(proxy.accessControl) ? (
+                              <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[10.5px] font-medium text-amber-700 dark:text-amber-300">
+                                {accessControlBadge(proxy.accessControl)}
+                              </span>
+                            ) : null}
                             {!proxy.enabled ? (
                               <span className="rounded-full bg-slate-900/10 px-2 py-0.5 text-[10px] opacity-65 dark:bg-white/10">
                                 已停用
@@ -835,6 +855,11 @@ export function ServicesView() {
                           <span className="font-mono text-xs opacity-75">
                             :{stream.listenPort} → {stream.upstreamHost}:{stream.upstreamPort}
                           </span>
+                          {accessControlBadge(stream.accessControl) ? (
+                            <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[10.5px] font-medium text-amber-700 dark:text-amber-300">
+                              {accessControlBadge(stream.accessControl)}
+                            </span>
+                          ) : null}
                         </div>
                       </div>
                       <div className="flex items-center gap-2">
@@ -1015,6 +1040,20 @@ export function ServicesView() {
         open={streamDialogOpen}
         onOpenChange={setStreamDialogOpen}
         editingStream={editingStream}
+        onSaved={(payload, msg) => {
+          applyPayload(payload);
+          setError(null);
+          setNotice(msg);
+        }}
+        onError={(msg) => setError(msg)}
+      />
+
+      {/* 默认站点设置弹窗 */}
+      <DefaultSiteModal
+        open={defaultSiteDialogOpen}
+        onOpenChange={setDefaultSiteDialogOpen}
+        settings={state?.defaultSite}
+        certificates={certs}
         onSaved={(payload, msg) => {
           applyPayload(payload);
           setError(null);

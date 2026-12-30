@@ -5,9 +5,10 @@ import { GlassInput } from "@home-network/liquid-glass/glass-input";
 import { useEffect, useState } from "react";
 
 import { apiFetch } from "@/lib/client/api";
-import type { StreamForwardConfig, StreamProtocol } from "@/lib/services/types";
+import type { IpAccessControl, StreamForwardConfig, StreamProtocol } from "@/lib/services/types";
 
 import { DraggableGlassDialog } from "../components/draggable-glass-dialog";
+import { IpAccessControlFields } from "./ip-access-control-fields";
 import type { ServicesPayloadUpdate } from "./reverse-proxy-modal";
 
 interface StreamForwardModalProps {
@@ -32,6 +33,7 @@ export function StreamForwardModal({
   const [upstreamHost, setUpstreamHost] = useState("");
   const [upstreamPort, setUpstreamPort] = useState("");
   const [timeout, setTimeout] = useState("300s");
+  const [accessControl, setAccessControl] = useState<IpAccessControl>({ mode: "off", rules: [] });
 
   useEffect(() => {
     if (!open) return;
@@ -41,6 +43,7 @@ export function StreamForwardModal({
     setUpstreamHost(editingStream?.upstreamHost ?? "");
     setUpstreamPort(editingStream ? String(editingStream.upstreamPort) : "");
     setTimeout(editingStream?.proxyTimeout ?? "300s");
+    setAccessControl(editingStream?.accessControl ?? { mode: "off", rules: [] });
   }, [open, editingStream]);
 
   const handleSave = async () => {
@@ -59,6 +62,7 @@ export function StreamForwardModal({
             upstreamHost,
             upstreamPort: Number(upstreamPort),
             proxyTimeout: timeout,
+            accessControl,
           }),
         },
       );
@@ -166,6 +170,11 @@ export function StreamForwardModal({
           ]}
         />
       </div>
+      <IpAccessControlFields
+        value={accessControl}
+        onChange={setAccessControl}
+        extraHint="四层转发命中拒绝时直接断开连接（无 403 页面）。"
+      />
     </DraggableGlassDialog>
   );
 }

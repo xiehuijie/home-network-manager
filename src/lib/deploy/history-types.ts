@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 
 export type DeployHistoryModule = "mesh" | "services" | "proxy";
 
-export type ConfigFileLanguage = "ini" | "nginx" | "yaml" | "text";
+export type ConfigFileLanguage = "ini" | "nginx" | "yaml" | "text" | "html";
 
 export type ConfigFileSnapshot = {
   id: string;

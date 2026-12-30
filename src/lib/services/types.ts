@@ -1,5 +1,28 @@
 import type { DeployHistoryEntry } from "../deploy/history-types";
 
+/** IP 访问控制档位：off=不限 / lan-only=仅内网私有网段 / allowlist=自定义白名单 / denylist=黑名单 */
+export type IpAccessMode = "off" | "lan-only" | "allowlist" | "denylist";
+
+export type IpAccessControl = {
+  mode: IpAccessMode;
+  /** allowlist/denylist 的 IP/CIDR 列表；off/lan-only 时忽略 */
+  rules: string[];
+};
+
+/** 默认站点内容形态：built-in=内置页 / html=自定义 HTML / redirect=301 重定向 */
+export type DefaultSiteMode = "built-in" | "html" | "redirect";
+
+export type DefaultSiteSettings = {
+  enabled: boolean;
+  mode: DefaultSiteMode;
+  /** mode=html 时的自定义 HTML（≤64KiB） */
+  customHtml?: string;
+  /** mode=redirect 时的目标地址（http/https 绝对 URL） */
+  redirectUrl?: string;
+  /** 443 默认站点证书；空/失效时回退第一张有效证书 */
+  sslCertId?: string;
+};
+
 export type ProxyServiceConfig = {
   id: string;
   name: string;
@@ -30,6 +53,8 @@ export type ProxyServiceConfig = {
   clientMaxBodySize?: string;
   /** 附加自定义 Nginx location 指令 */
   customNginxConfig?: string;
+  /** IP 访问控制（旧数据可能缺失，normalize 后恒有值） */
+  accessControl?: IpAccessControl;
   createdAt: string;
   updatedAt: string;
 };
@@ -46,6 +71,8 @@ export type StreamForwardConfig = {
   upstreamHost: string;
   upstreamPort: number;
   proxyTimeout?: string;
+  /** IP 访问控制（旧数据可能缺失，normalize 后恒有值） */
+  accessControl?: IpAccessControl;
   createdAt: string;
   updatedAt: string;
 };
@@ -152,6 +179,8 @@ export type ServicesWorkspaceState = {
   proxies: ProxyServiceConfig[];
   streams: StreamForwardConfig[];
   certificates: SslCertificateRecord[];
+  /** 默认站点（IP 访问与未匹配域名的兜底），normalize 后恒有值 */
+  defaultSite: DefaultSiteSettings;
   lastDeploy?: {
     deployedAt: string;
     overallOk: boolean;

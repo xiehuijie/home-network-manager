@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vite-plus/test";
@@ -15,6 +15,7 @@ import {
   buildNginxHttpConfig,
   buildNginxStreamConfig,
 } from "./nginx-builder";
+import { buildDefaultPageHtml, buildForbiddenPageHtml } from "./nginx-pages";
 import {
   DNS_PROVIDERS,
   signAliyunAcs3Headers,
@@ -25,7 +26,15 @@ import {
   splitRootDomain,
 } from "./dns-providers";
 import { buildCertZipBuffer, parseDdnsGoYaml, shouldAutoRenewCertificate } from "./ssl-issuer";
-import { setCertificateAutoRenew, upsertCertificateRecord } from "./store";
+import {
+  deleteCertificateRecord,
+  readServicesWorkspace,
+  setCertificateAutoRenew,
+  updateDefaultSiteSettings,
+  upsertCertificateRecord,
+  upsertProxyService,
+  upsertStreamForward,
+} from "./store";
 import {
   closeTrafficDb,
   getLogOffset,
@@ -34,7 +43,7 @@ import {
   queryTrafficStats,
   saveLogOffset,
 } from "./traffic-db";
-import type { ProxyServiceConfig, StreamForwardConfig } from "./types";
+import type { DefaultSiteSettings, ProxyServiceConfig, StreamForwardConfig } from "./types";
 
 describe("services / nginx-builder", () => {
   it("generates HTTP/HTTPS reverse proxy config with JSON logging, HSTS, Force HTTPS and WebSocket", () => {
@@ -638,5 +647,362 @@ describe("services / nginx node capability probe parser", () => {
     expect(oldNginx.ok).toBe(false);
     expect(oldNginx.versionOk).toBe(false);
     expect(oldNginx.message).toContain("版本过低");
+  });
+});
+
+function makeProxy(patch: Partial<ProxyServiceConfig> = {}): ProxyServiceConfig {
+  return {
+    id: "svc-1",
+    name: "测试服务",
+    enabled: true,
+    domains: ["app.home.example.com"],
+    listenPort: 80,
+    upstreamScheme: "http",
+    upstreamHost: "192.168.10.20",
+    upstreamPort: 8080,
+    websocketSupport: true,
+    sslEnabled: false,
+    forceHttps: false,
+    http2: false,
+    hsts: false,
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+    ...patch,
+  };
+}
+
+function makeStream(patch: Partial<StreamForwardConfig> = {}): StreamForwardConfig {
+  return {
+    id: "st-1",
+    name: "测试转发",
+    enabled: true,
+    listenPort: 15432,
+    protocol: "tcp",
+    upstreamHost: "192.168.10.50",
+    upstreamPort: 5432,
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+    ...patch,
+  };
+}
+
+const builtInSite: DefaultSiteSettings = { enabled: true, mode: "built-in" };
+
+describe("services / nginx-builder default site", () => {
+  it("emits catch-all default_server on 80 even with zero services", () => {
+    const conf = buildNginxHttpConfig([], new Set(), { defaultSite: builtInSite });
+    expect(conf).toContain("listen 80 default_server;");
+    expect(conf).toContain("listen [::]:80 default_server;");
+    expect(conf).toContain("server_name _;");
+    expect(conf).toContain('set $hnc_service_id "default-site";');
+    expect(conf).toContain("try_files /hnc-default.html =404;");
+    // 无 SSL 服务时不生成 443 兜底
+    expect(conf).not.toContain("listen 443 ssl default_server;");
+  });
+
+  it("disabled default site keeps legacy output", () => {
+    const conf = buildNginxHttpConfig([], new Set(), {
+      defaultSite: { enabled: false, mode: "built-in" },
+    });
+    expect(conf).not.toContain("default_server");
+    expect(conf).toContain("# 当前暂无启用的 HTTP/HTTPS 反向代理服务");
+    // 不传 options 的旧调用行为不变
+    expect(buildNginxHttpConfig([], new Set())).toBe(conf);
+  });
+
+  it("redirect mode returns 301 to the normalized URL with injection chars neutralized", () => {
+    const conf = buildNginxHttpConfig([], new Set(), {
+      defaultSite: { enabled: true, mode: "redirect", redirectUrl: 'https://example.com/a";b' },
+    });
+    // 引号被百分号编码、分号被剥离，conf 中不出现裸注入字符
+    expect(conf).toContain("return 301 https://example.com/a%22b;");
+    expect(conf).not.toContain("try_files /hnc-default.html");
+
+    const spaced = buildNginxHttpConfig([], new Set(), {
+      defaultSite: { enabled: true, mode: "redirect", redirectUrl: "https://example.com/a b" },
+    });
+    expect(spaced).toContain("return 301 https://example.com/a%20b;");
+
+    // 非法 URL 回落内置默认页而不是生成坏指令
+    const invalid = buildNginxHttpConfig([], new Set(), {
+      defaultSite: { enabled: true, mode: "redirect", redirectUrl: "not a url" },
+    });
+    expect(invalid).toContain("try_files /hnc-default.html =404;");
+    expect(invalid).not.toContain("return 301");
+  });
+
+  it("html mode references the page file without embedding HTML into conf", () => {
+    const customHtml = "<!DOCTYPE html><html><body>自定义站点</body></html>";
+    const conf = buildNginxHttpConfig([], new Set(), {
+      defaultSite: { enabled: true, mode: "html", customHtml },
+    });
+    expect(conf).toContain("try_files /hnc-default.html =404;");
+    expect(conf).not.toContain("自定义站点");
+    expect(buildDefaultPageHtml({ enabled: true, mode: "html", customHtml })).toBe(customHtml);
+    expect(buildDefaultPageHtml(builtInSite)).toContain("默认站点");
+    expect(buildForbiddenPageHtml()).toContain("403");
+    expect(buildForbiddenPageHtml()).toContain("禁止访问");
+  });
+
+  it("443 default site honors explicit cert, falls back to first valid cert, degrades without certs", () => {
+    const sslProxy = makeProxy({
+      sslEnabled: true,
+      sslCertId: "cert-1",
+      listenPort: 443,
+      forceHttps: true,
+    });
+    const certs = new Set(["cert-1", "cert-2"]);
+
+    const explicit = buildNginxHttpConfig([sslProxy], certs, {
+      defaultSite: { ...builtInSite, sslCertId: "cert-2" },
+      fallbackCertId: "cert-1",
+    });
+    expect(explicit).toContain("listen 443 ssl default_server;");
+    expect(explicit).toContain(`ssl_certificate ${NGINX_CERT_DIR}/cert-2/fullchain.pem;`);
+    // 443 兜底块不加 http2（版本门槛）与 HSTS
+    const defaultBlock = explicit.slice(explicit.indexOf("# Default Site"));
+    expect(defaultBlock.slice(0, defaultBlock.indexOf("# Service"))).not.toContain("http2 on;");
+
+    const fallback = buildNginxHttpConfig([sslProxy], certs, {
+      defaultSite: builtInSite,
+      fallbackCertId: "cert-1",
+    });
+    expect(fallback).toContain("listen 443 ssl default_server;");
+
+    const noValidCert = buildNginxHttpConfig([sslProxy], new Set(), {
+      defaultSite: builtInSite,
+      fallbackCertId: "cert-1",
+    });
+    expect(noValidCert).not.toContain("listen 443 ssl default_server;");
+
+    const noSslService = buildNginxHttpConfig([makeProxy()], certs, {
+      defaultSite: builtInSite,
+      fallbackCertId: "cert-1",
+    });
+    expect(noSslService).not.toContain("listen 443 ssl default_server;");
+  });
+});
+
+describe("services / nginx-builder IP access control", () => {
+  it("lan-only emits private-range allows, deny all and the friendly 403 page", () => {
+    const conf = buildNginxHttpConfig(
+      [makeProxy({ accessControl: { mode: "lan-only", rules: [] } })],
+      new Set(),
+    );
+    expect(conf).toContain("allow 10.0.0.0/8;");
+    expect(conf).toContain("allow 100.64.0.0/10;");
+    expect(conf).toContain("allow fc00::/7;");
+    expect(conf).toContain("deny all;");
+    expect(conf).toContain("error_page 403 /hnc-403.html;");
+    expect(conf).toContain("location = /hnc-403.html {");
+    expect(conf).toContain("internal;");
+  });
+
+  it("allowlist / denylist / off modes generate matching directives", () => {
+    const allow = buildNginxHttpConfig(
+      [makeProxy({ accessControl: { mode: "allowlist", rules: ["203.0.113.0/24"] } })],
+      new Set(),
+    );
+    expect(allow).toContain("allow 203.0.113.0/24;");
+    expect(allow).toContain("deny all;");
+
+    const deny = buildNginxHttpConfig(
+      [makeProxy({ accessControl: { mode: "denylist", rules: ["198.51.100.7"] } })],
+      new Set(),
+    );
+    expect(deny).toContain("deny 198.51.100.7;");
+    expect(deny).toContain("allow all;");
+
+    const off = buildNginxHttpConfig(
+      [makeProxy({ accessControl: { mode: "off", rules: [] } })],
+      new Set(),
+    );
+    expect(off).not.toContain("allow ");
+    expect(off).not.toContain("deny ");
+    expect(off).not.toContain("error_page 403");
+  });
+
+  it("forceHttps 80 redirect block carries no ACL (rewrite phase precedes access)", () => {
+    const conf = buildNginxHttpConfig(
+      [
+        makeProxy({
+          sslEnabled: true,
+          sslCertId: "cert-1",
+          listenPort: 443,
+          forceHttps: true,
+          accessControl: { mode: "lan-only", rules: [] },
+        }),
+      ],
+      new Set(["cert-1"]),
+    );
+    const redirectBlock = conf.slice(
+      conf.indexOf("# Service Redirect"),
+      conf.indexOf("# Service:", conf.indexOf("# Service Redirect") + 1),
+    );
+    expect(redirectBlock).toContain("return 301 https://$host$request_uri;");
+    expect(redirectBlock).not.toContain("allow ");
+    expect(redirectBlock).not.toContain("deny ");
+    // 主服务块仍有 ACL
+    expect(conf).toContain("deny all;");
+  });
+
+  it("legacy records without accessControl keep the old output", () => {
+    const legacy = makeProxy();
+    delete legacy.accessControl;
+    const conf = buildNginxHttpConfig([legacy], new Set());
+    expect(conf).not.toContain("allow ");
+    expect(conf).not.toContain("deny ");
+    expect(conf).not.toContain("error_page 403");
+  });
+
+  it("stream TCP/UDP servers carry allow/deny; off emits none", () => {
+    const conf = buildNginxStreamConfig([
+      makeStream({
+        protocol: "both",
+        accessControl: { mode: "allowlist", rules: ["192.168.10.0/24"] },
+      }),
+    ]);
+    expect(conf.match(/allow 192\.168\.10\.0\/24;/g)).toHaveLength(2);
+    expect(conf.match(/deny all;/g)).toHaveLength(2);
+
+    const off = buildNginxStreamConfig([makeStream()]);
+    expect(off).not.toContain("allow ");
+    expect(off).not.toContain("deny ");
+  });
+});
+
+describe("services / store access control & default site persistence", () => {
+  let tempDir = "";
+  let prevDataDir: string | undefined;
+
+  beforeEach(() => {
+    prevDataDir = process.env.DATA_DIR;
+    tempDir = mkdtempSync(join(tmpdir(), "hnc-services-acl-test-"));
+    process.env.DATA_DIR = tempDir;
+  });
+
+  afterEach(() => {
+    if (prevDataDir === undefined) {
+      delete process.env.DATA_DIR;
+    } else {
+      process.env.DATA_DIR = prevDataDir;
+    }
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  const proxyInput = {
+    name: "NAS",
+    domains: ["nas.example.com"],
+    upstreamHost: "192.168.10.20",
+    upstreamPort: 5000,
+  };
+
+  it("rejects invalid access control on proxy and stream upsert", () => {
+    expect(() =>
+      upsertProxyService({ ...proxyInput, accessControl: { mode: "allowlist", rules: ["bad"] } }),
+    ).toThrow("IP/CIDR 格式无效");
+    expect(() =>
+      upsertProxyService({ ...proxyInput, accessControl: { mode: "allowlist", rules: [] } }),
+    ).toThrow("白名单至少需要一条");
+    expect(() =>
+      upsertStreamForward({
+        name: "RDP",
+        listenPort: 13389,
+        upstreamHost: "192.168.10.50",
+        upstreamPort: 3389,
+        accessControl: { mode: "denylist", rules: [] },
+      }),
+    ).toThrow("黑名单至少需要一条");
+  });
+
+  it("round-trips access control through toggle-style full upserts", () => {
+    const { proxy } = upsertProxyService({
+      ...proxyInput,
+      accessControl: { mode: "allowlist", rules: ["192.168.10.0/24"] },
+    });
+    expect(proxy.accessControl).toEqual({ mode: "allowlist", rules: ["192.168.10.0/24"] });
+
+    // 模拟启用/停用：{...proxy, enabled: !enabled} 整体提交
+    const toggled = upsertProxyService({ ...proxy, enabled: !proxy.enabled });
+    expect(toggled.proxy.enabled).toBe(false);
+    expect(toggled.proxy.accessControl).toEqual({
+      mode: "allowlist",
+      rules: ["192.168.10.0/24"],
+    });
+
+    // 缺省 accessControl 时保留已有值
+    const kept = upsertProxyService({ ...proxyInput, id: proxy.id });
+    expect(kept.proxy.accessControl).toEqual({
+      mode: "allowlist",
+      rules: ["192.168.10.0/24"],
+    });
+
+    const { stream } = upsertStreamForward({
+      name: "RDP",
+      listenPort: 13389,
+      upstreamHost: "192.168.10.50",
+      upstreamPort: 3389,
+      accessControl: { mode: "lan-only", rules: [] },
+    });
+    expect(readServicesWorkspace().streams.find((s) => s.id === stream.id)?.accessControl).toEqual({
+      mode: "lan-only",
+      rules: [],
+    });
+  });
+
+  it("normalizes legacy JSON lacking defaultSite and accessControl", () => {
+    writeFileSync(
+      join(tempDir, "services-gateway.json"),
+      JSON.stringify({
+        version: 1,
+        targetHostIds: [],
+        proxies: [{ ...proxyInput, id: "legacy-1", enabled: true, listenPort: 80 }],
+        streams: [],
+        certificates: [],
+      }),
+      "utf8",
+    );
+    const state = readServicesWorkspace();
+    expect(state.defaultSite).toEqual({
+      enabled: true,
+      mode: "built-in",
+      customHtml: undefined,
+      redirectUrl: undefined,
+      sslCertId: undefined,
+    });
+    expect(state.proxies[0]?.accessControl).toEqual({ mode: "off", rules: [] });
+  });
+
+  it("updateDefaultSiteSettings validates and keeps drafts across mode switches", () => {
+    expect(() => updateDefaultSiteSettings({ mode: "redirect", redirectUrl: "nope" })).toThrow(
+      "http/https",
+    );
+    expect(() =>
+      updateDefaultSiteSettings({ mode: "html", customHtml: "x".repeat(64 * 1024 + 1) }),
+    ).toThrow("64KB");
+    expect(() => updateDefaultSiteSettings({ mode: "built-in", sslCertId: "ghost" })).toThrow(
+      "默认证书不存在",
+    );
+
+    updateDefaultSiteSettings({ mode: "html", customHtml: "<p>draft</p>" });
+    const switched = updateDefaultSiteSettings({
+      mode: "redirect",
+      redirectUrl: "https://example.com/",
+      customHtml: "<p>draft</p>",
+    });
+    expect(switched.defaultSite.mode).toBe("redirect");
+    expect(switched.defaultSite.customHtml).toBe("<p>draft</p>");
+  });
+
+  it("deleting a certificate clears defaultSite.sslCertId", () => {
+    const { cert } = upsertCertificateRecord({
+      name: "默认证书",
+      domains: ["example.com"],
+      source: "manual",
+    });
+    updateDefaultSiteSettings({ mode: "built-in", sslCertId: cert.id });
+    expect(readServicesWorkspace().defaultSite.sslCertId).toBe(cert.id);
+    const after = deleteCertificateRecord(cert.id);
+    expect(after.defaultSite.sslCertId).toBeUndefined();
   });
 });
