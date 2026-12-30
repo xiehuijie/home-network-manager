@@ -69,7 +69,8 @@ function normalizeStoredRouter(raw: unknown): RouterRecord {
     name: typeof value.name === "string" && value.name.trim() ? value.name.trim() : "未命名路由器",
     vendor: "ikuai",
     baseUrl: normalizeBaseUrl(value.baseUrl),
-    token: typeof value.token === "string" ? value.token.trim() : "",
+    username: typeof value.username === "string" ? value.username.trim() : "",
+    password: typeof value.password === "string" ? value.password : "",
     tags: normalizeTags(value.tags),
     ...(typeof value.description === "string" && value.description.trim()
       ? { description: value.description.trim() }
@@ -122,12 +123,14 @@ export function getRouterPublic(id: string): RouterPublic | null {
 export function createRouter(input: RouterCreateInput): RouterPublic {
   const name = typeof input.name === "string" ? input.name.trim() : "";
   const baseUrl = normalizeBaseUrl(input.baseUrl);
-  const token = typeof input.token === "string" ? input.token.trim() : "";
+  const username = typeof input.username === "string" ? input.username.trim() : "";
+  const password = typeof input.password === "string" ? input.password : "";
   if (!name) throw new Error("路由器名称为必填项。");
   if (!isValidBaseUrl(baseUrl)) {
     throw new Error("管理地址格式无效，请输入完整的 http:// 或 https:// 地址。");
   }
-  if (!token) throw new Error("API Token 为必填项。");
+  if (!username) throw new Error("登录用户名为必填项。");
+  if (!password) throw new Error("登录密码为必填项。");
 
   const records = readAll();
   const now = new Date().toISOString();
@@ -136,7 +139,8 @@ export function createRouter(input: RouterCreateInput): RouterPublic {
     name,
     vendor: "ikuai",
     baseUrl,
-    token,
+    username,
+    password,
     tags: normalizeTags(input.tags),
     ...(input.description?.trim() ? { description: input.description.trim() } : {}),
     createdAt: now,
@@ -155,19 +159,25 @@ export function updateRouter(id: string, patch: RouterUpdateInput): RouterPublic
 
   const nextBaseUrl =
     patch.baseUrl !== undefined ? normalizeBaseUrl(patch.baseUrl) : current.baseUrl;
-  // token 传空字符串时保留旧值（与 SSH 密码留空不覆盖一致）
-  const nextToken =
-    patch.token !== undefined && patch.token.trim() ? patch.token.trim() : current.token;
+  const nextUsername =
+    patch.username !== undefined && patch.username.trim()
+      ? patch.username.trim()
+      : current.username;
+  // 密码留空表示保持原值不变（与 SSH 主机密码留空不覆盖一致）
+  const nextPassword =
+    patch.password !== undefined && patch.password ? patch.password : current.password;
 
   if (patch.baseUrl !== undefined && !isValidBaseUrl(nextBaseUrl)) {
     throw new Error("管理地址格式无效，请输入完整的 http:// 或 https:// 地址。");
   }
+  if (!nextUsername) throw new Error("登录用户名为必填项。");
 
   const updated: RouterRecord = {
     ...current,
     name: patch.name !== undefined ? patch.name.trim() || current.name : current.name,
     baseUrl: nextBaseUrl,
-    token: nextToken,
+    username: nextUsername,
+    password: nextPassword,
     tags: patch.tags !== undefined ? normalizeTags(patch.tags) : current.tags,
     description:
       patch.description !== undefined ? patch.description.trim() || undefined : current.description,

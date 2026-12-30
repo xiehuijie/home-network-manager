@@ -1,8 +1,9 @@
 /**
  * 路由管理（iKuai 主路由 / 局域网）数据模型。
  *
- * 首版仅支持 vendor="ikuai"（REST `/api/v4.0` + Bearer Token 认证），
- * 但保留 vendor 字段以便日后接入其它路由器连接方式。
+ * 首版仅支持 vendor="ikuai"，走路由器自带 Web 后台的「经典 API」：
+ * `/Action/login`（用户名 + md5 口令）→ `sess_key` Cookie，再 `/Action/call`。
+ * 保留 vendor 字段以便日后接入其它路由器连接方式。
  */
 
 export type RouterVendor = "ikuai";
@@ -10,7 +11,7 @@ export type RouterVendor = "ikuai";
 export type RouterConnectionStatus = "online" | "offline" | "connecting";
 
 /**
- * iKuai `/monitoring/system` 返回体字段名在真机上尚未完全验证，
+ * 系统状态读取字段名在不同固件（3.x sysstat / 4.x homepage）之间存在差异，
  * 因此所有字段可选并保留原始对象，便于展示与后续映射微调。
  */
 export type RouterSystemInfo = {
@@ -22,6 +23,7 @@ export type RouterSystemInfo = {
   uptimeSeconds?: number;
   wanIp?: string;
   lanIp?: string;
+  onlineClientCount?: number;
   /** 原始返回，字段名真机未验证时用于排查与映射微调 */
   raw?: unknown;
 };
@@ -37,7 +39,7 @@ export type RouterStatus = {
   lastCheckedAt?: string;
   /** 离线或异常时展示的错误信息 */
   error?: string;
-  /** 结构化错误码，如 iKuai 的 3007（Token 无效）/ 1008（会话过期） */
+  /** 结构化错误码，如登录态失效（4.x code 1008）或凭证错误（code 1005） */
   errorCode?: string;
   system?: RouterSystemInfo;
   wanIp?: string;
@@ -51,10 +53,12 @@ export type RouterRecord = {
   id: string;
   name: string;
   vendor: RouterVendor;
-  /** 管理地址，形如 https://192.168.9.1（读取时去除末尾斜杠） */
+  /** 管理地址，形如 http://192.168.9.1 或 https://192.168.9.1（读取时去除末尾斜杠） */
   baseUrl: string;
-  /** API Token，明文存于 0o600 文件（沿用 SSH 主机凭据约定） */
-  token: string;
+  /** 后台登录用户名 */
+  username: string;
+  /** 后台登录密码，明文存于 0o600 文件（沿用 SSH 主机凭据约定，仅用于登录时 md5 上送） */
+  password: string;
   tags: string[];
   description?: string;
   createdAt: string;
@@ -66,7 +70,7 @@ export type RouterRecord = {
 
 /**
  * 暴露给前端的路由器视图。
- * 沿用 SSH 主机约定：自托管面板明文回显 token 便于编辑/复制，实际密钥仅存 0o600 文件。
+ * 沿用 SSH 主机约定：自托管面板明文回显凭据便于编辑/复制，实际密钥仅存 0o600 文件。
  */
 export type RouterPublic = RouterRecord;
 
@@ -74,7 +78,8 @@ export type RouterCreateInput = {
   name: string;
   vendor?: RouterVendor;
   baseUrl: string;
-  token: string;
+  username: string;
+  password: string;
   tags?: string[];
   description?: string;
 };
@@ -148,7 +153,7 @@ export type DhcpStaticBindingInput = {
   enabled: boolean;
 };
 
-/** 在线终端（来自 `/auth/users`，含可用于踢下线的会话 ID） */
+/** 在线终端（来自 `monitor_lanip` / `ppp_online`，含可用于踢下线的会话 ID） */
 export type OnlineClient = {
   sessionId?: string;
   name?: string;

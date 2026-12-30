@@ -32,27 +32,41 @@ describe("router store", () => {
   });
 
   it("rejects invalid create input", () => {
-    expect(() => createRouter({ name: "", baseUrl: "https://1.1.1.1", token: "t" })).toThrow();
-    expect(() => createRouter({ name: "R", baseUrl: "ftp://1.1.1.1", token: "t" })).toThrow();
-    expect(() => createRouter({ name: "R", baseUrl: "https://1.1.1.1", token: "  " })).toThrow();
+    expect(() =>
+      createRouter({ name: "", baseUrl: "http://1.1.1.1", username: "admin", password: "p" }),
+    ).toThrow();
+    expect(() =>
+      createRouter({ name: "R", baseUrl: "ftp://1.1.1.1", username: "admin", password: "p" }),
+    ).toThrow();
+    expect(() =>
+      createRouter({ name: "R", baseUrl: "http://1.1.1.1", username: "  ", password: "p" }),
+    ).toThrow();
+    expect(() =>
+      createRouter({ name: "R", baseUrl: "http://1.1.1.1", username: "admin", password: "" }),
+    ).toThrow();
   });
 
   it("creates, lists, updates and deletes routers", () => {
     const created = createRouter({
       name: " 主路由 ",
-      baseUrl: "https://192.168.9.1/",
-      token: "tk",
+      baseUrl: "http://192.168.9.1/",
+      username: " admin ",
+      password: "p@ss",
       tags: ["a", "a", " b "],
       description: " home ",
     });
     expect(created.name).toBe("主路由");
-    expect(created.baseUrl).toBe("https://192.168.9.1"); // 去尾斜杠
+    expect(created.baseUrl).toBe("http://192.168.9.1"); // 去尾斜杠
+    expect(created.username).toBe("admin"); // 去空白
+    expect(created.password).toBe("p@ss");
     expect(created.tags).toEqual(["a", "b"]); // 去重去空
     expect(listRouters()).toHaveLength(1);
 
-    // token 留空保留旧值
-    expect(updateRouter(created.id, { token: "  " })?.token).toBe("tk");
-    expect(updateRouter(created.id, { token: "new" })?.token).toBe("new");
+    // 密码留空保留旧值，用户名留空保留旧值
+    expect(updateRouter(created.id, { password: "" })?.password).toBe("p@ss");
+    expect(updateRouter(created.id, { password: "new" })?.password).toBe("new");
+    expect(updateRouter(created.id, { username: "  " })?.username).toBe("admin");
+    expect(updateRouter(created.id, { username: "root" })?.username).toBe("root");
     expect(() => updateRouter(created.id, { baseUrl: "not-a-url" })).toThrow();
 
     expect(deleteRouter(created.id)).toBe(true);
@@ -67,8 +81,9 @@ describe("router store", () => {
         {
           id: "r1",
           name: "RT",
-          baseUrl: "https://10.0.0.1/",
-          token: "tk",
+          baseUrl: "http://10.0.0.1/",
+          username: "admin",
+          password: "secret",
           tags: [],
           vendor: "openwrt",
           evil: "should-be-dropped",
@@ -82,13 +97,31 @@ describe("router store", () => {
     expect(routers).toHaveLength(1);
     const record = routers[0];
     expect(record.id).toBe("r1");
-    expect(record.baseUrl).toBe("https://10.0.0.1");
+    expect(record.baseUrl).toBe("http://10.0.0.1");
     expect(record.vendor).toBe("ikuai");
     expect(Object.keys(record)).not.toContain("evil");
   });
 
+  it("tolerates a legacy record lacking username/password (defaults to empty)", () => {
+    fs.writeFileSync(
+      path.join(tmpDir, "routers.json"),
+      JSON.stringify([{ id: "r1", name: "Old", baseUrl: "http://10.0.0.1", token: "obsolete" }]),
+      "utf8",
+    );
+    const routers = listRouters();
+    expect(routers).toHaveLength(1);
+    expect(routers[0]?.username).toBe("");
+    expect(routers[0]?.password).toBe("");
+    expect(Object.keys(routers[0] ?? {})).not.toContain("token");
+  });
+
   it("persists lastStatus and lastConnectedAt when online", () => {
-    const created = createRouter({ name: "R", baseUrl: "https://1.1.1.1", token: "t" });
+    const created = createRouter({
+      name: "R",
+      baseUrl: "http://1.1.1.1",
+      username: "admin",
+      password: "p",
+    });
     saveRouterStatus(created.id, {
       routerId: created.id,
       status: "online",

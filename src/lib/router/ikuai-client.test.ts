@@ -1,13 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import {
-  dhcpStaticBody,
-  IkuaiApiError,
-  sanitizeNil,
-  staticRouteBody,
-  staticRouteDeletePath,
-  unwrapEnvelope,
-} from "./ikuai-client";
+import { dhcpStaticBody, loginBody, md5Hex, sanitizeNil, staticRouteBody } from "./ikuai-client";
 
 describe("sanitizeNil", () => {
   it("rewrites bare nil value tokens to null but keeps nil inside strings", () => {
@@ -17,60 +10,54 @@ describe("sanitizeNil", () => {
   });
 });
 
-describe("unwrapEnvelope", () => {
-  it("returns data on success and prefers data over results", () => {
-    expect(unwrapEnvelope(200, { code: 0, data: { items: [] } })).toEqual({ items: [] });
-    expect(unwrapEnvelope(200, { code: 20000, results: { items: [1] } })).toEqual({ items: [1] });
+describe("md5Hex / loginBody (iKuai classic login)", () => {
+  it("md5 123 equals the canonical lowercase 32-char digest", () => {
+    expect(md5Hex("123")).toBe("202cb962ac59075b964b07152d234b70");
   });
 
-  it("synthesizes rowid when both data and results are null", () => {
-    const out = unwrapEnvelope<{ message: string; rowid: unknown }>(200, {
-      code: 0,
-      message: "ok",
-      data: null,
-      results: null,
-      rowid: 42,
-    });
-    expect(out.rowid).toBe(42);
-  });
-
-  it("throws IkuaiApiError with a Chinese hint for token error 3007", () => {
-    let err: unknown;
-    try {
-      unwrapEnvelope(200, { code: 3007, message: "invalid token" });
-    } catch (e) {
-      err = e;
-    }
-    expect(err).toBeInstanceOf(IkuaiApiError);
-    expect((err as IkuaiApiError).code).toBe(3007);
-    expect((err as IkuaiApiError).hint).toContain("Token");
-  });
-
-  it("throws for HTTP status >= 400 even when code is absent", () => {
-    expect(() => unwrapEnvelope(500, {})).toThrow();
+  it("builds passwd as single md5 and pass as base64 of salt_11+md5", () => {
+    const body = loginBody("admin", "123");
+    expect(body.username).toBe("admin");
+    expect(body.passwd).toBe("202cb962ac59075b964b07152d234b70");
+    const expectedPass = Buffer.from(`salt_11${String(body.passwd)}`, "utf8").toString("base64");
+    expect(body.pass).toBe(expectedPass);
+    expect(body.remember_password).toBe("");
   });
 });
 
 describe("ikuai request body mapping", () => {
-  it("maps static route body: integers stay numbers, enabled becomes yes/no, ip_type defaults", () => {
+  it("maps static route body to iKuai static_rt add fields (dst_addr/dst_mask/metric)", () => {
     const body = staticRouteBody({
       name: "to-lab",
-      dstAddr: "10.0.0.0/24",
+      dstAddr: "10.0.0.0",
       gateway: "192.168.9.254",
+      netmask: "255.255.255.0",
       interface: "wan1",
       priority: 5,
       enabled: true,
     });
-    expect(body.tagname).toBe("to-lab");
-    expect(body.dst_addr).toBe("10.0.0.0/24");
+    expect(body.dst_addr).toBe("10.0.0.0");
+    expect(body.dst_mask).toBe("255.255.255.0");
     expect(body.gateway).toBe("192.168.9.254");
-    expect(body.prio).toBe(5);
-    expect(body.enabled).toBe("yes");
-    expect(body.ip_type).toBe("4");
-    expect(body.netmask).toBeUndefined();
+    expect(body.interface).toBe("wan1");
+    expect(body.metric).toBe(5);
+    expect(body.tagname).toBe("to-lab");
   });
 
-  it("maps dhcp static body using mac (not mac_addr) and omits blank optional fields", () => {
+  it("omits netmask when absent and defaults metric to 1", () => {
+    const body = staticRouteBody({
+      name: "",
+      dstAddr: "10.0.0.0",
+      gateway: "192.168.9.254",
+      interface: "wan1",
+      enabled: true,
+    });
+    expect(body.dst_mask).toBeUndefined();
+    expect(body.metric).toBe(1);
+    expect(body.tagname).toBeUndefined();
+  });
+
+  it("maps dhcp static body using ip_addr + mac and yes/no enabled", () => {
     const body = dhcpStaticBody({
       name: "printer",
       ipAddr: "192.168.9.50",
@@ -83,10 +70,5 @@ describe("ikuai request body mapping", () => {
     expect(body.mac_addr).toBeUndefined();
     expect(body.enabled).toBe("no");
     expect(body.gateway).toBeUndefined();
-  });
-
-  it("static route delete uses the static-rules path quirk", () => {
-    expect(staticRouteDeletePath("7")).toBe("/routing/static-rules/7");
-    expect(staticRouteDeletePath(8)).toBe("/routing/static-rules/8");
   });
 });

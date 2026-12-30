@@ -126,8 +126,10 @@ function validateCoreRouters(raw: unknown): RouterRecord[] {
       item.id.trim() &&
       typeof item.baseUrl === "string" &&
       item.baseUrl.trim() &&
-      typeof item.token === "string" &&
-      item.token.trim(),
+      typeof item.username === "string" &&
+      item.username.trim() &&
+      typeof item.password === "string" &&
+      item.password,
   ) as RouterRecord[];
 }
 

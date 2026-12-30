@@ -9,7 +9,12 @@ import {
   resolveRouter,
   toErrorResponse,
 } from "@/lib/router/http";
-import { deleteDhcpStatic, toggleDhcpStatic, updateDhcpStatic } from "@/lib/router/ikuai-client";
+import {
+  deleteDhcpStatic,
+  targetOf,
+  toggleDhcpStatic,
+  updateDhcpStatic,
+} from "@/lib/router/ikuai-client";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -27,11 +32,7 @@ export async function PUT(request: Request, context: RouteContext) {
   try {
     const input = parseDhcpStaticInput(body);
     assertDhcpStaticInput(input);
-    const result = await updateDhcpStatic(
-      { baseUrl: resolved.record.baseUrl, token: resolved.record.token },
-      bindingId,
-      input,
-    );
+    const result = await updateDhcpStatic(targetOf(resolved.record), bindingId, input);
     return NextResponse.json({ ok: true, result });
   } catch (error) {
     return toErrorResponse(error, "更新 DHCP 静态绑定失败。");
@@ -48,7 +49,7 @@ export async function PATCH(request: Request, context: RouteContext) {
   if (!body) return NextResponse.json({ ok: false, error: "请求体格式无效。" }, { status: 400 });
   try {
     const result = await toggleDhcpStatic(
-      { baseUrl: resolved.record.baseUrl, token: resolved.record.token },
+      targetOf(resolved.record),
       bindingId,
       parseBool(body.enabled, true),
     );
@@ -65,10 +66,7 @@ export async function DELETE(_request: Request, context: RouteContext) {
   const resolved = resolveRouter(id);
   if (!resolved.ok) return resolved.response;
   try {
-    const result = await deleteDhcpStatic(
-      { baseUrl: resolved.record.baseUrl, token: resolved.record.token },
-      bindingId,
-    );
+    const result = await deleteDhcpStatic(targetOf(resolved.record), bindingId);
     return NextResponse.json({ ok: true, result });
   } catch (error) {
     return toErrorResponse(error, "删除 DHCP 静态绑定失败。");

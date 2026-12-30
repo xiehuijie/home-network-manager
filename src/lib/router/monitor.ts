@@ -37,7 +37,11 @@ function getSharedState(): SharedMonitorState {
 }
 
 function targetOf(record: RouterRecord): IkuaiTarget {
-  return { baseUrl: record.baseUrl, token: record.token };
+  return {
+    baseUrl: record.baseUrl,
+    username: record.username,
+    password: record.password,
+  };
 }
 
 function baseStatus(routerId: string, record: RouterRecord): RouterStatus {

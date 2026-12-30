@@ -9,7 +9,12 @@ import {
   resolveRouter,
   toErrorResponse,
 } from "@/lib/router/http";
-import { deleteStaticRoute, toggleStaticRoute, updateStaticRoute } from "@/lib/router/ikuai-client";
+import {
+  deleteStaticRoute,
+  targetOf,
+  toggleStaticRoute,
+  updateStaticRoute,
+} from "@/lib/router/ikuai-client";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -27,11 +32,7 @@ export async function PUT(request: Request, context: RouteContext) {
   try {
     const input = parseStaticRouteInput(body);
     assertStaticRouteInput(input);
-    const result = await updateStaticRoute(
-      { baseUrl: resolved.record.baseUrl, token: resolved.record.token },
-      routeId,
-      input,
-    );
+    const result = await updateStaticRoute(targetOf(resolved.record), routeId, input);
     return NextResponse.json({ ok: true, result });
   } catch (error) {
     return toErrorResponse(error, "更新静态路由失败。");
@@ -48,7 +49,7 @@ export async function PATCH(request: Request, context: RouteContext) {
   if (!body) return NextResponse.json({ ok: false, error: "请求体格式无效。" }, { status: 400 });
   try {
     const result = await toggleStaticRoute(
-      { baseUrl: resolved.record.baseUrl, token: resolved.record.token },
+      targetOf(resolved.record),
       routeId,
       parseBool(body.enabled, true),
     );
@@ -65,10 +66,7 @@ export async function DELETE(_request: Request, context: RouteContext) {
   const resolved = resolveRouter(id);
   if (!resolved.ok) return resolved.response;
   try {
-    const result = await deleteStaticRoute(
-      { baseUrl: resolved.record.baseUrl, token: resolved.record.token },
-      routeId,
-    );
+    const result = await deleteStaticRoute(targetOf(resolved.record), routeId);
     return NextResponse.json({ ok: true, result });
   } catch (error) {
     return toErrorResponse(error, "删除静态路由失败。");

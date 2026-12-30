@@ -15,14 +15,15 @@ export async function POST(request: Request) {
   }
 
   const baseUrl = typeof body.baseUrl === "string" ? body.baseUrl.trim().replace(/\/+$/, "") : "";
-  const token = typeof body.token === "string" ? body.token.trim() : "";
-  if (!baseUrl || !token) {
+  const username = typeof body.username === "string" ? body.username.trim() : "";
+  const password = typeof body.password === "string" ? body.password : "";
+  if (!baseUrl || !username || !password) {
     return NextResponse.json(
-      { ok: false, error: "请先填写管理地址与 API Token 后再测试连接。" },
+      { ok: false, error: "请先填写管理地址、登录用户名与密码后再测试连接。" },
       { status: 400 },
     );
   }
 
-  const result = await probeConnection({ baseUrl, token });
+  const result = await probeConnection({ baseUrl, username, password });
   return NextResponse.json(result);
 }

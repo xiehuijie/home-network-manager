@@ -216,7 +216,8 @@ describe("Full configuration binary backup & restore (*.bin)", () => {
     const router = createRouter({
       name: "主路由",
       baseUrl: "https://192.168.9.1/",
-      token: "tok-xyz",
+      username: "admin",
+      password: "tok-xyz",
       tags: ["核心"],
     });
 
@@ -318,7 +319,8 @@ describe("Full configuration binary backup & restore (*.bin)", () => {
     const restoredRouters = listRouterRecords();
     expect(restoredRouters).toHaveLength(1);
     expect(restoredRouters[0]?.id).toBe(router.id);
-    expect(restoredRouters[0]?.token).toBe("tok-xyz");
+    expect(restoredRouters[0]?.username).toBe("admin");
+    expect(restoredRouters[0]?.password).toBe("tok-xyz");
     expect(restoredRouters[0]?.baseUrl).toBe("https://192.168.9.1");
 
     // 双 SQLite 全表完整还原（且原 active 会话安全归档为 closed，log_offsets 完整保留）
