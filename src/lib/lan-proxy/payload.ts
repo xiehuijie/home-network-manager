@@ -12,6 +12,7 @@ export function buildLanServiceView(record: LanServiceRecord): LanServiceView {
     ...record,
     entryPath: buildLanEntryPath(record),
     resolvedHost: null,
+    hostDisplay: record.host || "跟随主机端点",
     directUrl: null,
     hostName,
   };
@@ -22,13 +23,14 @@ export function buildLanServiceView(record: LanServiceRecord): LanServiceView {
       ...base,
       entryPath: upstream.entryPath,
       resolvedHost: upstream.targetHost,
+      hostDisplay: upstream.targetHost,
       directUrl: buildLanDirectUrl(upstream),
       endpointLabel: upstream.endpointLabel,
     };
   } catch (err) {
     return {
       ...base,
-      resolveError: err instanceof Error ? err.message : "上游地址解析失败。",
+      resolveError: err instanceof Error ? err.message : "内网地址解析失败。",
     };
   }
 }

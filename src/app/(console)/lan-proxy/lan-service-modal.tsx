@@ -7,13 +7,7 @@ import { GlassSelect } from "@home-network/liquid-glass/glass-select";
 import { useEffect, useMemo, useState } from "react";
 
 import { apiFetch } from "@/lib/client/api";
-import {
-  LAN_SERVICE_CATEGORY_LABELS,
-  type LanProxyAccessContext,
-  type LanServiceCategory,
-  type LanServiceUpstreamHostPolicy,
-  type LanServiceView,
-} from "@/lib/lan-proxy/types";
+import type { LanProxyAccessContext, LanServiceView } from "@/lib/lan-proxy/types";
 import type { SshHostPublic } from "@/lib/ssh/types";
 
 import { DraggableGlassDialog } from "../components/draggable-glass-dialog";
@@ -24,23 +18,6 @@ export type LanProxyPayload = {
   services?: LanServiceView[];
   access?: LanProxyAccessContext;
 };
-
-const CATEGORY_OPTIONS = (Object.keys(LAN_SERVICE_CATEGORY_LABELS) as LanServiceCategory[]).map(
-  (value) => ({ value, label: LAN_SERVICE_CATEGORY_LABELS[value] }),
-);
-
-const POLICY_OPTIONS: Array<{ value: LanServiceUpstreamHostPolicy; label: string }> = [
-  { value: "endpoint", label: "首个有效连接端点" },
-  { value: "loopback", label: "主机回环 127.0.0.1" },
-  { value: "custom", label: "自定义内网地址" },
-];
-
-/** 直连模式下 127.0.0.1 指向跑控制台的本机而非目标主机，loopback 策略不可选 */
-function policyOptionsFor(accessMode: "ssh" | "direct") {
-  return accessMode === "direct"
-    ? POLICY_OPTIONS.filter((option) => option.value !== "loopback")
-    : POLICY_OPTIONS;
-}
 
 interface LanServiceModalProps {
   open: boolean;
@@ -62,50 +39,36 @@ export function LanServiceModal({
   const [saving, setSaving] = useState(false);
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
-  const [category, setCategory] = useState<LanServiceCategory>("other");
-  const [accessMode, setAccessMode] = useState<"ssh" | "direct">("ssh");
+  const [host, setHost] = useState("");
   const [hostId, setHostId] = useState("");
-  const [policy, setPolicy] = useState<LanServiceUpstreamHostPolicy>("endpoint");
-  const [customHost, setCustomHost] = useState("");
   const [port, setPort] = useState("80");
   const [scheme, setScheme] = useState<"http" | "https">("http");
   const [initialPath, setInitialPath] = useState("/");
-  const [query, setQuery] = useState("");
   const [proxyEnabled, setProxyEnabled] = useState(true);
 
   useEffect(() => {
     if (!open) return;
     setName(editing?.name ?? "");
     setDescription(editing?.description ?? "");
-    setCategory(editing?.category ?? "other");
-    setAccessMode(editing?.accessMode ?? "ssh");
-    setHostId(editing?.hostId ?? hosts[0]?.id ?? "");
-    setPolicy(editing?.upstreamHostPolicy ?? "endpoint");
-    setCustomHost(editing?.customHost ?? "");
+    setHost(editing?.host ?? "");
+    setHostId(editing?.hostId ?? "");
     setPort(String(editing?.port ?? 80));
     setScheme(editing?.scheme ?? "http");
     setInitialPath(editing?.initialPath ?? "/");
-    setQuery(editing?.query ?? "");
     setProxyEnabled(editing?.proxyEnabled ?? true);
-  }, [open, editing, hosts]);
+  }, [open, editing]);
 
   const hostSelectOptions = useMemo(
     () => [
-      { value: "", label: hosts.length > 0 ? "请选择主机" : "暂无 SSH 主机" },
+      { value: "", label: hosts.length > 0 ? "不关联" : "暂无 SSH 主机" },
       ...hosts.map((host) => ({ value: host.id, label: host.name })),
     ],
     [hosts],
   );
 
-  const previewHost =
-    policy === "custom"
-      ? customHost.trim() || "（待填写内网地址）"
-      : policy === "loopback"
-        ? "127.0.0.1"
-        : (hosts.find((host) => host.id === hostId)?.host ?? "（首个有效连接端点）");
-  const previewUrl = `${scheme}://${previewHost}:${port}${initialPath.startsWith("/") ? initialPath : `/${initialPath}`}${
-    query.trim() ? `?${query.trim().replace(/^\?+/, "")}` : ""
-  }`;
+  const normalizedPath = initialPath.startsWith("/") ? initialPath : `/${initialPath}`;
+  const previewHost = host.trim() || "（留空则取关联主机的首个有效端点）";
+  const previewUrl = `${scheme}://${previewHost}:${port}${normalizedPath}`;
 
   const handleSave = async () => {
     setSaving(true);
@@ -117,19 +80,15 @@ export function LanServiceModal({
           id: editing?.id,
           name,
           description,
-          category,
-          accessMode,
-          hostId: accessMode === "ssh" ? hostId : undefined,
-          upstreamHostPolicy: policy,
-          customHost: policy === "custom" ? customHost : undefined,
+          host,
+          hostId: hostId || undefined,
           port: Number(port),
           scheme,
-          initialPath,
-          query,
+          initialPath: normalizedPath,
           proxyEnabled,
         }),
       });
-      onSaved(data, editing ? "内网服务已更新。" : "内网服务已添加并登记到反向代理注册表。");
+      onSaved(data, editing ? "内网服务已更新。" : "内网服务已登记到反向代理注册表。");
       onOpenChange(false);
     } catch (err) {
       onError(err instanceof Error ? err.message : "保存内网服务失败。");
@@ -147,7 +106,7 @@ export function LanServiceModal({
       onOpenChange={onOpenChange}
       title={editing ? "编辑内网服务" : "添加内网服务"}
       subtitle={editing?.source === "auto" ? "保存后将标记为已定制，不再被自动同步覆盖" : undefined}
-      widthClassName="w-[min(92vw,46rem)]"
+      widthClassName="w-[min(92vw,44rem)]"
       bodyClassName="space-y-3.5 px-5 py-4"
       footer={
         <div className="flex items-center justify-between gap-2">
@@ -184,78 +143,47 @@ export function LanServiceModal({
           />
         </div>
         <GlassSelect
-          label="服务类别"
-          value={category}
-          onValueChange={(v) => setCategory((v as LanServiceCategory) ?? "other")}
-          options={CATEGORY_OPTIONS}
-          className={selectClass}
-        />
-        <GlassSelect
-          label={policy === "endpoint" ? "目标主机 *" : "关联 SSH 主机（可选）"}
+          label="关联主机（可选）"
           value={hostId}
           onValueChange={(v) => setHostId(v ?? "")}
           options={hostSelectOptions}
-          disabled={accessMode === "direct" && policy !== "endpoint"}
           className={selectClass}
         />
-        <GlassSelect
-          label="上游地址策略 *"
-          value={policy}
-          onValueChange={(v) => setPolicy((v as LanServiceUpstreamHostPolicy) ?? "custom")}
-          options={policyOptionsFor(accessMode)}
-          className={selectClass}
-        />
-        {policy === "custom" ? (
-          <div className="flex min-w-0 flex-col gap-1">
-            <span className="text-xs opacity-65">内网地址 *</span>
-            <GlassInput
-              size="sm"
-              clearable={false}
-              className="w-full!"
-              value={customHost}
-              onValueChange={setCustomHost}
-              placeholder="192.168.1.1"
-            />
-          </div>
-        ) : null}
-        <div className="grid min-w-0 grid-cols-2 gap-2.5">
-          <div className="flex min-w-0 flex-col gap-1">
-            <span className="text-xs opacity-65">端口 *</span>
-            <GlassInput
-              size="sm"
-              clearable={false}
-              className="w-full!"
-              value={port}
-              onValueChange={setPort}
-              placeholder="80"
-            />
-          </div>
-          <div className="flex min-w-0 flex-col gap-1">
-            <span className="text-xs opacity-65">初始路径</span>
-            <GlassInput
-              size="sm"
-              clearable={false}
-              className="w-full!"
-              value={initialPath}
-              onValueChange={setInitialPath}
-              placeholder="/"
-            />
-          </div>
-        </div>
         <div className="flex min-w-0 flex-col gap-1 sm:col-span-2">
-          <span className="text-xs opacity-65">查询参数（免登录预填，可选）</span>
+          <span className="text-xs opacity-65">内网地址</span>
           <GlassInput
             size="sm"
             clearable={false}
             className="w-full!"
-            value={query}
-            onValueChange={setQuery}
-            placeholder="pwd=abc123&lang=zh"
+            value={host}
+            onValueChange={setHost}
+            placeholder="192.168.1.1"
           />
           <span className="text-[11px] opacity-60">
-            无需前导 ?；不能包含 #、空格与换行。敏感参数将以明文保存在 data/lan-proxy.json
-            并出现在浏览器地址栏。
+            任意内网 IP 或域名，不必是已纳管的主机。留空则取关联主机的首个有效连接端点。
           </span>
+        </div>
+        <div className="flex min-w-0 flex-col gap-1">
+          <span className="text-xs opacity-65">端口 *</span>
+          <GlassInput
+            size="sm"
+            clearable={false}
+            className="w-full!"
+            value={port}
+            onValueChange={setPort}
+            placeholder="80"
+          />
+        </div>
+        <div className="flex min-w-0 flex-col gap-1">
+          <span className="text-xs opacity-65">初始路径</span>
+          <GlassInput
+            size="sm"
+            clearable={false}
+            className="w-full!"
+            value={initialPath}
+            onValueChange={setInitialPath}
+            placeholder="/"
+          />
         </div>
         <div className="flex min-w-0 flex-col gap-1 sm:col-span-2">
           <span className="text-xs opacity-65">备注</span>
@@ -271,25 +199,6 @@ export function LanServiceModal({
       </div>
 
       <div className="flex flex-wrap items-center gap-4 pt-0.5">
-        <div className="flex items-center gap-2">
-          <span className="text-xs opacity-65">访问方式</span>
-          <GlassTabs
-            aria-label="访问方式"
-            size="sm"
-            value={accessMode}
-            onValueChange={(v) => {
-              const next = (v as "ssh" | "direct") ?? "ssh";
-              setAccessMode(next);
-              if (next === "direct" && policy === "loopback") setPolicy("custom");
-              if (next === "ssh" && policy === "custom" && !customHost.trim())
-                setPolicy("endpoint");
-            }}
-            options={[
-              { value: "ssh", label: "经主机 SSH 隧道" },
-              { value: "direct", label: "直连内网地址" },
-            ]}
-          />
-        </div>
         <div className="flex items-center gap-2">
           <span className="text-xs opacity-65">协议</span>
           <GlassTabs
@@ -310,6 +219,11 @@ export function LanServiceModal({
           label="启用内网反向代理"
         />
       </div>
+
+      <p className="text-[11px] opacity-60">
+        初始路径可以直接带上面板需要的参数（如 <code>/ui/?token=abc</code>），
+        打开时会被原样带到目标服务。
+      </p>
     </DraggableGlassDialog>
   );
 }

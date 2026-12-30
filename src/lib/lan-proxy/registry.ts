@@ -9,27 +9,17 @@ import {
   writeLanProxyState,
 } from "./store";
 import {
-  LAN_SERVICE_CATEGORIES,
   MAX_LAN_SERVICES,
-  type LanServiceAccessMode,
   type LanServiceAutoUpsertInput,
-  type LanServiceCategory,
   type LanServiceRecord,
   type LanServiceUpsertInput,
-  type LanServiceUpstreamHostPolicy,
 } from "./types";
-
-const ACCESS_MODES: LanServiceAccessMode[] = ["ssh", "direct"];
-const POLICIES: LanServiceUpstreamHostPolicy[] = ["endpoint", "loopback", "custom"];
 
 type ValidatedFields = {
   name: string;
   description?: string;
-  category?: LanServiceCategory;
-  accessMode: LanServiceAccessMode;
   hostId?: string;
-  upstreamHostPolicy: LanServiceUpstreamHostPolicy;
-  customHost?: string;
+  host?: string;
   port: number;
   scheme: "http" | "https";
   initialPath: string;
@@ -46,56 +36,37 @@ function validateFields(input: LanServiceUpsertInput | LanServiceAutoUpsertInput
     throw new Error("服务端口必须在 1 ~ 65535 之间。");
   }
 
-  const accessMode = ACCESS_MODES.includes(input.accessMode) ? input.accessMode : null;
-  if (!accessMode) throw new Error("访问方式仅支持「经主机 SSH 隧道」或「直连内网地址」。");
-
-  const category = LAN_SERVICE_CATEGORIES.includes(input.category as LanServiceCategory)
-    ? input.category
-    : undefined;
+  const host = (input.host ?? "").replace(/^\[|\]$/g, "").trim();
+  if (host && !isLanServiceHost(host)) {
+    throw new Error("请填写有效的内网地址（IP 或域名），不要包含协议、端口、路径或用户名。");
+  }
 
   const hostId = input.hostId?.trim() || "";
-  if (accessMode === "ssh" && !hostId) throw new Error("选择 SSH 隧道方式时必须指定目标主机。");
   if (hostId && !getSshHostRecord(hostId)) throw new Error("未找到对应的 SSH 主机记录。");
-
-  const upstreamHostPolicy = POLICIES.includes(input.upstreamHostPolicy)
-    ? input.upstreamHostPolicy
-    : null;
-  if (!upstreamHostPolicy) throw new Error("上游地址策略无效。");
-  if (upstreamHostPolicy === "endpoint" && !hostId) {
-    throw new Error("上游地址策略为「首个有效连接端点」时必须关联一台 SSH 主机。");
-  }
-  // 直连模式下 127.0.0.1 指向的是跑控制台的本机而非目标主机，该组合没有意义
-  if (accessMode === "direct" && upstreamHostPolicy === "loopback") {
-    throw new Error("直连内网地址时上游策略不能选择「主机回环 127.0.0.1」。");
+  if (!host && !hostId) {
+    throw new Error("请填写内网地址，或关联一台主机以自动推导地址。");
   }
 
-  let customHost: string | undefined;
-  if (upstreamHostPolicy === "custom") {
-    customHost = (input.customHost ?? "").replace(/^\[|\]$/g, "").trim();
-    if (!isLanServiceHost(customHost)) {
-      throw new Error("请填写有效的内网地址（IP 或域名），不要包含协议、端口、路径或用户名。");
-    }
+  const rawInitialPath = input.initialPath ?? "";
+  if (/#|\s/.test(rawInitialPath.trim())) {
+    throw new Error("初始路径不能包含 # 或空格。");
   }
 
-  const rawQuery = (input.query ?? "").replace(/^\?+/, "").trim();
-  const query = normalizeLanServiceQuery(rawQuery);
-  if (rawQuery && !query) {
-    throw new Error("查询参数不能包含 #、空格或换行符（无需前导 ?，可直接填写 pwd=xxx&lang=zh）。");
-  }
-
-  return {
+  const fields: ValidatedFields = {
     name,
     description: input.description?.trim().slice(0, 200) || undefined,
-    category,
-    accessMode,
-    hostId: accessMode === "ssh" ? hostId : undefined,
-    upstreamHostPolicy,
-    customHost,
+    hostId: hostId || undefined,
+    host: host || undefined,
     port,
     scheme: input.scheme === "https" ? "https" : "http",
-    initialPath: normalizeInitialPath(input.initialPath),
-    query,
+    initialPath: normalizeInitialPath(rawInitialPath),
   };
+  // 查询参数只由自动注册的代码写入，不接受界面输入；
+  // 手动入参里干脆不带这个键，避免编辑时把自动注册写入的参数一并抹掉。
+  if ("originKey" in input) {
+    fields.query = normalizeLanServiceQuery((input as LanServiceAutoUpsertInput).query);
+  }
+  return fields;
 }
 
 export function listLanServices(): LanServiceRecord[] {
@@ -227,11 +198,30 @@ export function pruneAutoLanServicesForHost(hostId: string, presentOriginKeys: s
   return removed;
 }
 
-/** SSH 主机被删除：该主机上的内网服务已无从解析，连同手动记录一并清理。 */
+/**
+ * SSH 主机被删除：只清掉那些「地址靠该主机推导」的记录。
+ * 自带内网地址的记录与主机无关，保留但解除关联。
+ */
 export function pruneLanServicesForHost(hostId: string): number {
   const state = readLanProxyState();
-  const next = state.services.filter((record) => record.hostId !== hostId);
-  const removed = state.services.length - next.length;
-  if (removed > 0) writeLanProxyState({ ...state, services: next });
+  const services: LanServiceRecord[] = [];
+  let touched = false;
+
+  for (const record of state.services) {
+    if (record.hostId !== hostId) {
+      services.push(record);
+      continue;
+    }
+    touched = true;
+    // 自带内网地址的记录与主机无关，解除关联后保留；仅靠主机推导地址的记录删除
+    if (record.host) {
+      record.hostId = undefined;
+      record.updatedAt = new Date().toISOString();
+      services.push(record);
+    }
+  }
+
+  const removed = state.services.length - services.length;
+  if (touched) writeLanProxyState({ ...state, services });
   return removed;
 }
